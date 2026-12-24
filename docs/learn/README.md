@@ -1,0 +1,65 @@
+# Learning Graft
+
+These notes teach the Rust, Linux, and operating-system ideas behind Graft. Graft is a userspace OCI runner for unrooted Android (Termux, aarch64). The repository on `main` is a scaffold: the crates compile, and every runner feature is still a stub.
+
+Use the documents in the order below. Each one explains one feature in plain language, shows a short example you can run, and ends with exercises and a check.
+
+Design source: [../oci-android-runner-plan.md](../oci-android-runner-plan.md).
+
+## How to read these documents
+
+- **Host** means a normal Linux machine (x86_64 or aarch64). Most examples run there.
+- **Phone** means an unrooted aarch64 Android device with F-Droid or GitHub Termux. Anything marked **Needs an Android phone** cannot be finished on a desktop alone.
+- Graft’s native backend is a compatibility shim. It rewrites paths and a few syscalls so a Linux userspace can run. It is not a security sandbox.
+- Examples trace, inspect, or rewrite only processes you start yourself. That is the same relationship a tracer has with its own child.
+
+## Suggested order
+
+Start with the workspace, then Phase 1 (pull and run with `proot`), then Phase 2 (the native tracer). Later documents assume you have read the earlier ones.
+
+### Foundations
+
+1. [Cargo workspace and crate boundaries](cargo-workspace-and-crate-boundaries.md) — why Graft is split into crates, and which code must stay free of ptrace.
+
+### Phase 1 — pull an image and run it with proot
+
+2. [OCI registry pull](oci-registry-pull.md) — bearer tokens, manifests, and `linux/arm64`.
+3. [Content-addressable store](content-addressable-store.md) — blobs named by their SHA-256 digest.
+4. [Layer extract and whiteouts](layer-extract-and-whiteouts.md) — unpacking a tar into one root, without leaving that root.
+5. [Image config and runtime spec](image-config-and-runtime-spec.md) — entrypoint, environment, working directory, binds, and DNS files.
+6. [proot backend](proot-backend.md) — Phase 1 runs the prepared rootfs with Termux `proot`.
+
+### Phase 2 — native aarch64 tracer
+
+7. [aarch64 ptrace tracer](aarch64-ptrace-tracer.md) — `PTRACE_TRACEME`, `waitpid`, and syscall stops.
+8. [Scratch memory](scratch-memory.md) — a private buffer in the tracee where rewritten paths live.
+9. [Syscall cancel and SIGSYS](syscall-cancel-and-sigsys.md) — skip a syscall, and repair Android’s seccomp trap.
+10. [Virtual filesystem and path resolution](virtual-filesystem-and-path-resolution.md) — guest paths, symlinks, `..`, and bind mounts.
+11. [fd and cwd tracking](fd-and-cwd-tracking.md) — `/proc/<tid>/fd`, guest cwd, and `openat`.
+12. [execve and dynamic loaders](execve-and-dynamic-loaders.md) — shebang, `PT_INTERP`, and `/proc/self/exe`.
+13. [Fake root and sidecar metadata](fake-root-and-sidecar-metadata.md) — virtual uid 0, and ownership the app cannot apply.
+14. [Signals and threads](signals-and-threads.md) — `clone`, thread groups, and signal stops.
+15. [Unix sockets and SCM_RIGHTS](unix-sockets-and-scm-rights.md) — pathname sockets, fd passing, and `openat2` fallback.
+
+### CLI, host, and probe
+
+16. [Graft CLI and runtime backend](graft-cli-and-runtime-backend.md) — argument parsing, `RuntimeBackend`, and exit status.
+17. [Android host and device probe](android-host-and-device-probe.md) — bionic, Termux, page size, and `selftest --probe`.
+
+## What the scaffold already contains
+
+| Crate | Role | Status on `main` |
+| --- | --- | --- |
+| `oci-core` | Registry, store, extract, image config, `vfs_policy` | Module stubs |
+| `runtime-api` | `RuntimeSpec`, `BindMount`, `RuntimeBackend` | Types and trait are present; nothing executes them |
+| `backend-proot` | Phase 1 backend | `exec` returns a stub error |
+| `backend-ptrace` | Phase 2 backend | `exec` returns a stub error; `sys`, `mem`, `scratch`, `elf`, `tracer`, `seccomp`, `procfs`, and `syscalls` are empty modules |
+| `graft` (`crates/cli`) | Command-line entry | Prints that the runner is not implemented |
+
+Backlog ids in the repository (`oci-registry-pull`, `ptrace-device-probe`, and the rest) match these lessons. Planned work is listed in [../feature-backlog.md](../feature-backlog.md).
+
+## Tools for the host exercises
+
+A Linux shell, `python3`, and `rustc` / `cargo` are enough for the host examples. Optional: `curl`, `sha256sum`, `tar`, `readelf`, `strace`, and a C compiler.
+
+Do not install Graft features from these notes. They are for learning the ideas the stubs will eventually implement.
