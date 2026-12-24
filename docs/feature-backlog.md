@@ -1,0 +1,133 @@
+# Feature Backlog
+
+Segmentation index for feature-by-feature implementation. Use with:
+
+```text
+/spec-only <issue#|feature-id|title fragment>
+/spec-and-implement <issue#|feature-id|title fragment> — full
+/spec-and-implement <issue#|feature-id|title fragment> --lean
+/lean-implement <issue#|feature-id|title fragment>
+```
+
+Agents load the parent issue + ordered sub-tasks via `./scripts/load-feature-issue.sh`. **Full** = Task workers; **lean** = thin handoff + implement in-supervisor (see CONTRIBUTING / skill).
+
+**Legend:** ✅ Implemented · 🟡 Partial · ⬜ Spec only
+
+Shipped features: [feature-completed.md](./feature-completed.md) (updated when a feature finishes the pipeline).
+
+This scaffold does not implement the runner. Rows below are the planned slices from the Graft design: Phase 1 pull and run on Termux `proot`, then Phase 2 native ptrace. Spec text for now is [README.md](../README.md) until a feature handoff exists.
+
+Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Compose, no CNI, aarch64 / `linux/arm64` only, not a security sandbox.
+
+---
+
+## A. Phase 1 — OCI on proot
+
+| ID | Feature | Status | Spec |
+|----|---------|--------|------|
+| `oci-registry-pull` | Pull OCI / Docker Hub images for `linux/arm64`, including bearer challenge and digest check | ⬜ | `README.md` |
+| `oci-layer-extract` | Unpack gzip and zstd layers with contained paths, whiteouts, and sidecar metadata | ⬜ | `README.md` |
+| `oci-runtime-spec` | Merge image config with CLI flags; write guest `resolv.conf` and `hosts`; default binds | ⬜ | `README.md` |
+| `proot-backend` | Run a prepared rootfs with Termux `proot` (`-0`, `-r`, `-w`, binds) and a cleaned environment | ⬜ | `README.md` |
+| `cli-run` | `graft run` entrypoint: pull if needed, prepare rootfs, exec via the selected backend | ⬜ | `README.md` |
+
+**Phase 1 exit:** pull `alpine:latest` for `linux/arm64`, run `sh`, `apk add`, resolve a name, complete a TLS fetch, and read back a file from a `-v` bind, on an unrooted device.
+
+## B. Phase 2 — native ptrace
+
+| ID | Feature | Status | Spec |
+|----|---------|--------|------|
+| `ptrace-device-probe` | `selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` | ⬜ | `README.md` |
+| `ptrace-path-slice` | Static absolute-path translation and per-TID scratch slots, no threads | ⬜ | `README.md` |
+| `ptrace-sigsys` | Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result | ⬜ | `README.md` |
+| `ptrace-loader-exec` | Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe` | ⬜ | `README.md` |
+| `ptrace-vfs` | dirfd + procfs resolver, `chdir` / `getcwd`, `dup3` / `close_range` | ⬜ | `README.md` |
+| `ptrace-fake-root` | Virtual uid 0, sidecar stat patch, `chown` / `mknod` emulation | ⬜ | `README.md` |
+| `ptrace-threads` | Threads, clone races, `execve` from a non-leader thread, signals | ⬜ | `README.md` |
+| `ptrace-unix-sockets` | Unix sockets, `SCM_RIGHTS`, `openat2` emulation if a guest needs it | ⬜ | `README.md` |
+
+**Phase 2 starts only after Phase 1 exit passes on a device.** Seccomp acceleration stays off until native exit tests pass.
+
+## C. CLI
+
+| ID | Feature | Status | Spec |
+|----|---------|--------|------|
+| `cli-backend-select` | `--backend proot\|native` selects the runtime implementation | ⬜ | `README.md` |
+| `cli-selftest` | Host and device selftest covering extract, path policy, and probe results | ⬜ | `README.md` |
+
+## D. Ops and device validation
+
+| ID | Feature | Status | Spec |
+|----|---------|--------|------|
+| `ops-android-build` | Cross-compile `aarch64-linux-android`, PIE, 16 KB max page size | ⬜ | `README.md` |
+| `ops-device-matrix` | Record probe results for a 4 KB phone and a 16 KB page device | ⬜ | `README.md` |
+
+---
+
+## Suggested implementation waves
+
+| Wave | Features | Rationale |
+|------|----------|-----------|
+| **P1** | `oci-registry-pull` → `oci-layer-extract` → `oci-runtime-spec` → `proot-backend` → `cli-run` | Phase 1 exit on Termux `proot` |
+| **P2a** | `ptrace-device-probe` → `ptrace-path-slice` → `ptrace-sigsys` | Device and seccomp failures before a large VFS |
+| **P2b** | `ptrace-loader-exec` → `ptrace-vfs` → `ptrace-fake-root` → `ptrace-threads` → `ptrace-unix-sockets` | Native backend after the probe slice |
+| **Ops** | `ops-android-build` with P1; `ops-device-matrix` with `ptrace-device-probe` | Phone builds and recorded probe output |
+
+**Next to implement:** `oci-registry-pull`.
+
+---
+
+## How agents find detail for one feature
+
+1. **ID** in this file → **Spec** column
+2. **Workspace map** → [README.md](../README.md)
+3. **Implementable ticket** → `/spec-only <id>` writes `docs/handoffs/current.md`
+4. **Shipped** → `record-feature-complete.sh` appends [feature-completed.md](./feature-completed.md) and marks ✅ in this file
+
+## Completion registry
+
+[feature-completed.md](./feature-completed.md) lists shipped features. New completions are appended when the `docs` task finishes:
+
+```bash
+./scripts/record-feature-complete.sh <feature-id> [--issue N] [--note "..."]
+```
+
+Agents run this automatically when handoff Status is `done` (see spec-and-implement skill).
+
+## GitHub issues
+
+Full lifecycle (status labels, closing tasks, PR checklist): [github-workflow.md](./github-workflow.md).
+
+Bulk-create **section epics**, then **feature issues** under each epic, then **sub-issue tasks** per feature.
+The script auto-detects sections and feature rows from this file in strict mode (requires backticked `ID` + explicit `Status`; skips `✅` rows):
+
+| Task slug | When | What |
+|-----------|------|------|
+| `audit` | 🟡 partial only | Gap analysis vs spec |
+| `spec` | ⬜ new features | Design handoff (`/spec-only`) |
+| `oci` | most features | `crates/oci-core/` + tests |
+| `runtime` | most features | `crates/runtime-api/` |
+| `backend` | most features | `crates/backend-proot/` or `crates/backend-ptrace/` |
+| `cli` | most features | `crates/cli/` |
+| `verify` | all | `cargo test` / `cargo build` + acceptance |
+| `docs` | all | README, backlog status, **feature-completed.md** |
+
+**Workflow status** (labels on each issue): `status/todo` → `status/in-progress` (agent starts task) → closed when done.
+
+```bash
+./scripts/github-issue-status.sh in-progress 42      # mark issue #42 in progress
+./scripts/github-issue-status.sh in-progress 43 42   # task #43 + parent #42
+```
+
+**cli** features skip `oci` and `backend`. **ops** features skip `oci`, `runtime`, and `backend`.
+
+```bash
+gh auth login
+./scripts/create-feature-issues.sh --dry-run
+./scripts/create-feature-issues.sh              # create epics + features + tasks
+./scripts/create-feature-issues.sh --parents-only  # epics + features only, no tasks
+./scripts/create-feature-issues.sh --only oci-registry-pull
+./scripts/create-feature-issues.sh --only oci-registry-pull --quiet
+```
+
+Sub-issues are linked via GitHub GraphQL `addSubIssue` (works on gh 2.45+).

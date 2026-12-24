@@ -1,0 +1,17 @@
+[package]
+name = "graft"
+description = "Graft CLI"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "graft"
+path = "src/main.rs"
+
+[dependencies]
+backend-proot = { path = "../backend-proot" }
+backend-ptrace = { path = "../backend-ptrace" }
+oci-core = { path = "../oci-core" }
+runtime-api = { path = "../runtime-api" }
