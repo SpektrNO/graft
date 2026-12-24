@@ -156,7 +156,11 @@ for line in lines:
   if not line.startswith("|"):
     continue
 
-  cells = [c.strip() for c in line.strip().strip("|").split("|")]
+  # GFM tables keep a literal pipe inside a cell as \|.
+  cells = [
+    c.strip().replace("\0", "|")
+    for c in line.replace("\\|", "\0").strip().strip("|").split("|")
+  ]
   if not cells:
     continue
 
@@ -192,7 +196,7 @@ for line in lines:
     feature_title = feature_id.replace("-", " ")
 
   spec = row.get("Spec", "").strip() or "docs/feature-backlog.md"
-  print("|".join([section_slug, section_title, feature_id, feature_title, status, spec]))
+  print("\t".join([section_slug, section_title, feature_id, feature_title, status, spec]))
 PY
 }
 
@@ -332,10 +336,10 @@ extract_backlog_features > "$FEATURE_ROWS_FILE"
 
 if [[ ${#ONLY_IDS[@]} -gt 0 ]]; then
   FILTERED_FILE="$(mktemp)"
-  while IFS='|' read -r section section_title id title status spec; do
+  while IFS=$'\t' read -r section section_title id title status spec; do
     for want in "${ONLY_IDS[@]}"; do
       if [[ "$id" == "$want" ]]; then
-        printf '%s\n' "${section}|${section_title}|${id}|${title}|${status}|${spec}" >> "$FILTERED_FILE"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$section" "$section_title" "$id" "$title" "$status" "$spec" >> "$FILTERED_FILE"
         break
       fi
     done
@@ -356,7 +360,7 @@ if [[ ! -s "$FEATURE_ROWS_FILE" ]]; then
   exit 1
 fi
 
-while IFS='|' read -r section_slug section_title _ _ _ _; do
+while IFS=$'\t' read -r section_slug section_title _ _ _ _; do
   [[ -n "$section_slug" ]] || continue
   SECTION_TITLES["$section_slug"]="$section_title"
   ensure_label "$section_slug" "6e7781" "Feature backlog section: ${section_title}"
@@ -393,7 +397,7 @@ while IFS= read -r section; do
   fi
 done < <(printf '%s\n' "${!SECTION_TITLES[@]}" | sort)
 
-while IFS='|' read -r section section_title id title status spec; do
+while IFS=$'\t' read -r section section_title id title status spec; do
   issue_title="[${id}] ${title}"
   labels="feature,${section},status/todo"
   [[ "$status" == "🟡" ]] && labels="${labels},partial"
