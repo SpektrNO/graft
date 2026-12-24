@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/oci-core",
+    "crates/runtime-api",
+    "crates/backend-proot",
+    "crates/backend-ptrace",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+repository = "https://github.com/SpektrNO/graft"

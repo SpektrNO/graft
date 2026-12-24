@@ -1,0 +1,10 @@
+[package]
+name = "oci-core"
+description = "OCI registry, store, layer extract, image config, and guest path policy"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"

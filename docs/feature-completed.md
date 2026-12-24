@@ -1,0 +1,39 @@
+# Feature Completed
+
+Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md) (open and partial work).
+
+**Update when a feature finishes** (`docs/handoffs/current.md` Status `done`, all sub-tasks closed):
+
+```bash
+./scripts/record-feature-complete.sh <feature-id> [--issue N] [--note "..."]
+```
+
+**Legend:** Date `—` = shipped before the GitHub issue tracker (`create-feature-issues.sh`).
+
+---
+
+## Recent completions
+
+| Date | ID | Feature | GitHub | Notes |
+|------|-----|---------|--------|-------|
+| _—_ | _pipeline completions append here (newest first)_ | | | |
+
+## A. Phase 1 — OCI on proot
+
+| ID | Feature | Completed | Spec | Notes |
+|----|---------|-----------|------|-------|
+
+## B. Phase 2 — native ptrace
+
+| ID | Feature | Completed | Spec | Notes |
+|----|---------|-----------|------|-------|
+
+## C. CLI
+
+| ID | Feature | Completed | Spec | Notes |
+|----|---------|-----------|------|-------|
+
+## D. Ops and device validation
+
+| ID | Feature | Completed | Spec | Notes |
+|----|---------|-----------|------|-------|

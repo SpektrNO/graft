@@ -1,0 +1,13 @@
+[package]
+name = "backend-ptrace"
+description = "Native aarch64 ptrace runtime backend"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+runtime-api = { path = "../runtime-api" }
