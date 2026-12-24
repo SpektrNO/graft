@@ -16,6 +16,8 @@ crates/
   backend-ptrace/    Native aarch64 ptrace rewriter
   cli/               `graft` binary
 docs/
+  oci-android-runner-plan.md
+  learn/               Learning notes with exercises
   feature-backlog.md
   feature-completed.md
   github-workflow.md
@@ -24,6 +26,8 @@ scripts/             Issue sync and feature completion
 ```
 
 `oci-core` and path policy stay free of ptrace so they can be unit-tested on a Linux host. Anything that talks to a tracee is tested on the phone.
+
+Learning notes: [docs/learn/README.md](docs/learn/README.md). Design plan: [docs/oci-android-runner-plan.md](docs/oci-android-runner-plan.md).
 
 ## Prerequisites
 
