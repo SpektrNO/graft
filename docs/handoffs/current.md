@@ -99,6 +99,8 @@ Implement this order. Do not invent a parallel “fast path” that skips the ch
 
 Scheme: live Docker Hub and public registries use `https`. Host tests against a fake registry may use `http` on loopback so tests do not need TLS. Production pulls must not silently fall back from HTTPS to HTTP.
 
+Blob and manifest `GET`s must follow HTTP redirects (`307`/`302` and similar). Docker Hub and many OCI registries redirect blob downloads to a CDN; a client that stops at the first redirect cannot finish the pull. Stay on HTTPS for production redirects. Do not log `Authorization` or bearer tokens when following a redirect. The exact hop limit may follow `ureq` defaults unless a later verify pull fails.
+
 Docker Hub repository mapping (`alpine` → `library/alpine`, host `docker.io` → `registry-1.docker.io`) is part of image-reference grammar and stays an **open question**. Tests that talk to a fake registry pass the repository path the fake expects.
 
 ### Layer media types
@@ -188,6 +190,7 @@ Every failure below is observable in host tests. Messages should name the refere
 | Layer media type not gzip or zstd | Unsupported compression; pull fails |
 | Manifest JSON missing `config` or `layers` | Manifest error |
 | HTTP / DNS / TLS failure | Transport error |
+| Blob or manifest `GET` redirected and the redirect cannot be followed | Transport error; no partial blob renamed into `blobs/sha256/` |
 | Store I/O failure | Store error |
 | Unknown digest algorithm (not `sha256`) | See digest-algorithm **open question**; until answered, fail rather than invent `sha512` support |
 
@@ -242,6 +245,7 @@ Host (`cargo test -p oci-core` and `cargo test --workspace`) must cover at least
 7. **Stream path:** download writes through a temp file under the store, not by renaming an unchecked HTTP body onto the final path. (Test by mismatch + absence of the final path, as in the store lesson exercise 3.)
 8. **Unknown compression:** manifest layer `mediaType` that is neither gzip nor zstd fails the pull.
 9. **Gzip and zstd accepted:** manifests whose layers use the accepted gzip and zstd media types succeed at the pull layer (bytes stored compressed; no unpack).
+9a. **Redirect follow:** fake registry answers a blob `GET` with `307` (or `302`) to another URL that serves the bytes. The client follows the redirect, hashes the final body, and stores the blob.
 10. **Existing blob skip:** second pull of the same digest does not require the fake registry to serve that blob body again if the file is already present (optional optimization the lesson describes; if implemented, test it).
 11. **No ptrace:** `oci-core` still builds and tests on the Linux host with no `backend-ptrace` dependency.
 12. **Workspace:** `cargo build --workspace` and `cargo test --workspace` succeed. CLI stub behavior stays unless the CLI open question adds `graft pull`.
@@ -351,5 +355,5 @@ Also unspecified, lower risk if the user wants implementer defaults recorded as 
 - Implement anonymous `linux/arm64` pull in `oci-core` only: bearer challenge first, index → arm64 (`v8` or empty), stream-hash-rename into `blobs/sha256/<hex>`, reject digest mismatch and unknown layer compression.
 - Locked stack: `ureq` + `rustls`, `sha2`, `serde`/`serde_json`; TLS Mozilla roots or Termux `cert.pem`; DNS via `std::net`; no ptrace in `oci-core`; Graft is not a sandbox.
 - `runtime` and `backend` tasks are skips. `cli` depends on whether `graft pull` ships. Extract, unpack, and `graft run` stay later features.
-- Host tests with a fake registry are mandatory; live Docker Hub verify is an open question.
+- Host tests with a fake registry are mandatory, including following blob redirects; live Docker Hub verify is an open question.
 - **Do not implement until the open questions above are answered** (store path, reference grammar, CLI, auth, retries, live verify, CA choice, digest algorithms, variant tie-break, uncompressed layers).
