@@ -7,7 +7,7 @@
 
 The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. This scaffold still has stub `registry.rs` and `store.rs`. Specs describe intended behavior; they do not claim those stubs already pull.
 
-**Implementation is blocked** until the user answers the open questions in the last spec section. Do not guess product policy for store path, image-reference grammar, CLI surface, auth, retries, live-network verify, CA selection, or digest algorithms.
+Open questions were answered on 2026-12-25. Locked answers are in **Resolved product decisions** below. Implementation may proceed.
 
 ## GitHub tracking
 
@@ -15,7 +15,7 @@ The parent issue currently points Spec at `README.md`. The implementable contrac
 |-------|-------|
 | Feature id | `oci-registry-pull` |
 | Parent issue | #8 — https://github.com/SpektrNO/graft/issues/8 |
-| Open tasks | `oci` (#10), `runtime` (#11), `backend` (#12), `cli` (#13), `verify` (#14), `docs` (#15) |
+| Open tasks | `oci` (#10), `runtime` (#11), `backend` (#12), `cli` (#13), `verify` (#14), `docs` (#15). `spec` is #9 and closes with this handoff. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -73,16 +73,16 @@ Design sources:
 
 | Field | Value |
 |-------|-------|
-| Trigger | A caller asks `oci-core` to pull one image reference into a store root. Host tests call the library. A live CLI trigger exists only if the user answers the CLI open question with “ship `graft pull`”. |
-| Inputs | Image reference (grammar is an **open question**). Store root path (`PathBuf`; default location and env override are an **open question**). Optional registry base URL for tests / generic OCI (see crate contract). Process environment that affects TLS (`PREFIX` on Termux) and DNS (`std::net`). |
+| Trigger | A caller asks `oci-core` to pull one image reference into a store root. Host tests call the library. This feature is library-only: the `graft` CLI stays a scaffold. |
+| Inputs | Docker-style image reference (see **Resolved product decisions**). Store root path (`PathBuf`). Default store is `~/.local/share/graft`, overridden by `GRAFT_STORE`. Optional registry base URL for tests / generic OCI (see crate contract). Process environment that affects TLS (`PREFIX` on Termux) and DNS (`std::net`). |
 | Outputs | On success: blobs under `<store>/blobs/sha256/<hex>` for the resolved manifest, the config, and every layer; a structured pull result naming the resolved manifest digest, config digest, layer digests, and layer media types. On failure: a typed error; no new blob renamed into `blobs/sha256/` for the failed object; temp file removed or left only under `<store>/tmp`. |
-| Acceptance | See **Acceptance criteria**. Host tests with a fake registry are required. Whether verify also requires a live Docker Hub pull is an **open question**. |
+| Acceptance | See **Acceptance criteria**. Host tests with a fake registry are required and sufficient for `verify`. |
 
 ### Locked pull sequence
 
 Implement this order. Do not invent a parallel “fast path” that skips the challenge.
 
-1. **Parse the reference** into registry host, repository name, and tag or digest. Grammar is unspecified in the plan — **open question**. Until that answer exists, host tests may pass an already-split `{registry, repository, reference}` so protocol tests do not depend on Docker Hub shorthand. A production parser still needs the user’s grammar.
+1. **Parse the reference** into registry host, repository name, and tag or digest, using the Docker-style grammar in **Resolved product decisions**. Host tests may still pass an already-split `{registry, repository, reference}` or a loopback base URL so protocol tests do not depend on Docker Hub.
 2. **GET** `{scheme}://{registry}/v2/{repository}/manifests/{reference}` with `Accept` covering OCI and Docker schema 2 indexes and manifests:
    - `application/vnd.oci.image.index.v1+json`
    - `application/vnd.docker.distribution.manifest.list.v2+json`
@@ -101,7 +101,7 @@ Scheme: live Docker Hub and public registries use `https`. Host tests against a 
 
 Blob and manifest `GET`s must follow HTTP redirects (`307`/`302` and similar). Docker Hub and many OCI registries redirect blob downloads to a CDN; a client that stops at the first redirect cannot finish the pull. Stay on HTTPS for production redirects. Do not log `Authorization` or bearer tokens when following a redirect. The exact hop limit may follow `ureq` defaults unless a later verify pull fails.
 
-Docker Hub repository mapping (`alpine` → `library/alpine`, host `docker.io` → `registry-1.docker.io`) is part of image-reference grammar and stays an **open question**. Tests that talk to a fake registry pass the repository path the fake expects.
+Docker Hub repository mapping is locked: `alpine` → `library/alpine`, host `docker.io` → `registry-1.docker.io`. Tests that talk to a fake registry pass the repository path the fake expects, or a full reference whose host is rewritten by `registry_base_url`.
 
 ### Layer media types
 
@@ -144,12 +144,12 @@ Rules from the store lesson and plan Section 4.1:
 
 `fsync` before rename is not specified in the plan. Default for this feature: `rename` after a successful hash is enough; do not add an `fsync` policy unless the user asks. Temp cleanup on error is required so a failed pull does not accumulate unbounded junk; leftover files may remain under `tmp/` only if the process is killed.
 
-Default store root on device (plan example: Termux private storage such as `~/.local/share/<tool>/`) and any env override are **open questions**. `/sdcard` is the wrong place (often `noexec`, not app-private) — that negative is locked; the positive default path is not.
+Default store root is `~/.local/share/graft`. `GRAFT_STORE` overrides that path. Callers may still pass an explicit store root. `/sdcard` is the wrong place (often `noexec`, not app-private).
 
 ### TLS and DNS (runner process)
 
 - HTTP client: `ureq` with `rustls`. No `reqwest`, no Tokio, no `openssl` / `native-tls`.
-- CA material the process can read: Mozilla roots via `webpki-roots`, and/or Termux `$PREFIX/etc/tls/cert.pem`. Which source wins when both exist is an **open question**.
+- CA material the process can read: Mozilla roots via `webpki-roots`, plus Termux `$PREFIX/etc/tls/cert.pem` when that file exists. When both exist, trust the **union**.
 - Do not use `rustls-platform-verifier`. Do not look for `/etc/ssl/certs`.
 - Name resolution uses `std::net` (bionic `getaddrinfo` on Android). Do not ship a resolver that only reads `/etc/resolv.conf`.
 - Guest DNS files are out of scope (`oci-runtime-spec`).
@@ -165,13 +165,13 @@ When walking an index:
 | `linux` / `arm64` / any other variant (`v7`, `v6`, …) | ignore |
 | any other `os` or `architecture` | ignore |
 
-If both a `v8` entry and an empty-variant entry exist, which one wins is **not** stated in the plan. Flag as an **open question**. If exactly one candidate exists, select it. If zero candidates exist, fail with a platform error.
+If both a `v8` entry and an empty-variant entry exist, prefer `v8`. If exactly one candidate exists, select it. If zero candidates exist, fail with a platform error.
 
 Do not select by manifest list order alone when a platform object is present. If a descriptor has no `platform` object, ignore it for selection (cannot prove it is `linux/arm64`).
 
 ### Auth scope of this feature
 
-Locked: anonymous bearer challenge. Private / authenticated pulls (username, password, `docker login` files, PATs) are an **open question**. Until answered, a `401` whose challenge is not a usable Bearer realm, or a token request that fails, is a pull error. Do not add a credential store in this feature unless the user expands scope.
+Locked: anonymous bearer challenge only. Private / authenticated pulls (username, password, `docker login` files, PATs) are out of scope. A `401` whose challenge is not a usable Bearer realm, or a token request that fails, is a pull error. Do not add a credential store in this feature.
 
 ## Errors
 
@@ -192,9 +192,9 @@ Every failure below is observable in host tests. Messages should name the refere
 | HTTP / DNS / TLS failure | Transport error |
 | Blob or manifest `GET` redirected and the redirect cannot be followed | Transport error; no partial blob renamed into `blobs/sha256/` |
 | Store I/O failure | Store error |
-| Unknown digest algorithm (not `sha256`) | See digest-algorithm **open question**; until answered, fail rather than invent `sha512` support |
+| Unknown digest algorithm (not `sha256`) | Fail; this feature accepts SHA-256 only |
 
-Retry and timeout policy (counts, backoff, connect/read timeouts) is unspecified — **open question**. Until answered, a single attempt with `ureq` defaults is acceptable for the first implementation **only after** the user confirms that, or the implementer records the chosen defaults in the handoff Deviations section after asking. Prefer asking first.
+Retry and timeout policy: a single attempt with `ureq` defaults. No `429` / `5xx` retry loop in this feature.
 
 ## Crate contract
 
@@ -206,7 +206,7 @@ Exact Rust names may vary; the fields below must exist so later features can pul
 
 | Field / API | Type | Source | Notes |
 |-------------|------|--------|-------|
-| Store root | `PathBuf` | caller | Required argument. Default path is an open question and must not be hard-coded as the only way to construct a store. |
+| Store root | `PathBuf` | caller | Required argument to pull. `default_store_root()` returns `$GRAFT_STORE` or `~/.local/share/graft`. |
 | `blobs/sha256/<hex>` | file path | digest | Hex is lowercase `[0-9a-f]{64}` if the algorithm question is answered “sha256 only”. |
 | `tmp/` | directory | store | Same filesystem as `blobs/`. |
 | open blob by digest | read path or `File` | extract later | Extract will read layers from this store. |
@@ -216,7 +216,7 @@ Exact Rust names may vary; the fields below must exist so later features can pul
 
 | Field / API | Type | Source | Notes |
 |-------------|------|--------|-------|
-| pull request | reference + store + optional registry base URL | caller / tests | Fake registry injects base URL. Live Docker Hub uses the well-known host once grammar is decided. |
+| pull request | reference + store + optional registry base URL | caller / tests | Fake registry injects base URL. Live Docker Hub uses `registry-1.docker.io`. |
 | pull result | manifest digest, config digest, `Vec` of `{digest, mediaType, size}` | registry + store | Ordered as in the manifest. |
 | bearer challenge | internal | `WWW-Authenticate` | Not a public CLI flag. |
 | TLS / DNS | process-wide client setup | Decision 1 | One place to load CA roots; tests may disable TLS on loopback HTTP. |
@@ -230,7 +230,7 @@ Exact Rust names may vary; the fields below must exist so later features can pul
 | `runtime-api` | No change. Leave `RuntimeSpec` / `RuntimeBackend` as they are. |
 | `backend-proot` | No change. Stub `exec` stays. |
 | `backend-ptrace` | No change. |
-| `cli` (`graft`) | Open question. If the user says this feature is library-only, leave the scaffold (`--help` works; other invocations exit 1). If the user says ship `graft pull`, the CLI parses a reference, calls `oci-core`, prints the manifest digest, and exits 0/1. `cli-run` still owns `graft run` and “pull if needed”. |
+| `cli` (`graft`) | Library-only. Leave the scaffold (`--help` works; other invocations exit 1). `cli-run` owns `graft run` and “pull if needed”. |
 
 ## Acceptance criteria
 
@@ -248,11 +248,11 @@ Host (`cargo test -p oci-core` and `cargo test --workspace`) must cover at least
 9a. **Redirect follow:** fake registry answers a blob `GET` with `307` (or `302`) to another URL that serves the bytes. The client follows the redirect, hashes the final body, and stores the blob.
 10. **Existing blob skip:** second pull of the same digest does not require the fake registry to serve that blob body again if the file is already present (optional optimization the lesson describes; if implemented, test it).
 11. **No ptrace:** `oci-core` still builds and tests on the Linux host with no `backend-ptrace` dependency.
-12. **Workspace:** `cargo build --workspace` and `cargo test --workspace` succeed. CLI stub behavior stays unless the CLI open question adds `graft pull`.
+12. **Workspace:** `cargo build --workspace` and `cargo test --workspace` succeed. CLI stub behavior stays (`graft --help` works; other invocations exit 1).
 
 Phase 1 exit on a device (pull `alpine:latest`, run `sh`, `apk add`, DNS, TLS fetch, `-v` bind) is **not** this feature’s exit. This feature only has to make the pull half of that story possible.
 
-Live Docker Hub `library/alpine` from the host or phone: **open question** for the `verify` task. Host tests with a fake registry are required either way, so CI does not depend on Docker Hub availability unless the user says otherwise.
+Live Docker Hub `library/alpine` from the host or phone is **not** required for `verify`. Host tests with a fake registry are required and sufficient, so CI does not depend on Docker Hub availability.
 
 ## How this fits Phase 1
 
@@ -269,7 +269,7 @@ Plan Section 4.1 is fully this feature. Plan Section 4.2’s sentence “Unknown
 | `oci` | #10 | **Implement.** `crates/oci-core` registry + store + host tests. Add workspace deps: `ureq`, `rustls`, `webpki-roots` (if that CA path is chosen), `sha2`, `serde`, `serde_json`, `thiserror`. |
 | `runtime` | #11 | **No code.** Close as skipped: pull does not change `RuntimeSpec`. |
 | `backend` | #12 | **No code.** Close as skipped: pull does not exec `proot` or ptrace. |
-| `cli` | #13 | **Depends on open question.** Library-only → skip and leave the scaffold. `graft pull` → implement a thin CLI over `oci-core`. |
+| `cli` | #13 | **No code.** Close as skipped: library-only; leave the `graft` scaffold. |
 | `verify` | #14 | **Run** workspace build/test and the acceptance list. Live network pull only if the user requires it. |
 | `docs` | #15 | **Update** README if new commands or test instructions appear; point the backlog Spec column at this handoff when the feature later completes. Do not mark the backlog ✅ during spec. Do not describe Graft as a sandbox. Learn notes already exist; update them only if the implemented protocol lesson would otherwise be wrong. |
 
@@ -304,26 +304,26 @@ Current stubs (do not pretend they work):
 - Runtime spec merge, guest `resolv.conf` / `hosts`, default binds
 - `proot` invocation and native ptrace
 - `graft run`, `--backend`, `selftest`
-- Authenticated pulls, unless the user expands scope in the open questions
+- Authenticated pulls
 - Cross-compile / 16 KB linker flags (`ops-android-build`)
 - Marking `oci-registry-pull` implemented or ✅ in the backlog
 
-## Open questions (answer before implementation)
+## Resolved product decisions
 
-Do not silently decide these. Implementation waits on the user.
+Answered 2026-12-25. These replace the earlier open questions.
 
-1. **Store root default path and env override.** Plan example is Termux private storage such as `~/.local/share/<tool>/`. What exact default directory name? Which env var overrides it (`GRAFT_STORE` or other)? Host-test default vs phone default?
-2. **Image-reference grammar.** Accepted forms: `alpine`, `alpine:latest`, `library/alpine:latest`, `docker.io/library/alpine:latest`, `registry.example.com/repo:tag`, digest pins `name@sha256:…`, explicit `--registry`? Map `docker.io` to `registry-1.docker.io`? Map a single-segment name to `library/<name>` on Docker Hub only?
-3. **CLI surface.** Does this feature ship `graft pull <ref>`, or only the `oci-core` library, with `cli-run` pulling later if needed?
-4. **Authenticated / private pulls.** Anonymous only for this slice, or username/password / token flags now?
-5. **Retry / timeout policy.** Retry counts, backoff, connect timeout, read timeout, and whether `429` / `5xx` retry.
-6. **Verify network.** Is a live Docker Hub (or other public registry) pull required for this feature’s `verify` task, or are host tests with a fake registry sufficient until Phase 1 device exit?
-7. **CA bundle when both exist.** If Mozilla `webpki-roots` and Termux `$PREFIX/etc/tls/cert.pem` are both available, use one, the other, or the union?
-8. **Digest-algorithm scope.** SHA-256 only (fail on `sha512:`), or accept other OCI algorithms?
-9. **Arm64 variant tie-break.** If an index lists both `linux/arm64` `v8` and `linux/arm64` with empty variant, which descriptor wins?
-10. **Uncompressed layers.** Plan says gzip and zstd; unknown compression fails the pull. Confirm that uncompressed `…tar` media types fail here (this spec’s default reading) rather than being stored for extract.
+1. **Store root:** default `~/.local/share/graft`, override `GRAFT_STORE`. Pull still takes an explicit `PathBuf`. Host tests pass a temp directory.
+2. **Image-reference grammar:** Docker-style `alpine`, `alpine:tag`, `library/alpine:latest`, `docker.io/library/alpine:latest`, `registry.example.com/repo:tag`, and digest pins `name@sha256:…`. Map `docker.io` / `index.docker.io` to `registry-1.docker.io`. Map a single-segment name to `library/<name>` on Docker Hub only. Default tag is `latest` when neither tag nor digest is present.
+3. **CLI surface:** library-only. Leave the `graft` scaffold. `cli-run` pulls later if needed.
+4. **Auth:** anonymous bearer challenge only.
+5. **Retry / timeout:** `ureq` defaults, single attempt. No `429` / `5xx` retry.
+6. **Verify network:** host tests with a fake registry are sufficient.
+7. **CA bundle:** union of Mozilla `webpki-roots` and Termux `$PREFIX/etc/tls/cert.pem` when the file exists.
+8. **Digest algorithms:** SHA-256 only; fail on `sha512:` and other algorithms.
+9. **Arm64 variant tie-break:** prefer `v8` over an empty/missing variant.
+10. **Uncompressed layers:** fail the pull.
 
-Also unspecified, lower risk if the user wants implementer defaults recorded as deviations: `User-Agent` string; HTTP redirect limit for blob GETs (registries often `307` to a CDN); whether to send `Docker Hub` `scope=repository:…:pull` when the `401` omits `scope`.
+Implementer defaults for previously unspecified items: `User-Agent: graft/0.1.0`; follow redirects with `ureq` defaults; if a Bearer challenge omits `scope`, request `repository:<repository>:pull`.
 
 ---
 
@@ -355,5 +355,5 @@ Also unspecified, lower risk if the user wants implementer defaults recorded as 
 - Implement anonymous `linux/arm64` pull in `oci-core` only: bearer challenge first, index → arm64 (`v8` or empty), stream-hash-rename into `blobs/sha256/<hex>`, reject digest mismatch and unknown layer compression.
 - Locked stack: `ureq` + `rustls`, `sha2`, `serde`/`serde_json`; TLS Mozilla roots or Termux `cert.pem`; DNS via `std::net`; no ptrace in `oci-core`; Graft is not a sandbox.
 - `runtime` and `backend` tasks are skips. `cli` depends on whether `graft pull` ships. Extract, unpack, and `graft run` stay later features.
-- Host tests with a fake registry are mandatory, including following blob redirects; live Docker Hub verify is an open question.
-- **Do not implement until the open questions above are answered** (store path, reference grammar, CLI, auth, retries, live verify, CA choice, digest algorithms, variant tie-break, uncompressed layers).
+- Host tests with a fake registry are mandatory, including following blob redirects; live Docker Hub verify is not required.
+- Product decisions are locked in **Resolved product decisions**. This feature is library-only: no `graft pull` CLI.
