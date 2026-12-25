@@ -1,9 +1,9 @@
 # Handoff: Pull OCI / Docker Hub images for linux/arm64
 
-**Status:** spec  
+**Status:** implementing  
 **Created:** 2026-12-25  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** in progress
 
 The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. This scaffold still has stub `registry.rs` and `store.rs`. Specs describe intended behavior; they do not claim those stubs already pull.
 
