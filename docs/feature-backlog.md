@@ -25,7 +25,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 
 | ID | Feature | Status | Spec |
 |----|---------|--------|------|
-| `oci-registry-pull` | Pull OCI / Docker Hub images for `linux/arm64`, including bearer challenge and digest check | ⬜ | `README.md` |
+| `oci-registry-pull` | Pull OCI / Docker Hub images for `linux/arm64`, including bearer challenge and digest check | ✅ | `docs/decisions/001-oci-registry-pull.md` |
 | `oci-layer-extract` | Unpack gzip and zstd layers with contained paths, whiteouts, and sidecar metadata | ⬜ | `README.md` |
 | `oci-runtime-spec` | Merge image config with CLI flags; write guest `resolv.conf` and `hosts`; default binds | ⬜ | `README.md` |
 | `proot-backend` | Run a prepared rootfs with Termux `proot` (`-0`, `-r`, `-w`, binds) and a cleaned environment | ⬜ | `README.md` |
@@ -73,7 +73,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | **P2b** | `ptrace-loader-exec` → `ptrace-vfs` → `ptrace-fake-root` → `ptrace-threads` → `ptrace-unix-sockets` | Native backend after the probe slice |
 | **Ops** | `ops-android-build` with P1; `ops-device-matrix` with `ptrace-device-probe` | Phone builds and recorded probe output |
 
-**Next to implement:** `oci-registry-pull`.
+**Next to implement:** `oci-layer-extract`.
 
 ---
 

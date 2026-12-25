@@ -1,11 +1,11 @@
 # Handoff: Pull OCI / Docker Hub images for linux/arm64
 
-**Status:** implementing  
+**Status:** done  
 **Created:** 2026-12-25  
 **Design agent:** spec complete  
-**Developer agent:** in progress
+**Developer agent:** complete
 
-The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. This scaffold still has stub `registry.rs` and `store.rs`. Specs describe intended behavior; they do not claim those stubs already pull.
+The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `registry.rs` and `store.rs` now implement anonymous pull and the content-addressable store.
 
 Open questions were answered on 2026-12-25. Locked answers are in **Resolved product decisions** below. Implementation may proceed.
 
@@ -15,7 +15,7 @@ Open questions were answered on 2026-12-25. Locked answers are in **Resolved pro
 |-------|-------|
 | Feature id | `oci-registry-pull` |
 | Parent issue | #8 — https://github.com/SpektrNO/graft/issues/8 |
-| Open tasks | `oci` (#10), `runtime` (#11), `backend` (#12), `cli` (#13), `verify` (#14), `docs` (#15). `spec` is #9 and closes with this handoff. |
+| Open tasks | Implementation complete. GitHub close/label calls failed with `Resource not accessible by integration`; tasks #9–#15 may still show open. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -329,24 +329,36 @@ Implementer defaults for previously unspecified items: `User-Agent: graft/0.1.0`
 
 ## Implementation result
 
-*(Developer agent fills this section.)*
-
 ### Changes
 
--
+- `oci-core` pull: Docker-style references, anonymous bearer challenge, index selection (`linux/arm64`, prefer `v8`), stream-hash-rename into `blobs/sha256/<hex>`, gzip/zstd media types, redirect follow.
+- Store: temp file under `<store>/tmp`, SHA-256 while streaming, rename only on match; skip download when the blob already exists.
+- TLS: union of Mozilla roots (`webpki-root-certs`) and Termux `$PREFIX/etc/tls/cert.pem` when present. HTTP via `ureq` 3.2.1 + rustls.
+- Host tests in `crates/oci-core` against a loopback fake registry.
+- Docs: README test commands, learn notes, [docs/decisions/001-oci-registry-pull.md](../decisions/001-oci-registry-pull.md).
+- `runtime-api`, backends, and the `graft` CLI are unchanged.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] `cargo test -p oci-core` and `cargo test --workspace`
+- [x] `cargo build --workspace`
+- [x] `graft --help` succeeds; other CLI invocations still exit 1
+- [ ] Live Docker Hub pull and Termux DNS/CA check remain manual (Phase 1 device exit)
 
 ### Deviations from spec
 
-- None / list with rationale
+- `ureq` 3.2.1 is pinned because newer 3.x releases need a newer rustc than some environments provide. Behavior still matches the locked sync + rustls stack.
+- Mozilla certificates are loaded from `webpki-root-certs` (DER) so they can be unioned with Termux PEMs in `ureq`’s `RootCerts::Specific` list.
 
 ### Follow-ups
 
--
+- `oci-layer-extract` reads layer blobs from this store.
+- `cli-run` should call `pull` / `default_store_root` when `graft run` lands.
+- GitHub task issues could not be labeled or closed from this run (`Resource not accessible by integration`). Parent #8 was already closed when the spec PR merged.
+
+### GitHub tracking note
+
+Open tasks at implementation start were `spec` #9, `oci` #10, `runtime` #11, `backend` #12, `cli` #13, `verify` #14, `docs` #15. This agent cannot mutate those issues.
 
 ---
 
@@ -354,6 +366,6 @@ Implementer defaults for previously unspecified items: `User-Agent: graft/0.1.0`
 
 - Implement anonymous `linux/arm64` pull in `oci-core` only: bearer challenge first, index → arm64 (`v8` or empty), stream-hash-rename into `blobs/sha256/<hex>`, reject digest mismatch and unknown layer compression.
 - Locked stack: `ureq` + `rustls`, `sha2`, `serde`/`serde_json`; TLS Mozilla roots or Termux `cert.pem`; DNS via `std::net`; no ptrace in `oci-core`; Graft is not a sandbox.
-- `runtime` and `backend` tasks are skips. `cli` depends on whether `graft pull` ships. Extract, unpack, and `graft run` stay later features.
+- `runtime`, `backend`, and `cli` are skips. Extract, unpack, and `graft run` stay later features.
 - Host tests with a fake registry are mandatory, including following blob redirects; live Docker Hub verify is not required.
 - Product decisions are locked in **Resolved product decisions**. This feature is library-only: no `graft pull` CLI.
