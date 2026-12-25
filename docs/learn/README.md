@@ -1,6 +1,6 @@
 # Learning Graft
 
-These notes teach the Rust, Linux, and operating-system ideas behind Graft. Graft is a userspace OCI runner for unrooted Android (Termux, aarch64). The repository on `main` is a scaffold: the crates compile, and every runner feature is still a stub.
+These notes teach the Rust, Linux, and operating-system ideas behind Graft. Graft is a userspace OCI runner for unrooted Android (Termux, aarch64). `oci-core` can pull `linux/arm64` images into a blob store. Extract, run, and the native backend are still stubs.
 
 Use the documents in the order below. Each one explains one feature in plain language, shows a short example you can run, and ends with exercises and a check.
 

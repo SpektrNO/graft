@@ -6,7 +6,7 @@ After a blob is downloaded and its digest matches, Graft keeps the bytes under a
 
 This is a **content-addressable store**: the address of an object is a hash of its content. Git objects and OCI blobs use the same idea.
 
-On `main`, `crates/oci-core/src/store.rs` is a stub. The plan describes the layout in Section 4.1: stream to a temp file, hash while streaming, rename into `blobs/sha256/<hex>`. On the phone, the store lives under Termux private storage, for example `~/.local/share/<tool>/`. `/sdcard` is the wrong place: it is often `noexec`, and it is not app-private.
+`crates/oci-core/src/store.rs` implements the layout in plan Section 4.1: stream to a temp file, hash while streaming, rename into `blobs/sha256/<hex>`. The default store root is `~/.local/share/graft`, overridden by `GRAFT_STORE`. `/sdcard` is the wrong place: it is often `noexec`, and it is not app-private.
 
 The store module is part of `oci-registry-pull` and is reused by extract. There is no separate backlog row named “store”; the registry feature owns the blob directory, and extract reads layers from it.
 
@@ -16,7 +16,7 @@ The store module is part of `oci-registry-pull` and is reused by extract. There 
 | --- | --- |
 | Crate | `oci-core`, module `store` |
 | Plan | Section 4.1 (rename into `blobs/sha256/<hex>`); Section 2 (store location) |
-| Status | Stub |
+| Status | Implemented. Extract will read blobs from this store. |
 
 ## Concepts
 
@@ -134,11 +134,11 @@ Explain why the temp file should be created under the store directory (for examp
 
 **Check.** `rename` cannot move a file across filesystems. A temp file beside the blob directory can be renamed into `blobs/sha256`. A temp file on another mount would need a copy, which reopens the partial-file problem unless the copy is itself done via temp-and-rename.
 
-### 5. Read the stub
+### 5. Read the store
 
-What does `crates/oci-core/src/store.rs` contain on `main`?
+What does `Store::ingest` do when the computed digest does not match the expected digest?
 
-**Check.** A single stub comment: `Content-addressed blob store. Stub.`
+**Check.** It returns a digest-mismatch error, deletes the temp file, and does not rename anything into `blobs/sha256/`.
 
 ## Phone note
 

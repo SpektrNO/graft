@@ -16,12 +16,14 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 
 | Date | ID | Feature | GitHub | Notes |
 |------|-----|---------|--------|-------|
+| 2026-12-25 | `oci-registry-pull` | Pull OCI / Docker Hub images for `linux/arm64`, including bearer challenge and digest check | #8 | Anonymous linux/arm64 pull in oci-core; library-only |
 | _—_ | _pipeline completions append here (newest first)_ | | | |
 
 ## A. Phase 1 — OCI on proot
 
 | ID | Feature | Completed | Spec | Notes |
 |----|---------|-----------|------|-------|
+| `oci-registry-pull` | Pull OCI / Docker Hub images for `linux/arm64`, including bearer challenge and digest check | 2026-12-25 | `docs/decisions/001-oci-registry-pull.md` | Anonymous linux/arm64 pull in oci-core; library-only |
 
 ## B. Phase 2 — native ptrace
 
