@@ -11,7 +11,7 @@ Hiding is done with **whiteouts**, not by rewriting the lower tar:
 
 Unpacking must stay inside the destination root. A layer is untrusted input. The plan requires containment by resolving paths, not by checking whether a string starts with the root path.
 
-On `main`, `crates/oci-core/src/extract.rs` is a stub. Plan Section 4.2 is the spec. Backlog id: `oci-layer-extract`. Phase 1 unit tests include whiteout order, opaque directories, a symlink that would escape the root, and a hard link that would escape the root.
+`crates/oci-core/src/extract.rs` unpacks stored gzip and zstd layers. Plan Section 4.2 is the spec. Backlog id: `oci-layer-extract`. Host tests cover whiteout order, opaque directories, a symlink that would escape the root, and a hard link that would escape the root. Layout and sidecar bytes: [docs/decisions/002-oci-layer-extract.md](../decisions/002-oci-layer-extract.md).
 
 ## Where it lives
 
@@ -19,7 +19,7 @@ On `main`, `crates/oci-core/src/extract.rs` is a stub. Plan Section 4.2 is the s
 | --- | --- |
 | Crate | `oci-core`, module `extract` |
 | Plan | Section 4.2 Extract and merge |
-| Status | Stub |
+| Status | Implemented in `oci-core` (library-only) |
 | Host tests | Yes. Extract must not depend on ptrace. |
 
 ## Concepts
@@ -48,7 +48,7 @@ For each entry, the extractor decides the destination path inside the rootfs:
 3. Reject the entry if the normalized path is outside the root.
 4. When creating parent directories, do not follow a symlink that leaves the root.
 
-A string prefix check is not enough. `rootfs/../../outside` does not start with a naive prefix after join, and a symlink planted as `usr -> /some/other/place` can make a later write to `usr/passwd` land outside the tree even when the tar name `usr/passwd` looks relative. The safe rule is: resolve the parent inside the root, and refuse to traverse a symlink that points outside.
+A string prefix check is not enough. `rootfs/../../outside` does not start with a naive prefix after join, and a symlink planted as `usr -> /some/other/place` can make a later write to `usr/passwd` land outside the tree even when the tar name `usr/passwd` looks relative. The extract rule is: resolve relative in-root parents (`bin -> usr/bin`) inside the destination, refuse an absolute parent symlink target, and never open that target as a host path.
 
 Absolute symlink **targets** may be stored. Guests need links such as `/bin/sh -> /bin/busybox`. Extraction must not follow those targets as host paths. Following them at runtime is the backend’s job, and the backend resolves them in guest space. See [virtual filesystem and path resolution](virtual-filesystem-and-path-resolution.md).
 
@@ -63,7 +63,7 @@ Hard-link targets in the tar must name a file that already exists inside the roo
 The unpacking process runs as the Termux app user. It can usually set permission bits it is allowed to set. It often cannot `chown` a file to uid 0, and it cannot create device nodes. The plan says:
 
 - Apply mode bits the app UID is allowed to set.
-- If `chown` fails, record uid, gid, and mode in the **sidecar** (see [fake root and sidecar metadata](fake-root-and-sidecar-metadata.md)).
+- Record uid, gid, and mode in the **sidecar** for every created node, even when host `chown` succeeds (see [fake root and sidecar metadata](fake-root-and-sidecar-metadata.md)).
 - Skip device nodes and record them.
 - Skip xattrs that fail.
 
@@ -156,11 +156,11 @@ Create `/tmp/graft-escape-root` and `/tmp/graft-outside`. Inside the root, make 
 
 **Check.** The shell write lands in `/tmp/graft-outside/passwd` because the shell follows the symlink. Graft’s extractor must fail the extract instead of writing outside the root. Clean up the practice directories afterward.
 
-### 5. Read the stub and the planned tests
+### 5. Read the extractor and the host tests
 
-Open `crates/oci-core/src/extract.rs` on `main`. Then read plan Section 4.2 and the Phase 1 exit tests. List four unit tests the extractor must eventually pass.
+Open `crates/oci-core/src/extract.rs` and `crates/oci-core/tests/extract.rs`. Then read plan Section 4.2. List four unit tests the extractor must pass.
 
-**Check.** The module is a stub. The plan names whiteout order, opaque directories, symlink-escape extract, and hard-link escape, plus digest mismatch on the pull side. Config and env merge belong to the next lesson.
+**Check.** The plan names whiteout order, opaque directories, symlink-escape extract, and hard-link escape. Digest mismatch belonged to pull. Config and env merge belong to the next lesson.
 
 ## Phone note
 

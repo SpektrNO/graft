@@ -1,13 +1,13 @@
 # Handoff: Unpack gzip and zstd layers with contained paths, whiteouts, and sidecar metadata
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-26  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** complete
 
-The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `extract.rs` and `vfs_policy.rs` are still stubs. Do not pretend they unpack layers.
+The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `extract.rs` and extract-time `vfs_policy.rs` now unpack gzip/zstd layers. `config.rs` remains a stub.
 
-Open decisions that change on-disk layout or sidecar bytes are listed at the end. Recommended defaults are written so the implementer is not blocked; confirm with the user if those defaults should change before `oci` lands lasting store paths.
+The six open decisions were locked to the recommended defaults before implementation. See **Open decisions** and [docs/decisions/002-oci-layer-extract.md](../decisions/002-oci-layer-extract.md).
 
 ## GitHub tracking
 
@@ -15,7 +15,7 @@ Open decisions that change on-disk layout or sidecar bytes are listed at the end
 |-------|-------|
 | Feature id | `oci-layer-extract` |
 | Parent issue | #16 — https://github.com/SpektrNO/graft/issues/16 |
-| Open tasks | `spec` (this handoff), then `oci`, `runtime`, `backend`, `cli`, `verify`, `docs` |
+| Open tasks | Implementation complete. Tasks #17–#23 closed. Parent #16 stays open until the PR merges. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -401,24 +401,30 @@ Library-only (no `graft extract`) follows the pull ADR and `cli-run` ownership; 
 
 ## Implementation result
 
-*(Developer agent fills this section.)*
-
 ### Changes
 
--
+- `oci_core::extract` / `extract_with_destination` decompress gzip (`flate2` rust backend) and zstd (`ruzstd`), apply layers bottom to top (whiteouts, then unpack), and publish `<store>/images/sha256/<manifest-hex>/{rootfs,meta}`.
+- `layers_from_manifest` reloads `layers[]` from the stored manifest blob. Pull still stores compressed layers and does not unpack.
+- Extract-time `vfs_policy` normalizes tar names, walks parents without following absolute symlink targets as host paths, resolves relative in-root parents, and caps symlink follows at 40.
+- Sidecar v1 is written atomically. Inode uid/gid/mode are always recorded. Device nodes are recorded and not created. FIFOs are created only if `mkfifo` succeeds. Sockets are skipped.
+- Host tests live in `crates/oci-core/tests/extract.rs`. `runtime-api`, backends, and the `graft` CLI were not changed.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] How tested: `cargo test -p oci-core` (extract fixtures plus existing pull/store tests); `cargo build --workspace`; `cargo test --workspace`; `cargo run -p graft -- --help`. Acceptance covered gzip, zstd, unknown compression, whiteout order, opaque dirs, missing whiteout, normalization accept/reject, symlink escape, whiteout through escaping symlink, absolute symlink stored, relative in-root parent, hard-link inside/escape, sidecar + devices, mode bits, missing blob.
+- [x] What remains manual: Termux private-storage unpack and later execute-from-rootfs (Phase 1 device exit). Live Alpine unpack is not required.
 
 ### Deviations from spec
 
-- None / list with rationale
+- Xattrs are not applied. The spec allows skipping failed xattrs and does not require round-trip tests.
+- Socket entries are skipped without a sidecar record (recording was optional).
+- Directory permission bits from tar are applied after all layers so a restrictive mode cannot block later unpack writes.
 
 ### Follow-ups
 
--
+- `oci-runtime-spec` should copy extract `rootfs` / `meta_db` into `RuntimeSpec`.
+- If a real `linux/arm64` image uses absolute intra-image parent links (`bin -> /usr/bin`), revisit guest-root remapping that still cannot write outside the destination.
+- Runtime fake-root (`ptrace-fake-root`) consumes sidecar v1.
 
 ---
 
