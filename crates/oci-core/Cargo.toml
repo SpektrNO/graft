@@ -10,9 +10,13 @@ repository.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+libc = "0.2"
+ruzstd = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tar = "0.4"
 thiserror = "2"
 # Pin ureq 3.2.x: 3.3+ needs rustc 1.85; this environment is 1.83.
 ureq = { version = "=3.2.1", default-features = false, features = ["rustls"] }

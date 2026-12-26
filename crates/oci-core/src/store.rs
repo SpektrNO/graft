@@ -17,6 +17,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// ```text
 /// <root>/blobs/sha256/<hex>
 /// <root>/tmp/
+/// <root>/images/sha256/<manifest-hex>/{rootfs,meta}
 /// ```
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -41,6 +42,22 @@ impl Store {
 
     pub fn tmp_dir(&self) -> PathBuf {
         self.root.join("tmp")
+    }
+
+    pub fn images_dir(&self) -> PathBuf {
+        self.root.join("images").join("sha256")
+    }
+
+    pub fn image_dir(&self, manifest: &Digest) -> PathBuf {
+        self.images_dir().join(manifest.hex())
+    }
+
+    pub fn image_rootfs(&self, manifest: &Digest) -> PathBuf {
+        self.image_dir(manifest).join("rootfs")
+    }
+
+    pub fn image_meta(&self, manifest: &Digest) -> PathBuf {
+        self.image_dir(manifest).join("meta")
     }
 
     pub fn blob_path(&self, digest: &Digest) -> PathBuf {

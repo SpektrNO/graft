@@ -13,6 +13,10 @@ pub mod vfs_policy;
 
 pub use digest::Digest;
 pub use error::Error;
+pub use extract::{
+    extract, extract_with_destination, layers_from_manifest, read_sidecar, ExtractResult,
+    SidecarRecord,
+};
 pub use reference::ImageRef;
 pub use registry::{pull, LayerDescriptor, PullOptions, PullResult};
 pub use store::{default_store_root, Store};

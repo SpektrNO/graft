@@ -524,7 +524,24 @@ fn read_config(store: &Store, digest: &Digest, image: &ImageRef) -> Result<Image
 }
 
 fn is_supported_layer_media_type(media_type: &str) -> bool {
-    MEDIA_GZIP.contains(&media_type) || MEDIA_ZSTD.contains(&media_type)
+    layer_compression(media_type).is_some()
+}
+
+/// Gzip or zstd layer media types accepted by pull and extract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LayerCompression {
+    Gzip,
+    Zstd,
+}
+
+pub(crate) fn layer_compression(media_type: &str) -> Option<LayerCompression> {
+    if MEDIA_GZIP.contains(&media_type) {
+        Some(LayerCompression::Gzip)
+    } else if MEDIA_ZSTD.contains(&media_type) {
+        Some(LayerCompression::Zstd)
+    } else {
+        None
+    }
 }
 
 fn digest_reference(reference: &str) -> Option<&str> {
