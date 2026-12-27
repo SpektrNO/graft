@@ -1,4 +1,5 @@
-/// Errors from registry pull, the content-addressable store, and layer extract.
+/// Errors from registry pull, the content-addressable store, layer extract,
+/// image config merge, and container preparation.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid image reference `{reference}`: {reason}")]
@@ -40,6 +41,12 @@ pub enum Error {
     #[error("extract error: {reason}")]
     Extract { reason: String },
 
+    #[error("config error: {reason}")]
+    Config { reason: String },
+
+    #[error("container error: {reason}")]
+    Container { reason: String },
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -54,6 +61,18 @@ impl Error {
 
     pub(crate) fn extract(reason: impl Into<String>) -> Self {
         Self::Extract {
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn config(reason: impl Into<String>) -> Self {
+        Self::Config {
+            reason: reason.into(),
+        }
+    }
+
+    pub(crate) fn container(reason: impl Into<String>) -> Self {
+        Self::Container {
             reason: reason.into(),
         }
     }

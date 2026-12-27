@@ -605,7 +605,7 @@ impl SidecarWriter {
     }
 }
 
-fn write_sidecar_atomic(path: &Path, records: &[SidecarRecord]) -> Result<()> {
+pub(crate) fn write_sidecar_atomic(path: &Path, records: &[SidecarRecord]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::extract("sidecar path has no parent"))?;
