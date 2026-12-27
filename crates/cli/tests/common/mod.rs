@@ -71,13 +71,15 @@ impl Fixture {
     }
 
     /// Install a fake `proot` that also records its own environment.
+    ///
+    /// The script uses only shell builtins because `proot` starts without
+    /// Termux's `LD_PRELOAD`.
     pub fn fake_proot_with_env(&self) -> PathBuf {
         let script = self.prefix().join("bin/proot");
         let body = format!(
-            "#!{}\nprintf '%s\\n' \"$@\" > {}\n{} > {}\nexit 0\n",
+            "#!{}\nprintf '%s\\n' \"$@\" > {}\nexport -p > {}\nexit 0\n",
             tool("sh").display(),
             quote(&self.path("args")),
-            quote(&tool("env")),
             quote(&self.path("env"))
         );
         fs::write(&script, body).unwrap();
