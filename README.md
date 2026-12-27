@@ -2,7 +2,7 @@
 
 Userspace OCI container runner for unrooted Android (Termux, aarch64). Graft pulls `linux/arm64` images, unpacks them under Termux private storage, and runs them without root.
 
-`oci-core` can anonymously pull a `linux/arm64` image into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `proot` and the native ptrace backend are still stubs. The `graft` CLI is still a scaffold.
+`oci-core` can anonymously pull a `linux/arm64` image into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. The native ptrace backend is still a stub, and the `graft` CLI is still a scaffold.
 
 Graft is a compatibility shim, not a security sandbox. Containers share Android’s network namespace. v1 targets F-Droid or GitHub Termux (`targetSdkVersion` 28). Play Store Termux is out of scope until that host decision is reopened.
 
@@ -59,6 +59,21 @@ cargo test -p graft spec
 `oci_core::pull` takes a Docker-style reference and a store root. `oci_core::extract` unpacks already-stored layers for a manifest digest into `<store>/images/sha256/<manifest-hex>/{rootfs,meta}`. After restart, `layers_from_manifest` reloads `layers[]` from the stored manifest blob. The default store is `~/.local/share/graft`, or `$GRAFT_STORE` when set. See [docs/decisions/001-oci-registry-pull.md](docs/decisions/001-oci-registry-pull.md) and [docs/decisions/002-oci-layer-extract.md](docs/decisions/002-oci-layer-extract.md).
 
 `oci_core::prepare_container(store, &extract_result, &run_options, &host_context)` merges the stored image config with `RunOptions` and publishes a writable copy at `<store>/containers/<id>/{rootfs,meta}`. The copy gets generated `etc/resolv.conf` and `etc/hosts`; the shared image tree is left unchanged. `oci_core::remove_container` deletes that copy. Production callers pass `HostContext::from_process()`. When neither Termux nor Android supplies a nameserver, the fallback is `1.1.1.1` and `8.8.8.8`, overridable with `RunOptions.fallback_dns` or `GRAFT_DNS_FALLBACK` (comma-separated IP addresses). See [docs/decisions/003-oci-runtime-spec.md](docs/decisions/003-oci-runtime-spec.md).
+
+`backend_proot::ProotBackend::default().exec(&spec)` runs a `RuntimeSpec` with Termux `proot` and returns the guest’s exit status. The guest sees only `RuntimeSpec.env`, and the image must provide `/usr/bin/env` or `/bin/env`. Set `GRAFT_PROOT_NO_SECCOMP=1` to pass `PROOT_NO_SECCOMP=1` to `proot` on a device that needs it; the default leaves `proot`’s seccomp acceleration on. See [docs/decisions/004-proot-backend.md](docs/decisions/004-proot-backend.md).
+
+The `proot` backend’s host tests use a fake `proot` script and need no `proot` install:
+
+```bash
+cargo test -p backend-proot
+```
+
+On a Termux phone, the ignored device test pulls `alpine:latest` and runs it with the real `proot`:
+
+```bash
+pkg install proot
+cargo test -p graft --test device_proot -- --ignored --nocapture
+```
 
 The CLI is a scaffold. `--help` prints that the runner is not implemented, and `graft run` only echoes its arguments:
 

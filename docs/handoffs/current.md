@@ -1,11 +1,11 @@
 # Handoff: Run a prepared rootfs with Termux proot and a cleaned environment
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-27  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** complete
 
-The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `crates/backend-proot/src/lib.rs` is still a stub whose `exec` returns `Err("backend-proot is a scaffold stub")`. `oci-core` can already pull, extract, and prepare a container, and `crates/cli/src/spec.rs` maps that container onto `RuntimeSpec`.
+The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `crates/backend-proot` now implements `ProotBackend::exec`. `oci-core` can already pull, extract, and prepare a container, and `crates/cli/src/spec.rs` maps that container onto `RuntimeSpec`.
 
 All decisions for this feature are in **Locked decisions**. No open decisions remain.
 
@@ -15,7 +15,7 @@ All decisions for this feature are in **Locked decisions**. No open decisions re
 |-------|-------|
 | Feature id | `proot-backend` |
 | Parent issue | #32 — https://github.com/SpektrNO/graft/issues/32 |
-| Open tasks | `spec` (#33), `oci` (#34), `runtime` (#35), `backend` (#36), `cli` (#37), `verify` (#38), `docs` (#39) |
+| Open tasks | Implementation complete. `spec` (#33), `oci` (#34), `runtime` (#35), `backend` (#36), `cli` (#37), `verify` (#38), and `docs` (#39) remain open because this environment’s GitHub token cannot write to issues (`Resource not accessible by integration`). Close #33–#39 when a writer token is available. Parent #32 stays open until the PR merges. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -534,24 +534,27 @@ None. Every choice for this feature is in **Locked decisions** and **Behavior sp
 
 ## Implementation result
 
-*(Developer agent fills this section.)*
-
 ### Changes
 
--
+- `backend-proot` implements `ProotBackend::exec`. `src/command.rs` validates the spec, locates `proot`, and builds the argument list and the minimal `proot` environment. `src/guest.rs` resolves the guest `/usr/bin/env` or `/bin/env` through symlinks and binds. `src/signals.rs` polls `proot` and forwards signals to its child. `src/sys.rs` confines the `libc` signal calls and restores dispositions in `Drop`.
+- `ProotHost` and `ProotBackend::with_host` let tests supply host facts. `libc = "0.2"` is the only new dependency of the crate.
+- `crates/backend-proot/tests/backend.rs` and `tests/signals.rs` run `exec` against a fake `proot` script, with shared fixtures in `tests/common/mod.rs`.
+- `crates/cli/tests/device_proot.rs` adds the ignored Alpine device test. `oci-core`, `runtime-api`, `backend-ptrace`, and the `graft` binary were not changed.
+- README, ADR 004, `docs/learn/proot-backend.md`, and the status lines in `docs/learn/README.md` describe the feature.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] How tested: `cargo fmt --all -- --check`; `cargo test -p backend-proot` on rustc 1.83 (26 passed: 18 unit, 5 in `tests/backend.rs`, 3 in `tests/signals.rs`); `cargo check -p backend-proot --all-targets --target aarch64-linux-android`; `cargo tree -p backend-proot` shows only `libc` and `runtime-api`; `cargo +stable build --workspace`; `cargo +stable test --workspace` (99 passed, 1 ignored device test); `cargo +stable run -p graft -- --help` and `cargo +stable run -p graft -- run alpine:latest sh` behave as before. The workspace was built with stable rustc 1.101 because the locked `zeroize` 1.9.2 requires 1.85. A throwaway, uncommitted test against a Termux `proot` fork build and an x86_64 Alpine rootfs confirmed environment separation, fake root, exit codes 0, 7, and 127, `--link2symlink`, and forwarding of all six signals. The lesson’s host examples were run.
+- [x] What remains manual: `cargo test -p graft --test device_proot -- --ignored --nocapture` on an aarch64 Termux phone.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None in the locked behavior. Clarifications: NUL in `rootfs` is rejected during validation; guest lookup treats a missing parent of a bind mount point as a directory, as `proot` does; `tests/backend.rs` compares the recorded arguments and environment with the specified layout, since `build_command` is crate-private; the signal test readiness check also accepts a `sleep` child identified by `/proc/<pid>/cmdline` or `exe`, for multi-call binaries.
 
 ### Follow-ups
 
--
+- `cli-run` parses flags into `RunOptions`, prepares the container, and calls `ProotBackend::default().exec(&spec)`.
+- Close task issues #33–#39 with a writer token.
 
 ---
 
