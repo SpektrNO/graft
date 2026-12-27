@@ -107,7 +107,7 @@ impl Run {
              {sleep} 10\n\
              exit $?",
             ready = quote(&fixture.path("ready")),
-            sleep = quote(&sleep),
+            sleep = launch(&sleep),
         ));
         let spec = fixture.spec.clone();
         let handle = thread::spawn(move || backend.exec(&spec));
@@ -145,6 +145,30 @@ fn own_copy(fixture: &Fixture, source: &Path, name: &str) -> PathBuf {
     let copy = fixture.path(name);
     fs::copy(source, &copy).unwrap();
     copy
+}
+
+/// Set by `termux-exec` when it starts programs through Android's system linker.
+const LINKER_EXE: &str = "TERMUX_EXEC__PROC_SELF_EXE";
+const SYSTEM_LINKER: &str = if cfg!(target_pointer_width = "64") {
+    "/system/bin/linker64"
+} else {
+    "/system/bin/linker"
+};
+
+fn linker_mode() -> bool {
+    std::env::var_os(LINKER_EXE).is_some()
+}
+
+/// Shell command that starts `program` from a fake `proot`, which has no
+/// `LD_PRELOAD`. In system-linker mode the child goes through the system
+/// linker and names itself in `LINKER_EXE`, so `/proc/<pid>/exe` tells it apart.
+fn launch(program: &Path) -> String {
+    let path = quote(program);
+    if linker_mode() {
+        format!("{LINKER_EXE}={path} {SYSTEM_LINKER} {path}")
+    } else {
+        path
+    }
 }
 
 fn children_of(parent: u32) -> Vec<u32> {
@@ -241,7 +265,7 @@ fn holds_signals_past_startup_probes() {
              exit $?",
             probe = quote(&fixture.path("probe")),
             fifo = quote(&fifo),
-            sleep = quote(&own_sleep(&fixture)),
+            sleep = launch(&own_sleep(&fixture)),
         ));
         let spec = fixture.spec.clone();
         let handle = thread::spawn(move || backend.exec(&spec));
@@ -268,7 +292,15 @@ fn forwards_when_proot_and_guest_share_a_binary() {
             std::process::exit(0);
         }
         Ok("proot") => {
-            let status = Command::new(std::env::var_os(GUEST).unwrap())
+            let guest = std::env::var_os(GUEST).unwrap();
+            let mut command = if linker_mode() {
+                let mut command = Command::new(SYSTEM_LINKER);
+                command.arg(&guest).env(LINKER_EXE, &guest);
+                command
+            } else {
+                Command::new(&guest)
+            };
+            let status = command
                 .args(["--exact", NAME])
                 .env(ROLE, "guest")
                 .stdout(Stdio::null())
@@ -289,10 +321,19 @@ fn forwards_when_proot_and_guest_share_a_binary() {
         let guest = own_copy(&fixture, &exe, "guest");
         let backend = fixture.fake_proot(&format!(
             "echo $$ > {ready}\n\
-             {ROLE}=proot {GUEST}={guest} exec {exe} --exact {NAME} > /dev/null",
+             {ROLE}=proot {GUEST}={guest} {linker_env}exec {exe} --exact {NAME} > /dev/null",
             ready = quote(&fixture.path("ready")),
             guest = quote(&guest),
-            exe = quote(&exe),
+            linker_env = if linker_mode() {
+                format!("{LINKER_EXE}={} ", quote(&exe))
+            } else {
+                String::new()
+            },
+            exe = if linker_mode() {
+                format!("{SYSTEM_LINKER} {}", quote(&exe))
+            } else {
+                quote(&exe)
+            },
         ));
         let spec = fixture.spec.clone();
         let handle = thread::spawn(move || backend.exec(&spec));
