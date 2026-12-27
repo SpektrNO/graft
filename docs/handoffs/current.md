@@ -5,7 +5,7 @@
 **Design agent:** spec complete  
 **Developer agent:** complete
 
-The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `crates/oci-core/src/config.rs` is still a stub. `runtime-api` defines `BindMount`, `RuntimeSpec`, and `RuntimeBackend`, and nothing fills or runs a spec yet.
+The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `crates/oci-core/src/config.rs` and `container.rs` now merge image config and prepare containers. `runtime-api` defines `BindMount`, `RuntimeSpec`, and `RuntimeBackend`, and no backend runs a spec yet.
 
 All decisions for this feature are in **Locked decisions**. The user accepted the fallback DNS resolver and the container copy strategy on 2026-12-27, so no open decisions remain.
 
