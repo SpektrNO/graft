@@ -236,7 +236,21 @@ After Status `done` (full, lean, or `/implement-handoff`):
 4. `gh pr create` with body including **`Closes #<parent>`**.
 5. Return PR URL; optional comment on parent issue.
 
+### `/spec-only` pull request
+
 `/spec-only` (full): skip Phase 3 unless asked for a draft PR.
+
+If a spec PR is opened, the parent feature issue must stay open after it merges. GitHub reads a closing keyword followed by an issue number as an instruction to close that issue, even when the sentence negates it (for example, "Do not close #N").
+
+1. Refer to the parent with plain wording, such as `Parent feature: #24. The parent issue stays open until implementation lands.`
+2. Never put `close`, `fix`, or `resolve`, or any of their variants (`closes`, `closed`, `fixes`, `fixed`, `resolves`, `resolved`), directly before an issue number in the PR body or commit messages.
+3. Before merge, confirm the PR's closing issue references are empty:
+
+   ```bash
+   gh pr view <pr#> --json closingIssuesReferences
+   ```
+
+   The result must be `{"closingIssuesReferences":[]}`. If it lists an issue, remove the closing keyword or unlink the issue, then check again.
 
 ---
 

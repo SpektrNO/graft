@@ -99,6 +99,20 @@ Workers **commit and push on the feature branch after each closed task** (adequa
 
 Agents follow `.cursor/skills/spec-and-implement/SKILL.md`: **full** mode Task-launches workers; **lean** (`/lean-implement` or `--lean`) does thin handoff + implement in the supervisor chat. Then open the PR.
 
+### Spec pull requests
+
+A spec PR (`/spec-only`) merges before implementation, so the parent feature issue must stay open. GitHub reads a closing keyword followed by an issue number as an instruction to close that issue, even when the sentence negates it (for example, "Do not close #N").
+
+1. Refer to the parent with plain wording, such as `Parent feature: #24. The parent issue stays open until implementation lands.`
+2. Never put `close`, `fix`, or `resolve`, or any of their variants (`closes`, `closed`, `fixes`, `fixed`, `resolves`, `resolved`), directly before an issue number in the PR body or commit messages.
+3. Before merge, confirm the PR's closing issue references are empty:
+
+   ```bash
+   gh pr view <pr#> --repo SpektrNO/graft --json closingIssuesReferences
+   ```
+
+   The result must be `{"closingIssuesReferences":[]}`. If it lists an issue, remove the closing keyword or unlink the issue, then check again.
+
 ## Feature done + PR open
 
 Use this checklist when implementation is complete and you are opening (or have opened) a PR.
@@ -130,7 +144,7 @@ gh issue close <task#> --repo "$REPO" --comment "Completed in PR #$PR"
 
 **Epic issues:** leave open until the whole backlog section is shipped. There is no close script for epics.
 
-**Parent feature issues:** stay open until PR merge. Task sub-issues close as work finishes. Use `Closes #<feature>` in the PR description (plus linked `feature/<id>` branch) for auto-close.
+**Parent feature issues:** stay open until the implementation PR merges. Task sub-issues close as work finishes. Use `Closes #<feature>` in the implementation PR description (plus linked `feature/<id>` branch) for auto-close. For spec PRs, follow [Spec pull requests](#spec-pull-requests).
 
 ## Bulk create issues from backlog
 
