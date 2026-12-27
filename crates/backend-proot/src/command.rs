@@ -48,6 +48,12 @@ pub(crate) fn build_command(spec: &RuntimeSpec, host: &ProotHost) -> Result<Proo
     Ok(ProotCommand { program, args, env })
 }
 
+pub(crate) fn check_host(host: &ProotHost) -> Result<(), String> {
+    locate_proot(host)?;
+    proot_env(host)?;
+    Ok(())
+}
+
 fn has_nul(value: &OsStr) -> bool {
     value.as_bytes().contains(&0)
 }

@@ -61,6 +61,15 @@ impl ProotBackend {
     pub fn with_host(host: ProotHost) -> Self {
         Self { host: Some(host) }
     }
+
+    /// Check that `proot` can be found and its host settings are valid.
+    /// Starts no process.
+    pub fn check_host(&self) -> Result<(), String> {
+        match &self.host {
+            Some(host) => command::check_host(host),
+            None => command::check_host(&ProotHost::from_process()),
+        }
+    }
 }
 
 impl RuntimeBackend for ProotBackend {

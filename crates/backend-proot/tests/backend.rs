@@ -243,3 +243,32 @@ fn spawn_failure_is_an_error() {
     let err = backend.exec(&f.spec).unwrap_err();
     assert!(err.contains("cannot spawn proot"), "{err}");
 }
+
+#[test]
+fn check_host_starts_nothing() {
+    let _lock = script_lock();
+    let f = Fixture::new();
+    let backend = recorder(&f, RECORDER, None);
+    assert_eq!(backend.check_host(), Ok(()));
+    assert!(!f.path("args").exists());
+
+    let backend = f.backend(f.path(RECORDER), Some("1"));
+    assert_eq!(backend.check_host(), Ok(()));
+}
+
+#[test]
+fn check_host_reports_missing_proot_and_bad_settings() {
+    let f = Fixture::new();
+    let backend = ProotBackend::with_host(backend_proot::ProotHost {
+        prefix: Some(f.base.clone()),
+        path: Some(f.base.clone().into_os_string()),
+        tmpdir: Some(f.base.clone()),
+        ..Default::default()
+    });
+    let err = backend.check_host().unwrap_err();
+    assert!(err.contains("pkg install proot"), "{err}");
+
+    let backend = f.backend(f.spec.rootfs.join("usr/bin/env"), Some("yes"));
+    let err = backend.check_host().unwrap_err();
+    assert!(err.contains("GRAFT_PROOT_NO_SECCOMP"), "{err}");
+}
