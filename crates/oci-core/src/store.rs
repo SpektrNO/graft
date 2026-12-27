@@ -19,6 +19,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// <root>/tmp/
 /// <root>/images/sha256/<manifest-hex>/{rootfs,meta}
 /// <root>/containers/<id>/{rootfs,meta}
+/// <root>/refs/sha256/<key>
 /// ```
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -67,6 +68,28 @@ impl Store {
 
     pub fn container_dir(&self, id: &str) -> PathBuf {
         self.containers_dir().join(id)
+    }
+
+    /// Directory of image reference mappings. Created on the first write.
+    pub fn refs_dir(&self) -> PathBuf {
+        self.root.join("refs").join("sha256")
+    }
+
+    pub(crate) fn ref_path(&self, key: &Digest) -> PathBuf {
+        self.refs_dir().join(key.hex())
+    }
+
+    /// Atomically replace the mapping stored under `key`.
+    pub(crate) fn write_ref(&self, key: &Digest, manifest: &Digest) -> Result<()> {
+        fs::create_dir_all(self.tmp_dir())?;
+        fs::create_dir_all(self.refs_dir())?;
+        let tmp_path = self.tmp_dir().join(temp_name());
+        let result = fs::write(&tmp_path, format!("{manifest}\n"))
+            .and_then(|()| fs::rename(&tmp_path, self.ref_path(key)));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        Ok(result?)
     }
 
     pub fn blob_path(&self, digest: &Digest) -> PathBuf {
