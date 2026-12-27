@@ -136,7 +136,7 @@ Signals that were already ignored stay ignored, so `nohup` keeps working. If Gra
 
 `waitpid` returns an encoded integer. For a normal exit the exit code is in bits 8–15. For a signal death the signal number is in the low 7 bits. Rust decodes it with `ExitStatus::code()` and `ExitStatusExt::signal()`.
 
-Shells report a signal death as `128 + signal`, so `SIGTERM` (15) becomes 143. Graft uses the same convention. Termux `proot` 5.1.107.104 and later already exit with `128 + signal` when the guest dies from a signal. Older builds exit with 255.
+Shells report a signal death as `128 + signal`, so `SIGTERM` (15) becomes 143. Graft uses the same convention. Termux `proot` 5.1.107.104 and later already exit with `128 + signal` when the guest dies from a signal. Older builds return the status of the last guest process that exited normally, or 255 if none did. On 5.1.107.98, `sh -c '/bin/true; kill -TERM $$'` returns 0.
 
 ### What Phase 1 deliberately does not do
 
