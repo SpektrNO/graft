@@ -2,12 +2,15 @@
 
 use std::io;
 use std::mem;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::ptr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::time::Duration;
 
 use crate::signals::{should_forward, FORWARDED};
 
 static PENDING: AtomicU32 = AtomicU32::new(0);
+static SHUTDOWN: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn record(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     // SAFETY: with SA_SIGINFO the kernel passes a valid siginfo_t.
@@ -17,7 +20,11 @@ extern "C" fn record(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut li
     }
 }
 
-/// Installed forwarding handlers. Dropping the guard restores the previous dispositions.
+extern "C" fn record_shutdown(signal: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    let _ = SHUTDOWN.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+}
+
+/// Installed handlers. Dropping the guard restores the previous dispositions.
 pub(crate) struct SignalGuard {
     saved: Vec<(libc::c_int, libc::sigaction)>,
 }
@@ -25,10 +32,19 @@ pub(crate) struct SignalGuard {
 impl SignalGuard {
     pub(crate) fn install() -> io::Result<Self> {
         PENDING.store(0, Ordering::SeqCst);
+        Self::install_for(&FORWARDED, record as *const () as libc::sighandler_t)
+    }
+
+    pub(crate) fn install_shutdown(signals: &[i32]) -> io::Result<Self> {
+        SHUTDOWN.store(0, Ordering::SeqCst);
+        Self::install_for(signals, record_shutdown as *const () as libc::sighandler_t)
+    }
+
+    fn install_for(signals: &[i32], handler: libc::sighandler_t) -> io::Result<Self> {
         let mut guard = Self {
-            saved: Vec::with_capacity(FORWARDED.len()),
+            saved: Vec::with_capacity(signals.len()),
         };
-        for signal in FORWARDED {
+        for &signal in signals {
             // SAFETY: an all-zero sigaction is a valid value to be filled in.
             let mut previous: libc::sigaction = unsafe { mem::zeroed() };
             // SAFETY: a null new action only reads the current one into `previous`.
@@ -41,9 +57,9 @@ impl SignalGuard {
 
             // SAFETY: an all-zero sigaction is a valid value to be filled in.
             let mut action: libc::sigaction = unsafe { mem::zeroed() };
-            action.sa_sigaction = record as *const () as libc::sighandler_t;
+            action.sa_sigaction = handler;
             action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
-            // SAFETY: `sa_mask` is a valid sigset_t and `record` has the SA_SIGINFO signature.
+            // SAFETY: `sa_mask` is a valid sigset_t and `handler` has the SA_SIGINFO signature.
             let result = unsafe {
                 libc::sigemptyset(&mut action.sa_mask);
                 libc::sigaction(signal, &action, ptr::null_mut())
@@ -73,6 +89,47 @@ pub(crate) fn take_pending() -> u32 {
 
 pub(crate) fn requeue_pending(bits: u32) {
     PENDING.fetch_or(bits, Ordering::SeqCst);
+}
+
+pub(crate) fn shutdown_signal() -> Option<i32> {
+    match SHUTDOWN.load(Ordering::SeqCst) {
+        0 => None,
+        signal => Some(signal),
+    }
+}
+
+/// Wait up to `timeout` until `fd` is readable or closed.
+pub(crate) fn readable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
+    // SAFETY: `poll` is one valid pollfd for the duration of the call.
+    match unsafe { libc::poll(&mut poll, 1, millis) } {
+        0 => Ok(false),
+        n if n > 0 => Ok(true),
+        _ => {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Kill every process in the group led by `leader`.
+pub(crate) fn kill_group(leader: u32) {
+    let Ok(leader) = libc::pid_t::try_from(leader) else {
+        return;
+    };
+    if leader > 0 {
+        // SAFETY: kill has no memory-safety preconditions.
+        unsafe { libc::kill(-leader, libc::SIGKILL) };
+    }
 }
 
 /// Send `signal` to one process. Failures such as an exited process are ignored.

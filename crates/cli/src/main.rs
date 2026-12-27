@@ -3,6 +3,7 @@
 mod args;
 mod run;
 mod spec;
+mod tui;
 
 use std::env;
 use std::process::ExitCode;
@@ -18,6 +19,7 @@ fn main() -> ExitCode {
         Ok(Invocation::Run(request)) => {
             ExitCode::from(run::run(&request, &run::RunContext::from_process()))
         }
+        Ok(Invocation::Tui) => ExitCode::from(tui::run(run::RunContext::from_process())),
         Err(err) => {
             eprintln!("graft: {err}");
             eprintln!("{}", args::USAGE_HINT);

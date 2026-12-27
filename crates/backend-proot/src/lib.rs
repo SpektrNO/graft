@@ -3,18 +3,21 @@
 //! [`ProotBackend`] runs a prepared [`RuntimeSpec`] under `proot` with exactly
 //! the spec's environment and forwards signals to the guest.
 
+mod capture;
 mod command;
 mod guest;
 mod signals;
 mod sys;
 
 use std::ffi::OsString;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 
 use runtime_api::{RuntimeBackend, RuntimeSpec};
+
+pub use capture::{OutputStream, ShutdownSignals, StopHandle};
 
 /// Signal dispositions are process-wide, so only one `exec` runs at a time.
 static EXEC_LOCK: Mutex<()> = Mutex::new(());
@@ -70,16 +73,58 @@ impl ProotBackend {
             None => command::check_host(&ProotHost::from_process()),
         }
     }
-}
 
-impl RuntimeBackend for ProotBackend {
-    fn exec(&self, spec: &RuntimeSpec) -> Result<i32, String> {
+    fn command(&self, spec: &RuntimeSpec) -> Result<(PathBuf, Command), String> {
         let built = match &self.host {
             Some(host) => command::build_command(spec, host)?,
             None => command::build_command(spec, &ProotHost::from_process())?,
         };
         let mut process = Command::new(&built.program);
         process.args(&built.args).env_clear().envs(built.env);
+        Ok((built.program, process))
+    }
+
+    /// Run `spec` with empty stdin and pass its stdout and stderr to `output`.
+    ///
+    /// `proot` starts in its own process group, and this process's signal
+    /// dispositions are left alone. Only `stop` ends the guest early. When
+    /// `stop` was requested before the start, nothing is spawned and the
+    /// result is `128 + SIGTERM`.
+    pub fn exec_captured(
+        &self,
+        spec: &RuntimeSpec,
+        stop: &StopHandle,
+        output: impl Fn(OutputStream, &[u8]) + Sync,
+    ) -> Result<i32, String> {
+        let (program, mut process) = self.command(spec)?;
+        process
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+
+        let status = {
+            let _lock = EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if stop.is_requested() {
+                return Ok(128 + libc::SIGTERM);
+            }
+            let mut child = process
+                .spawn()
+                .map_err(|e| format!("cannot spawn proot {}: {e}", program.display()))?;
+            let stdout = child.stdout.take().expect("stdout is piped");
+            let stderr = child.stderr.take().expect("stderr is piped");
+            capture::drain_while(stdout, stderr, &output, || {
+                signals::wait_captured(&mut child, stop)
+            })
+            .map_err(|e| format!("cannot wait for proot: {e}"))?
+        };
+        exit_code(status)
+    }
+}
+
+impl RuntimeBackend for ProotBackend {
+    fn exec(&self, spec: &RuntimeSpec) -> Result<i32, String> {
+        let (program, mut process) = self.command(spec)?;
 
         let status = {
             let _lock = EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -87,7 +132,7 @@ impl RuntimeBackend for ProotBackend {
                 .map_err(|e| format!("cannot install signal handlers: {e}"))?;
             let mut child = process
                 .spawn()
-                .map_err(|e| format!("cannot spawn proot {}: {e}", built.program.display()))?;
+                .map_err(|e| format!("cannot spawn proot {}: {e}", program.display()))?;
             signals::wait_forwarding(&mut child)
                 .map_err(|e| format!("cannot wait for proot: {e}"))?
         };

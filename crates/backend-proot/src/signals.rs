@@ -5,8 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::capture::StopHandle;
 use crate::sys;
 
 /// Signals forwarded to the guest, in ascending order.
@@ -27,15 +28,47 @@ pub(crate) fn should_forward(si_code: i32) -> bool {
 }
 
 pub(crate) fn wait_forwarding(child: &mut Child) -> io::Result<ExitStatus> {
+    wait_with(child, None)
+}
+
+/// Wait for a captured `proot`, delivering only the stop handle's `SIGTERM`.
+pub(crate) fn wait_captured(child: &mut Child, stop: &StopHandle) -> io::Result<ExitStatus> {
+    wait_with(child, Some(stop))
+}
+
+fn wait_with(child: &mut Child, stop: Option<&StopHandle>) -> io::Result<ExitStatus> {
+    let mut stopping: Option<Instant> = None;
+    let mut held = 0;
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
         }
-        let pending = sys::take_pending();
+        let pending = match stop {
+            None => sys::take_pending(),
+            Some(stop) => {
+                let requests = stop.requests();
+                if requests > 0 && stopping.is_none() {
+                    stopping = Some(Instant::now());
+                    held = 1 << libc::SIGTERM;
+                }
+                if let Some(since) = stopping {
+                    if requests > 1 || since.elapsed() >= stop.grace() {
+                        sys::kill_group(child.id());
+                        let _ = child.kill();
+                        return child.wait();
+                    }
+                }
+                std::mem::take(&mut held)
+            }
+        };
         if pending != 0 {
             let guests = guests_of(child.id());
             if guests.is_empty() {
-                sys::requeue_pending(pending);
+                if stop.is_some() {
+                    held = pending;
+                } else {
+                    sys::requeue_pending(pending);
+                }
             } else {
                 for signal in FORWARDED {
                     if pending & (1 << signal) != 0 {

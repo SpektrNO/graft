@@ -87,6 +87,19 @@ fn help_goes_to_stdout() {
 }
 
 #[test]
+fn tui_needs_a_terminal() {
+    let _lock = script_lock();
+    let f = Fixture::new();
+    let output = run(&f, &["tui"]);
+    assert_failure(&output);
+    assert!(
+        output.stderr.contains("needs a terminal"),
+        "{}",
+        output.stderr
+    );
+}
+
+#[test]
 fn usage_errors_exit_125() {
     let _lock = script_lock();
     let f = Fixture::new();
@@ -307,5 +320,188 @@ fn registry_environment_is_read_and_kept_from_proot() {
     assert!(seen.contains("PROOT_TMP_DIR="), "{seen}");
     for secret in ["alice", "s3cret-pass", "GRAFT_REGISTRY"] {
         assert!(!seen.contains(secret), "{secret} reached proot: {seen}");
+    }
+}
+
+/// A `graft tui` process attached to a pseudo-terminal.
+struct Pty {
+    master: fs::File,
+    child: std::process::Child,
+    seen: Vec<u8>,
+}
+
+impl Pty {
+    fn open(f: &Fixture) -> Self {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        let (mut master, mut slave) = (0, 0);
+        let size = libc::winsize {
+            ws_row: 24,
+            ws_col: 60,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: the pointers refer to live locals of the expected types.
+        let result = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &size,
+            )
+        };
+        assert_eq!(result, 0);
+        // SAFETY: openpty returned two owned descriptors.
+        let (master, slave) =
+            unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+        // SAFETY: setting close-on-exec on an owned descriptor.
+        unsafe {
+            use std::os::fd::AsRawFd;
+            libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        let mut command = graft(f);
+        command
+            .arg("tui")
+            .env("TERM", "xterm")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave);
+        // SAFETY: setsid and ioctl are async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        Self {
+            master,
+            child,
+            seen: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        self.seen.clear();
+        self.master.write_all(bytes).unwrap();
+    }
+
+    fn read_some(&mut self) {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let mut poll = libc::pollfd {
+            fd: self.master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `poll` is one valid pollfd.
+        if unsafe { libc::poll(&mut poll, 1, 50) } > 0 {
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = self.master.read(&mut buf) {
+                self.seen.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+
+    fn wait_for(&mut self, text: &str) {
+        let start = std::time::Instant::now();
+        while !String::from_utf8_lossy(&self.seen).contains(text) {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "no {text:?} in {:?}",
+                String::from_utf8_lossy(&self.seen)
+            );
+            self.read_some();
+        }
+    }
+
+    fn signal(&self, signal: i32) {
+        // SAFETY: kill has no memory-safety preconditions.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+    }
+
+    fn exit_code(&mut self) -> i32 {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code().expect("graft exited normally");
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(15));
+            self.read_some();
+        }
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn tui_runs_an_image_in_a_terminal() {
+    let _lock = script_lock();
+    let f = Fixture::new();
+    seed(&f);
+    f.fake_proot_body("echo from-guest\nexit 0");
+    let mut pty = Pty::open(&f);
+    pty.wait_for("Graft");
+    pty.send(b"example.com/test/app\r");
+    pty.wait_for("from-guest");
+    pty.wait_for("exited");
+    assert_eq!(f.containers(), 0);
+    pty.send(b"\t\t\r");
+    assert_eq!(pty.exit_code(), 0);
+}
+
+#[test]
+fn tui_exits_when_the_terminal_hangs_up() {
+    let _lock = script_lock();
+    let f = Fixture::new();
+    let mut pty = Pty::open(&f);
+    pty.wait_for("Graft");
+    pty.master = fs::File::open("/dev/null").unwrap();
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = pty.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(128 + libc::SIGHUP));
+}
+
+#[test]
+fn tui_cleans_up_on_termination_signals() {
+    let _lock = script_lock();
+    for signal in [libc::SIGHUP, libc::SIGTERM] {
+        let f = Fixture::new();
+        seed(&f);
+        let fifo = f.path("fifo");
+        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `path` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        f.fake_proot_body(&format!("echo serving\nread line < '{}'", fifo.display()));
+        let mut pty = Pty::open(&f);
+        pty.wait_for("Graft");
+        pty.send(b"example.com/test/app\r");
+        pty.wait_for("serving");
+        assert_eq!(f.containers(), 1);
+        pty.signal(signal);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(pty.child.try_wait().unwrap().is_none());
+        // Release the fake guest so the test need not wait out the grace period.
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo);
+        assert_eq!(pty.exit_code(), 128 + signal);
+        assert_eq!(f.containers(), 0);
     }
 }
