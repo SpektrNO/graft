@@ -32,7 +32,7 @@ pub(crate) fn wait_forwarding(child: &mut Child) -> io::Result<ExitStatus> {
         }
         let pending = sys::take_pending();
         if pending != 0 {
-            let guests = children_of(child.id());
+            let guests = guests_of(child.id());
             if guests.is_empty() {
                 sys::requeue_pending(pending);
             } else {
@@ -47,6 +47,19 @@ pub(crate) fn wait_forwarding(child: &mut Child) -> io::Result<ExitStatus> {
         }
         thread::sleep(POLL_INTERVAL);
     }
+}
+
+/// Children of `proot` that have executed another program. `proot`'s startup
+/// probes, and the guest before its `execvp`, still run `proot`'s executable.
+fn guests_of(proot: u32) -> Vec<u32> {
+    let exe = |pid: u32| fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let Some(own) = exe(proot) else {
+        return Vec::new();
+    };
+    children_of(proot)
+        .into_iter()
+        .filter(|&pid| exe(pid).is_some_and(|child| child != own))
+        .collect()
 }
 
 fn children_of(parent: u32) -> Vec<u32> {

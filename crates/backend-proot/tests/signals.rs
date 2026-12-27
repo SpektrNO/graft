@@ -206,6 +206,46 @@ fn forwards_each_signal_to_the_guest() {
 }
 
 #[test]
+fn holds_signals_past_startup_probes() {
+    isolated("holds_signals_past_startup_probes", || {
+        let fixture = Fixture::new();
+        let fifo = fixture.path("fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        // The subshell stands in for proot's startup probe: it shares the
+        // executable of the fake proot and has default dispositions.
+        let backend = fixture.fake_proot(&format!(
+            "trap ':' HUP INT QUIT USR1 USR2 TERM\n\
+             (\n\
+             trap - HUP INT QUIT USR1 USR2 TERM\n\
+             echo ready > {probe}\n\
+             read line < {fifo}\n\
+             exit 0\n\
+             )\n\
+             [ $? -eq 0 ] || exit 99\n\
+             {sleep} 10\n\
+             exit $?",
+            probe = quote(&fixture.path("probe")),
+            fifo = quote(&fifo),
+            sleep = quote(&tool("sleep")),
+        ));
+        let spec = fixture.spec.clone();
+        let handle = thread::spawn(move || backend.exec(&spec));
+
+        wait_until("the probe", || fixture.path("probe").exists().then_some(()));
+        signal_self(libc::SIGTERM);
+        thread::sleep(Duration::from_millis(200));
+        assert!(!handle.is_finished(), "the signal ended the startup probe");
+        fs::write(&fifo, b"go\n").unwrap();
+
+        wait_until("exec to return", || handle.is_finished().then_some(()));
+        assert_eq!(handle.join().unwrap(), Ok(128 + libc::SIGTERM));
+    });
+}
+
+#[test]
 fn restores_previous_dispositions() {
     isolated("restores_previous_dispositions", || {
         let before = dispositions();

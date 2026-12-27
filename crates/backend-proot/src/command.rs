@@ -65,6 +65,9 @@ fn validate(spec: &RuntimeSpec) -> Result<(), String> {
             "command `{argv0}` contains `=`, which env would read as an assignment"
         ));
     }
+    if argv0 == "-" {
+        return Err("command `-` would be read by env as `-i`".into());
+    }
 
     let rootfs = &spec.rootfs;
     if has_nul(rootfs.as_os_str()) {
@@ -111,7 +114,11 @@ fn validate(spec: &RuntimeSpec) -> Result<(), String> {
         if guest.contains('\0') {
             return Err(format!("binds[{i}].guest contains a NUL byte"));
         }
-        if !guest.starts_with('/') || guest == "/" || guest.contains(':') || guest.ends_with('!') {
+        if !guest.starts_with('/')
+            || guest::normalize(guest).is_empty()
+            || guest.contains(':')
+            || guest.ends_with('!')
+        {
             return Err(format!("invalid bind guest `{guest}`"));
         }
     }
@@ -289,6 +296,7 @@ mod tests {
             error_with(&f, |s| s.entrypoint_argv[1] = "a\0b".into()).contains("entrypoint_argv")
         );
         assert!(error_with(&f, |s| s.entrypoint_argv[0] = "a=b".into()).contains("a=b"));
+        assert!(error_with(&f, |s| s.entrypoint_argv[0] = "-".into()).contains("`-`"));
     }
 
     #[test]
@@ -314,6 +322,10 @@ mod tests {
             (colon, "/mnt"),
             (f.base.clone(), "mnt"),
             (f.base.clone(), "/"),
+            (f.base.clone(), "//"),
+            (f.base.clone(), "/."),
+            (f.base.clone(), "/.."),
+            (f.base.clone(), "/mnt/.."),
             (f.base.clone(), "/mnt:ro"),
             (f.base.clone(), "/mnt!"),
             (f.base.clone(), "/mnt\0"),
