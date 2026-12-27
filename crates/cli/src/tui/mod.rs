@@ -4,8 +4,10 @@ mod app;
 mod log;
 mod view;
 
+use std::cell::Cell;
 use std::io::{self, IsTerminal};
 use std::panic::{self, AssertUnwindSafe};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
@@ -212,17 +214,28 @@ pub(crate) fn run(context: RunContext) -> u8 {
     match result {
         Ok(()) => 0,
         Err(err) => {
-            eprintln!("graft: terminal error: {err}");
+            use std::io::Write;
+            let _ = writeln!(io::stderr(), "graft: terminal error: {err}");
             GRAFT_ERROR
         }
     }
 }
 
 fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut Terminal<CrosstermBackend<Output>>,
     session: &mut Session,
     shutdown: &ShutdownSignals,
 ) -> io::Result<()> {
+    // crossterm can spin forever once the terminal hangs up, so input is read
+    // on its own thread and this loop stays free to notice shutdown signals.
+    let (sender, input) = mpsc::channel();
+    thread::spawn(move || loop {
+        let event = event::read();
+        let failed = event.is_err();
+        if sender.send(event).is_err() || failed {
+            return;
+        }
+    });
     while !session.done {
         if shutdown.received().is_some() {
             break;
@@ -232,13 +245,17 @@ fn event_loop(
             break;
         }
         terminal.draw(|frame| view::draw(frame, &mut session.app))?;
-        if event::poll(TICK)? {
-            if let Event::Key(key) = event::read()? {
-                if let Some(key) = translate(key) {
-                    let action = session.app.key(key);
-                    session.act(action);
+        match input.recv_timeout(TICK) {
+            Ok(event) => {
+                if let Event::Key(key) = event? {
+                    if let Some(key) = translate(key) {
+                        let action = session.app.key(key);
+                        session.act(action);
+                    }
                 }
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     Ok(())
@@ -266,7 +283,8 @@ fn translate(key: KeyEvent) -> Option<Key> {
 
 /// Raw mode and the alternate screen, restored on drop.
 struct Screen {
-    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    closing: Rc<Cell<bool>>,
+    terminal: Terminal<CrosstermBackend<Output>>,
 }
 
 impl Screen {
@@ -280,10 +298,14 @@ impl Screen {
             }
         }));
         enable_raw_mode()?;
-        let opened = execute!(io::stdout(), EnterAlternateScreen)
-            .and_then(|()| Terminal::new(CrosstermBackend::new(io::stdout())));
+        let closing = Rc::new(Cell::new(false));
+        let opened = execute!(io::stdout(), EnterAlternateScreen).and_then(|()| {
+            Terminal::new(CrosstermBackend::new(Output {
+                closing: closing.clone(),
+            }))
+        });
         match opened {
-            Ok(terminal) => Ok(Self { terminal }),
+            Ok(terminal) => Ok(Self { terminal, closing }),
             Err(err) => {
                 restore();
                 Err(err)
@@ -294,7 +316,32 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
+        // ratatui reports a failed cursor restore with `eprintln!`, which
+        // panics once the terminal is gone.
+        self.closing.set(true);
+        let _ = self.terminal.show_cursor();
         restore();
+    }
+}
+
+/// Stdout that ignores write errors while the screen is closing.
+struct Output {
+    closing: Rc<Cell<bool>>,
+}
+
+impl io::Write for Output {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match io::stdout().write(buf) {
+            Err(_) if self.closing.get() => Ok(buf.len()),
+            result => result,
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match io::stdout().flush() {
+            Err(_) if self.closing.get() => Ok(()),
+            result => result,
+        }
     }
 }
 

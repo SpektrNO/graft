@@ -459,6 +459,24 @@ fn tui_runs_an_image_in_a_terminal() {
 }
 
 #[test]
+fn tui_exits_when_the_terminal_hangs_up() {
+    let _lock = script_lock();
+    let f = Fixture::new();
+    let mut pty = Pty::open(&f);
+    pty.wait_for("Graft");
+    pty.master = fs::File::open("/dev/null").unwrap();
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = pty.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(status.code(), Some(128 + libc::SIGHUP));
+}
+
+#[test]
 fn tui_cleans_up_on_termination_signals() {
     let _lock = script_lock();
     for signal in [libc::SIGHUP, libc::SIGTERM] {

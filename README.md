@@ -157,11 +157,11 @@ cargo build -p graft
 ./target/debug/graft tui
 ```
 
-- Enter an image such as `myuser/api` or `ghcr.io/org/api` and an optional tag, which defaults to `latest`. Username and password are optional as a pair and stay in memory only. Empty credential fields fall back to the `GRAFT_REGISTRY_*` variables.
+- Enter an image such as `stefanprodan/podinfo` or `ghcr.io/stefanprodan/podinfo` and an optional tag, which defaults to `latest`. Username and password are optional as a pair and stay in memory only. Empty credential fields fall back to the `GRAFT_REGISTRY_*` variables.
 - Tab or the arrow keys move between fields and buttons. Enter starts or stops the container. Ctrl-C stops it, and a second stop kills it. PgUp and PgDn scroll the log. Ctrl-U clears a field.
 - Start reuses a stored image and runs its default command. Pull again fetches the image again and starts it.
 - The container stops when you quit or close the terminal. Files written inside it are discarded.
-- A server in the container is reachable at `127.0.0.1:<port>`. Use port 1024 or higher.
+- A server in the container is reachable at `127.0.0.1:<port>`. `stefanprodan/podinfo` serves JSON at `http://127.0.0.1:9898`. Use port 1024 or higher.
 - For longer sessions, run `termux-wake-lock` and exempt Termux from battery optimization.
 
 See [docs/decisions/007-graft-tui.md](docs/decisions/007-graft-tui.md).

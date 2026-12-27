@@ -43,7 +43,12 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
 
     let password = app.masked_password();
     let rows = [
-        (Focus::Image, "Image", app.image.as_str(), "myuser/api"),
+        (
+            Focus::Image,
+            "Image",
+            app.image.as_str(),
+            "stefanprodan/podinfo",
+        ),
         (Focus::Tag, "Tag", app.tag.as_str(), "latest"),
         (
             Focus::Username,

@@ -2,7 +2,7 @@
 
 ## What this feature is
 
-`graft tui` opens a full-screen view in the terminal. You type an image, an optional tag, and optional registry credentials, then press Enter. Graft runs the image in the background of the same process and shows its output in a log. The container stops when you stop it or close the screen.
+`graft tui` opens a full-screen view in the terminal. You type an image such as `stefanprodan/podinfo`, an optional tag, and optional registry credentials, then press Enter. Graft runs the image in the background of the same process and shows its output in a log. The container stops when you stop it or close the screen.
 
 ## Where it lives
 
@@ -66,7 +66,7 @@ The worker thread owns the run. It sends `WorkerEvent` values through a bounded 
 
 ### Shared network
 
-`proot` does not create a network namespace. A server in the guest listens on the phone's own network stack. Unprivileged processes cannot bind ports below 1024, so configure servers to use 1024 or higher.
+`proot` does not create a network namespace. A server in the guest listens on the phone's own network stack. Unprivileged processes cannot bind ports below 1024, so configure servers to use 1024 or higher. `stefanprodan/podinfo` serves JSON on port 9898.
 
 ## Examples you can run on a Linux host
 
@@ -232,13 +232,13 @@ A 500 MiB layer downloads at 1 MiB/s. What would a 60-second total timeout do?
 
 ### 9. Credentials
 
-You type a username and password and start `ghcr.io/org/app`. Which registry receives them, and does the guest see them?
+You type a username and password and start `ghcr.io/stefanprodan/podinfo`. Which registry receives them, and does the guest see them?
 
 **Check.** `ghcr.io` or its token service. They stay on `RunContext` and `PullOptions` and are not placed in the guest environment.
 
 ### 10. Run a server on a phone
 
-**Needs an Android phone.** Use a `linux/arm64` image whose default command serves HTTP on port 8080.
+**Needs an Android phone.** `stefanprodan/podinfo` is a public image with a `linux/arm64` build that serves JSON on port 9898.
 
 ```bash
 cargo build -p graft
@@ -246,6 +246,6 @@ termux-wake-lock
 ./target/debug/graft tui
 ```
 
-Enter the image and press Enter. Open `http://127.0.0.1:8080` in the phone's browser, return to Termux, stop the container, and quit.
+Enter `stefanprodan/podinfo` in the Image field and press Enter. Open `http://127.0.0.1:9898` in the phone's browser, or run `curl http://127.0.0.1:9898` in another Termux session. Return to the screen, press Ctrl-C to stop the container, and choose Quit.
 
-**Check.** The browser shows the server's response, the log shows its output, and `ls ~/.local/share/graft/containers` is empty afterwards.
+**Check.** The response is podinfo's JSON, the log shows its output, and `ls ~/.local/share/graft/containers` is empty afterwards.
