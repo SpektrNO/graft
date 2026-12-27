@@ -16,7 +16,7 @@
   Compressed blobs stay in `blobs/sha256/`. Temp unpack work lives under `<store>/tmp/` so rename stays on one filesystem. A complete pair is published only after layers and sidecar succeed. If `rootfs` and `meta` already exist, extract returns those paths without re-unpacking.
 - Containment is path policy for a compatibility shim, not isolation. Absolute parent symlink targets fail extract and are never opened as host paths. Relative in-root parents (`bin -> usr/bin`) are resolved inside the destination. Absolute symlink *entries* are stored unchanged and not followed.
 - A tar hard link is first created with `fs::hard_link`. If that fails with `EACCES` or `EPERM`, as it does for Android untrusted apps, extract writes an independent copy of the target at the destination with the target's mode. Any other `hard_link` error still fails extract.
-  - The target is opened with `libc::O_NOFOLLOW`, so a symlink is never followed. `O_NONBLOCK` and a regular-file check on the opened descriptor keep the open from blocking.
+  - The target is opened with `O_NOFOLLOW`, so a symlink is never followed. Extract takes that flag from `libc` because its value differs between x86_64 and aarch64. `O_NONBLOCK` and a regular-file check on the opened descriptor keep the open from blocking.
   - A target without owner-read gets that bit only while it is opened, and its original mode is restored right after.
   - A FIFO target is never opened. Extract creates a new FIFO with `mkfifo` and the same mode, and fails if that `mkfifo` fails.
   - The sidecar still records the hard-link entry's uid, gid, and mode.

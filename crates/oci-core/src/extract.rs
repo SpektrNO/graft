@@ -21,7 +21,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const SIDECAR_VERSION: u8 = 1;
 const KIND_INODE: u8 = 1;
 const KIND_DEVICE: u8 = 2;
-const O_NOFOLLOW: i32 = 0o400000;
+// The value differs by architecture: x86_64's O_NOFOLLOW is aarch64's O_LARGEFILE.
+const O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
 
 /// Result of unpacking one image digest into the store (or a test destination).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -554,7 +555,7 @@ fn copy_link_target(target: &Path, dest: &Path, meta: &fs::Metadata) -> Result<(
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(O_NOFOLLOW)
             .open(dest)?;
         io::copy(&mut input, &mut output)?;
         output.flush()?;
@@ -574,7 +575,7 @@ fn open_link_target(target: &Path, mode: u32) -> io::Result<File> {
     let open = || {
         OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .custom_flags(O_NOFOLLOW | libc::O_NONBLOCK)
             .open(target)
     };
     if mode & 0o400 != 0 {
@@ -933,6 +934,23 @@ mod tests {
 
         let err = open_link_target(&link, 0o644).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+    }
+
+    #[test]
+    fn nofollow_flag_refuses_symlinks_on_this_architecture() {
+        let dir = TempDir::new();
+        let (real, link) = (dir.0.join("real"), dir.0.join("link"));
+        fs::write(&real, b"x").unwrap();
+        symlink(&real, &link).unwrap();
+
+        let err = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(&link)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_ne!(O_NOFOLLOW, libc::O_LARGEFILE);
     }
 
     #[test]
