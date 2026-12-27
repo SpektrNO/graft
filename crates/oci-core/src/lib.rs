@@ -23,5 +23,8 @@ pub use extract::{
     SidecarRecord,
 };
 pub use reference::ImageRef;
-pub use registry::{cached_image, pull, pull_and_record, LayerDescriptor, PullOptions, PullResult};
+pub use registry::{
+    cached_image, pull, pull_and_record, LayerDescriptor, PullOptions, PullResult,
+    RegistryCredentials,
+};
 pub use store::{default_store_root, Store};

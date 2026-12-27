@@ -31,6 +31,9 @@ Environment:
   GRAFT_STORE             Store directory (default ~/.local/share/graft)
   GRAFT_DNS_FALLBACK      Comma-separated nameservers used when the host has none
   GRAFT_PROOT_NO_SECCOMP  Set to 1 to disable proot's seccomp acceleration
+  GRAFT_REGISTRY_USER     Registry username for private images
+  GRAFT_REGISTRY_PASSWORD Registry password or access token
+  GRAFT_REGISTRY_HOST     Registry the credentials belong to (default docker.io)
 ";
 
 #[derive(Debug, PartialEq, Eq)]

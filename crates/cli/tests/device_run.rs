@@ -58,6 +58,9 @@ echo done > /data/done.txt
 fn graft(store: &Path, args: &[&str]) -> (Option<i32>, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_graft"))
         .env("GRAFT_STORE", store)
+        .env_remove("GRAFT_REGISTRY_USER")
+        .env_remove("GRAFT_REGISTRY_PASSWORD")
+        .env_remove("GRAFT_REGISTRY_HOST")
         .args(args)
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped())

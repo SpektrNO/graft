@@ -24,33 +24,34 @@ Start with the workspace, then Phase 1 (pull and run with `proot`), then Phase 2
 ### Phase 1 — pull an image and run it with proot
 
 2. [OCI registry pull](oci-registry-pull.md) — bearer tokens, manifests, and `linux/arm64`.
-3. [Content-addressable store](content-addressable-store.md) — blobs named by their SHA-256 digest.
-4. [Layer extract and whiteouts](layer-extract-and-whiteouts.md) — unpacking a tar into one root, without leaving that root.
-5. [Image config and runtime spec](image-config-and-runtime-spec.md) — entrypoint, environment, working directory, binds, and DNS files.
-6. [proot backend](proot-backend.md) — Phase 1 runs the prepared rootfs with Termux `proot`.
+3. [Registry credentials](registry-credentials.md) — logging in to pull private images and keeping the password private.
+4. [Content-addressable store](content-addressable-store.md) — blobs named by their SHA-256 digest.
+5. [Layer extract and whiteouts](layer-extract-and-whiteouts.md) — unpacking a tar into one root, without leaving that root.
+6. [Image config and runtime spec](image-config-and-runtime-spec.md) — entrypoint, environment, working directory, binds, and DNS files.
+7. [proot backend](proot-backend.md) — Phase 1 runs the prepared rootfs with Termux `proot`.
 
 ### Phase 2 — native aarch64 tracer
 
-7. [aarch64 ptrace tracer](aarch64-ptrace-tracer.md) — `PTRACE_TRACEME`, `waitpid`, and syscall stops.
-8. [Scratch memory](scratch-memory.md) — a private buffer in the tracee where rewritten paths live.
-9. [Syscall cancel and SIGSYS](syscall-cancel-and-sigsys.md) — skip a syscall, and repair Android’s seccomp trap.
-10. [Virtual filesystem and path resolution](virtual-filesystem-and-path-resolution.md) — guest paths, symlinks, `..`, and bind mounts.
-11. [fd and cwd tracking](fd-and-cwd-tracking.md) — `/proc/<tid>/fd`, guest cwd, and `openat`.
-12. [execve and dynamic loaders](execve-and-dynamic-loaders.md) — shebang, `PT_INTERP`, and `/proc/self/exe`.
-13. [Fake root and sidecar metadata](fake-root-and-sidecar-metadata.md) — virtual uid 0, and ownership the app cannot apply.
-14. [Signals and threads](signals-and-threads.md) — `clone`, thread groups, and signal stops.
-15. [Unix sockets and SCM_RIGHTS](unix-sockets-and-scm-rights.md) — pathname sockets, fd passing, and `openat2` fallback.
+8. [aarch64 ptrace tracer](aarch64-ptrace-tracer.md) — `PTRACE_TRACEME`, `waitpid`, and syscall stops.
+9. [Scratch memory](scratch-memory.md) — a private buffer in the tracee where rewritten paths live.
+10. [Syscall cancel and SIGSYS](syscall-cancel-and-sigsys.md) — skip a syscall, and repair Android’s seccomp trap.
+11. [Virtual filesystem and path resolution](virtual-filesystem-and-path-resolution.md) — guest paths, symlinks, `..`, and bind mounts.
+12. [fd and cwd tracking](fd-and-cwd-tracking.md) — `/proc/<tid>/fd`, guest cwd, and `openat`.
+13. [execve and dynamic loaders](execve-and-dynamic-loaders.md) — shebang, `PT_INTERP`, and `/proc/self/exe`.
+14. [Fake root and sidecar metadata](fake-root-and-sidecar-metadata.md) — virtual uid 0, and ownership the app cannot apply.
+15. [Signals and threads](signals-and-threads.md) — `clone`, thread groups, and signal stops.
+16. [Unix sockets and SCM_RIGHTS](unix-sockets-and-scm-rights.md) — pathname sockets, fd passing, and `openat2` fallback.
 
 ### CLI, host, and probe
 
-16. [Graft CLI and runtime backend](graft-cli-and-runtime-backend.md) — argument parsing, `RuntimeBackend`, and exit status.
-17. [Android host and device probe](android-host-and-device-probe.md) — bionic, Termux, page size, and `selftest --probe`.
+17. [Graft CLI and runtime backend](graft-cli-and-runtime-backend.md) — argument parsing, `RuntimeBackend`, and exit status.
+18. [Android host and device probe](android-host-and-device-probe.md) — bionic, Termux, page size, and `selftest --probe`.
 
 ## What the workspace contains
 
 | Crate | Role | Status on `main` |
 | --- | --- | --- |
-| `oci-core` | Registry, store, extract, image config, `vfs_policy` | Pull, store, extract-time path policy, image config merge, and container preparation are implemented |
+| `oci-core` | Registry, store, extract, image config, `vfs_policy` | Anonymous and authenticated pull, store, extract-time path policy, image config merge, and container preparation are implemented |
 | `runtime-api` | `RuntimeSpec`, `BindMount`, `RuntimeBackend` | Types and trait are present; `backend-proot` executes them |
 | `backend-proot` | Phase 1 backend | `exec` runs a `RuntimeSpec` with Termux `proot`; `graft run` calls it |
 | `backend-ptrace` | Phase 2 backend | `exec` returns a stub error; `sys`, `mem`, `scratch`, `elf`, `tracer`, `seccomp`, `procfs`, and `syscalls` are empty modules |

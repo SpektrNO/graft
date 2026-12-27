@@ -343,6 +343,7 @@ fn pull(server: &FakeRegistry, store: &PathBuf) -> Result<oci_core::PullResult, 
         &PullOptions {
             store_root: store.clone(),
             registry_base_url: Some(server.base_url.clone()),
+            credentials: None,
         },
     )
 }
@@ -625,6 +626,7 @@ impl TempRoot {
         PullOptions {
             store_root: self.0.clone(),
             registry_base_url: Some(server.base_url.clone()),
+            credentials: None,
         }
     }
 }
@@ -779,4 +781,422 @@ fn failed_pull_keeps_the_earlier_mapping() {
     let again = oci_core::pull_and_record(APP, &root.options(&updated)).unwrap();
     assert_eq!(again.manifest_digest, new);
     assert_eq!(oci_core::cached_image(&store, APP).unwrap(), Some(again));
+}
+
+const USER: &str = "alice";
+const PASSWORD: &str = "s3cret-pass";
+const BASIC: &str = "Basic YWxpY2U6czNjcmV0LXBhc3M=";
+const BEARER: &str = "Bearer private-token";
+
+struct Reply {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+}
+
+fn reply(status: u16, body: &[u8]) -> Reply {
+    Reply {
+        status,
+        headers: Vec::new(),
+        body: body.to_vec(),
+    }
+}
+
+impl Reply {
+    fn with(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
+    }
+}
+
+/// A loopback server that records each request path and `Authorization` header.
+struct AuthServer {
+    base_url: String,
+    port: u16,
+    seen: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl AuthServer {
+    fn start(handler: impl Fn(&str, Option<&str>, &str) -> Reply + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread = {
+            let seen = seen.clone();
+            let shutdown = shutdown.clone();
+            let base = base_url.clone();
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { continue };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    if buf.is_empty() {
+                        continue;
+                    }
+                    let request = String::from_utf8_lossy(&buf).into_owned();
+                    let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let auth = request.split("\r\n").find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("authorization")
+                            .then(|| value.trim().to_string())
+                    });
+                    seen.lock().unwrap().push((path.clone(), auth.clone()));
+                    let answer = handler(&path, auth.as_deref(), &base);
+                    let headers: Vec<(&str, &str)> = answer
+                        .headers
+                        .iter()
+                        .map(|(name, value)| (*name, value.as_str()))
+                        .collect();
+                    let _ = write_response(&mut stream, answer.status, &headers, &answer.body);
+                }
+            })
+        };
+        Self {
+            base_url,
+            port,
+            seen,
+            shutdown,
+            thread: Some(thread),
+        }
+    }
+
+    fn seen(&self) -> Vec<(String, Option<String>)> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn options(&self, root: &TempRoot, password: Option<&str>) -> PullOptions {
+        PullOptions {
+            store_root: root.0.clone(),
+            registry_base_url: Some(self.base_url.clone()),
+            credentials: password.map(|password| {
+                oci_core::RegistryCredentials::new("example.com", USER, password).unwrap()
+            }),
+        }
+    }
+}
+
+impl Drop for AuthServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn content(graph: &ImageGraph, path: &str) -> Reply {
+    if let Some(reference) = path.strip_prefix("/v2/test/app/manifests/") {
+        if reference == "latest" {
+            return reply(200, &graph.index)
+                .with("Content-Type", "application/vnd.oci.image.index.v1+json");
+        }
+        if let Some(body) = graph.manifests.get(reference) {
+            return reply(200, body)
+                .with("Content-Type", "application/vnd.oci.image.manifest.v1+json");
+        }
+    }
+    let digest = path.rsplit('/').next().unwrap_or("");
+    match graph.blobs.get(digest) {
+        Some(body) => reply(200, body),
+        None => reply(404, b"missing"),
+    }
+}
+
+fn bearer_challenge(realm: &str) -> Reply {
+    reply(401, b"auth required").with(
+        "WWW-Authenticate",
+        format!("Bearer realm=\"{realm}\",service=\"fake\""),
+    )
+}
+
+fn basic_challenge() -> Reply {
+    reply(401, b"auth required").with("WWW-Authenticate", "Basic realm=\"fake\"")
+}
+
+fn token_reply(auth: Option<&str>, rejected: u16) -> Reply {
+    if auth == Some(BASIC) {
+        reply(200, br#"{"token":"private-token"}"#)
+    } else {
+        reply(rejected, PASSWORD.as_bytes())
+    }
+}
+
+fn assert_no_secrets(text: &str) {
+    for secret in [PASSWORD, "wrong-pass", &BASIC[6..], "private-token"] {
+        assert!(!text.contains(secret), "secret leaked in {text}");
+    }
+}
+
+fn assert_store_has_no_secrets(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            assert_store_has_no_secrets(&path);
+        } else {
+            assert_no_secrets(&String::from_utf8_lossy(&std::fs::read(path).unwrap()));
+        }
+    }
+}
+
+fn auth_failure(server: &AuthServer, password: Option<&str>) -> String {
+    let root = TempRoot::new();
+    let err = oci_core::pull(APP, &server.options(&root, password)).unwrap_err();
+    assert!(matches!(err, Error::Auth { .. }), "{err:?}");
+    assert_no_secrets(&format!("{err} {err:?}"));
+    err.to_string()
+}
+
+#[test]
+fn bearer_login_sends_credentials_only_to_the_token_service() {
+    let tokens = AuthServer::start(|_, auth, _| token_reply(auth, 401));
+    let realm = format!("{}/token", tokens.base_url);
+    let graph = app_graph();
+    let server = AuthServer::start(move |path, auth, base| {
+        if path.starts_with("/cdn/") {
+            return content(&graph, path);
+        }
+        if auth != Some(BEARER) {
+            return bearer_challenge(&realm);
+        }
+        if let Some(digest) = path.strip_prefix("/v2/test/app/blobs/") {
+            return reply(307, b"").with("Location", format!("{base}/cdn/{digest}"));
+        }
+        content(&graph, path)
+    });
+    let root = TempRoot::new();
+    oci_core::pull_and_record(APP, &server.options(&root, Some(PASSWORD))).unwrap();
+
+    let token_requests = tokens.seen();
+    assert_eq!(token_requests.len(), 1);
+    assert_eq!(token_requests[0].1.as_deref(), Some(BASIC));
+    let seen = server.seen();
+    assert_eq!(seen[0].1, None);
+    for (path, auth) in &seen[1..] {
+        if path.starts_with("/cdn/") {
+            assert_eq!(auth, &None, "{path}");
+        } else {
+            assert_eq!(auth.as_deref(), Some(BEARER), "{path}");
+        }
+    }
+    assert_store_has_no_secrets(&root.0);
+
+    let store = oci_core::Store::open(&root.0).unwrap();
+    assert!(oci_core::cached_image(&store, APP).unwrap().is_some());
+}
+
+#[test]
+fn expired_tokens_are_refreshed_with_the_same_credentials() {
+    let graph = app_graph();
+    let issued = Arc::new(AtomicU64::new(0));
+    let counter = issued.clone();
+    let server = AuthServer::start(move |path, auth, base| {
+        if path.starts_with("/token") {
+            counter.fetch_add(1, Ordering::SeqCst);
+            return token_reply(auth, 401);
+        }
+        let expired = path.contains("/blobs/") && counter.load(Ordering::SeqCst) < 2;
+        if auth != Some(BEARER) || expired {
+            return bearer_challenge(&format!("{base}/token"));
+        }
+        content(&graph, path)
+    });
+    let root = TempRoot::new();
+    oci_core::pull(APP, &server.options(&root, Some(PASSWORD))).unwrap();
+    assert_eq!(issued.load(Ordering::SeqCst), 2);
+    for (path, auth) in server.seen() {
+        if path.starts_with("/token") {
+            assert_eq!(auth.as_deref(), Some(BASIC));
+        }
+    }
+}
+
+#[test]
+fn rejected_bearer_credentials_fail_without_an_anonymous_retry() {
+    for status in [401, 403] {
+        let server = AuthServer::start(move |path, auth, base| {
+            if path.starts_with("/token") {
+                return token_reply(auth, status);
+            }
+            bearer_challenge(&format!("{base}/token"))
+        });
+        let err = auth_failure(&server, Some("wrong-pass"));
+        assert!(err.contains("rejected the credentials"), "{err}");
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].1.as_deref(), Some("Basic YWxpY2U6d3JvbmctcGFzcw=="));
+    }
+}
+
+#[test]
+fn token_service_redirects_drop_credentials() {
+    let other = AuthServer::start(|_, _, _| reply(401, b"no"));
+    let target = format!("{}/elsewhere", other.base_url);
+    let server = AuthServer::start(move |path, _, base| {
+        if path.starts_with("/token") {
+            return reply(307, b"").with("Location", target.clone());
+        }
+        bearer_challenge(&format!("{base}/token"))
+    });
+    auth_failure(&server, Some(PASSWORD));
+    assert_eq!(other.seen(), [("/elsewhere".to_string(), None)]);
+}
+
+#[test]
+fn challenges_from_a_redirect_target_get_no_credentials() {
+    let other = AuthServer::start(|path, auth, base| {
+        if path.starts_with("/token") {
+            return token_reply(auth, 401);
+        }
+        bearer_challenge(&format!("{base}/token"))
+    });
+    let target = format!("{}/v2/test/app/manifests/latest", other.base_url);
+    let server = AuthServer::start(move |_, _, _| reply(307, b"").with("Location", target.clone()));
+    let err = auth_failure(&server, Some(PASSWORD));
+    assert!(err.contains("redirect"), "{err}");
+    assert_eq!(other.seen().len(), 1);
+    assert_eq!(other.seen()[0].1, None);
+}
+
+#[test]
+fn basic_login_keeps_sending_the_header_to_the_registry() {
+    let graph = app_graph();
+    let server = AuthServer::start(move |path, auth, base| {
+        if path.starts_with("/cdn/") {
+            return content(&graph, path);
+        }
+        if auth != Some(BASIC) {
+            return basic_challenge();
+        }
+        if let Some(digest) = path.strip_prefix("/v2/test/app/blobs/") {
+            return reply(307, b"").with("Location", format!("{base}/cdn/{digest}"));
+        }
+        content(&graph, path)
+    });
+    let root = TempRoot::new();
+    oci_core::pull(APP, &server.options(&root, Some(PASSWORD))).unwrap();
+    let seen = server.seen();
+    assert_eq!(seen[0].1, None);
+    for (path, auth) in &seen[1..] {
+        let expected = (!path.starts_with("/cdn/")).then_some(BASIC);
+        assert_eq!(auth.as_deref(), expected, "{path}");
+    }
+    assert_store_has_no_secrets(&root.0);
+}
+
+#[test]
+fn basic_challenges_fail_without_valid_credentials() {
+    let server = AuthServer::start(|_, _, _| basic_challenge());
+    auth_failure(&server, None);
+    assert_eq!(server.seen().len(), 1);
+
+    let server = AuthServer::start(|_, _, _| basic_challenge());
+    let err = auth_failure(&server, Some(PASSWORD));
+    assert!(err.contains("rejected the credentials"), "{err}");
+    assert_eq!(server.seen().len(), 2);
+}
+
+#[test]
+fn anonymous_pulls_send_no_credentials_to_the_token_service() {
+    let graph = app_graph();
+    let server = AuthServer::start(move |path, auth, base| {
+        if path.starts_with("/token") {
+            return reply(200, br#"{"access_token":"private-token"}"#);
+        }
+        if auth != Some(BEARER) {
+            return bearer_challenge(&format!("{base}/token"));
+        }
+        content(&graph, path)
+    });
+    let root = TempRoot::new();
+    oci_core::pull(APP, &server.options(&root, None)).unwrap();
+    let seen = server.seen();
+    assert!(seen[1].0.starts_with("/token"));
+    assert_eq!(seen[1].1, None);
+}
+
+#[test]
+fn malformed_token_responses_are_not_quoted() {
+    for body in [
+        r#"{"token":"private-token","access_token":["private-token"]}"#,
+        r#""private-token""#,
+        r#"{"token":"private-token\n"}"#,
+    ] {
+        let server = AuthServer::start(move |path, _, base| {
+            if path.starts_with("/token") {
+                return reply(200, body.as_bytes());
+            }
+            bearer_challenge(&format!("{base}/token"))
+        });
+        auth_failure(&server, Some(PASSWORD));
+        auth_failure(&server, None);
+    }
+}
+
+#[test]
+fn forbidden_manifests_and_failed_blobs_are_reported() {
+    let server = AuthServer::start(|_, _, _| reply(403, b"denied"));
+    assert!(auth_failure(&server, Some(PASSWORD)).contains("403"));
+
+    for status in [403, 404, 500] {
+        let graph = app_graph();
+        let server = AuthServer::start(move |path, _, _| {
+            if path.contains("/blobs/") {
+                return reply(status, b"failed");
+            }
+            content(&graph, path)
+        });
+        let root = TempRoot::new();
+        let err = oci_core::pull(APP, &server.options(&root, None)).unwrap_err();
+        match status {
+            403 => assert!(matches!(err, Error::Auth { .. }), "{err:?}"),
+            404 => assert!(matches!(err, Error::NotFound { .. }), "{err:?}"),
+            _ => assert!(matches!(err, Error::Transport { .. }), "{err:?}"),
+        }
+    }
+}
+
+#[test]
+fn credentials_are_validated_and_redacted() {
+    use oci_core::{ImageRef, RegistryCredentials};
+
+    for host in ["docker.io", "index.docker.io", "registry-1.docker.io"] {
+        let credentials = RegistryCredentials::new(host, USER, PASSWORD).unwrap();
+        assert!(credentials.applies_to(&ImageRef::parse("alpine").unwrap()));
+        assert!(!credentials.applies_to(&ImageRef::parse(APP).unwrap()));
+    }
+    for host in ["", "https://ghcr.io", "ghcr.io/org", "registry"] {
+        assert!(
+            RegistryCredentials::new(host, USER, PASSWORD).is_err(),
+            "{host}"
+        );
+    }
+    let err = RegistryCredentials::new("ghcr.io", "a:b", PASSWORD).unwrap_err();
+    assert_no_secrets(&err.to_string());
+
+    let server = AuthServer::start(|_, _, _| reply(500, b""));
+    let root = TempRoot::new();
+    let mut options = server.options(&root, Some(PASSWORD));
+    let debug = format!("{options:?}");
+    assert!(debug.contains(USER));
+    assert_no_secrets(&debug);
+
+    options.credentials = Some(RegistryCredentials::new("docker.io", USER, PASSWORD).unwrap());
+    let err = oci_core::pull(APP, &options).unwrap_err();
+    assert!(matches!(err, Error::Auth { .. }), "{err:?}");
+    assert!(server.seen().is_empty());
 }
