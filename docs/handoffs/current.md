@@ -70,7 +70,7 @@ Design sources:
 
 ## Locked decisions
 
-Items 1–4 are the user’s decisions. Items 5–16 were settled during spec after checking the Termux `proot` fork. Implement all of them as written.
+Items 1–4 are the user’s decisions. Items 5–16 were settled during spec after checking the Termux `proot` fork. The user accepted items 17 and 18 on 2026-12-27. Implement all of them as written.
 
 1. **Hard links.** Always pass `proot --link2symlink`, so a guest can create hard links on Android.
 2. **Signals and signal deaths.** Forward signals. A signal death returns exit status `128 + signal`.
@@ -88,6 +88,8 @@ Items 1–4 are the user’s decisions. Items 5–16 were settled during spec af
 14. **Exit status.** Return `proot`’s exit code, or `128 + signal` when the `proot` process itself dies by a signal. Termux `proot` already reports a guest signal death as `128 + signal`.
 15. **Host tests.** Build the command in a separate function and run `exec` against a fake `proot` shell script. Signal tests run in a re-executed child test process.
 16. **Device test placement.** `crates/cli/tests/device_proot.rs` pulls, extracts, and prepares `alpine:latest` itself and reads the guest’s `echo` output from a file in a bound host directory.
+17. **`--link2symlink` backing files.** Leave `PROOT_L2S_DIR` unset, so `proot` keeps each backing file next to the linked file.
+18. **Images without `env`.** Images with neither `/usr/bin/env` nor `/bin/env` are unsupported in Phase 1.
 
 ## Observed proot behavior
 
