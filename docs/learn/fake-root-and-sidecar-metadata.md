@@ -6,9 +6,9 @@ Many Linux programs assume they can run as uid 0, `chown` files, and `stat` a fi
 
 **Fake root** means the guest is told it is uid 0, while the real process credentials stay the app user. **Sidecar metadata** is a file beside the rootfs that remembers uid, gid, mode, and device nodes the filesystem could not store.
 
-On `main`:
+On this tree:
 
-- extract does not yet write a sidecar (`oci-core` `extract` is a stub)
+- extract writes a version-1 sidecar beside the rootfs (`oci-core` `extract`)
 - `RuntimeSpec` already has `fake_root: bool` and `meta_db: Option<PathBuf>`
 - the native backend does not yet patch credentials or stat results
 
@@ -21,7 +21,7 @@ Plan Section 4.2 (what extract records) and Section 5.4 (identity) are the spec.
 | Extract-time record | `oci-core` `extract`, sidecar path in `RuntimeSpec.meta_db` |
 | Runtime emulation | `backend-ptrace` syscall and `SIGSYS` handlers; Phase 1 uses `proot -0` |
 | Plan | Sections 4.2, 4.4, and 5.4; Decision 6 identity calls |
-| Status | Spec types exist. Emulation and sidecar format are not implemented. The plan wants a custom length-prefixed binary sidecar, version byte, written atomically. |
+| Status | Extract writes sidecar v1. Runtime emulation is not implemented. Exact bytes: [docs/decisions/002-oci-layer-extract.md](../decisions/002-oci-layer-extract.md). |
 
 ## Concepts
 
@@ -53,7 +53,7 @@ Mode bits the app UID is allowed to set are applied on the real file. Uid and gi
 
 The rootfs filesystem stores the app user as owner, because that is who created the files. If `stat` returned the real owner, guest programs that check for uid 0 would refuse to run or would “fix” permissions incorrectly. The sidecar is the guest’s view of ownership. The real inode keeps the owner the kernel requires.
 
-The plan rejects SQLite for this index. The format is a small versioned binary file, written atomically (temp file, then rename), because Phase 2 reads what Phase 1 wrote. See [content-addressable store](content-addressable-store.md) for the same rename pattern.
+The plan rejects SQLite for this index. The format is a small versioned binary file, written atomically (temp file, then rename), because Phase 2 reads what Phase 1 wrote. Extract always records uid, gid, and mode for created nodes so a rootful host and a Termux app UID produce the same sidecar. See [content-addressable store](content-addressable-store.md) for the same rename pattern.
 
 ### proot -0
 

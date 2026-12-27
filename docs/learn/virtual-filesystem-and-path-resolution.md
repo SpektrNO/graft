@@ -6,7 +6,7 @@ The guest believes its root is `/` and that `/etc/hostname` is a file in the ima
 
 That translation is the virtual filesystem policy. It canonicalizes the path in guest space: `.`, `..`, and symlinks, with a limit so a symlink loop fails with `ELOOP`. Bind mounts match by longest guest prefix. The result is a host path, written into the tracee’s scratch slot.
 
-On `main`, `crates/oci-core/src/vfs_policy.rs` is a stub. The module stays free of ptrace so it can be unit-tested on a Linux host. Plan Section 5.2 is the spec. The first native slice, `ptrace-path-slice`, translates absolute paths for a static binary. The fuller resolver, including dirfds, is `ptrace-vfs` and depends on [fd and cwd tracking](fd-and-cwd-tracking.md).
+`crates/oci-core/src/vfs_policy.rs` implements extract-time containment: normalize tar names, resolve relative in-root symlink parents, and refuse absolute parent targets. Runtime bind matching, dirfd resolution, and guest `ELOOP` policy stay later features. The module stays free of ptrace so it can be unit-tested on a Linux host. Plan Section 5.2 is the runtime spec. The first native slice, `ptrace-path-slice`, translates absolute paths for a static binary. The fuller resolver, including dirfds, is `ptrace-vfs` and depends on [fd and cwd tracking](fd-and-cwd-tracking.md).
 
 ## Where it lives
 
@@ -14,7 +14,7 @@ On `main`, `crates/oci-core/src/vfs_policy.rs` is a stub. The module stays free 
 | --- | --- |
 | Crate | `oci-core`, module `vfs_policy` |
 | Plan | Section 5.2 Path policy; Phase 2 milestones 2 and 5 |
-| Status | Stub |
+| Status | Extract-time containment is implemented. Runtime bind matching and dirfd resolution remain later features. |
 | Tests | Host unit tests. The tracer only consumes the host path the policy returns. |
 
 ## Concepts

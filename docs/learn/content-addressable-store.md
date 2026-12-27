@@ -16,7 +16,7 @@ The store module is part of `oci-registry-pull` and is reused by extract. There 
 | --- | --- |
 | Crate | `oci-core`, module `store` |
 | Plan | Section 4.1 (rename into `blobs/sha256/<hex>`); Section 2 (store location) |
-| Status | Implemented. Extract will read blobs from this store. |
+| Status | Implemented. Extract reads compressed layers from `blobs/sha256/` and writes `<store>/images/sha256/<manifest-hex>/{rootfs,meta}`. |
 
 ## Concepts
 
@@ -48,7 +48,7 @@ In Rust, `sha2::Sha256` implements the digest trait: `update` for each chunk, `f
 
 ### What the store does not do
 
-The store keeps compressed layer blobs and config blobs. It does not unpack them. Unpacking is [layer extract and whiteouts](layer-extract-and-whiteouts.md). The store also does not decide which layers an image needs; the manifest does.
+The store keeps compressed layer blobs and config blobs. Pull does not unpack them. Unpacking is [layer extract and whiteouts](layer-extract-and-whiteouts.md). The store also does not decide which layers an image needs; the manifest does.
 
 ## Example you can run on a Linux host
 

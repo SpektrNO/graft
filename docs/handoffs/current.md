@@ -1,227 +1,290 @@
-# Handoff: Pull OCI / Docker Hub images for linux/arm64
+# Handoff: Unpack gzip and zstd layers with contained paths, whiteouts, and sidecar metadata
 
 **Status:** done  
-**Created:** 2026-12-25  
+**Created:** 2026-12-26  
 **Design agent:** spec complete  
 **Developer agent:** complete
 
-The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `registry.rs` and `store.rs` now implement anonymous pull and the content-addressable store.
+The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `extract.rs` and extract-time `vfs_policy.rs` now unpack gzip/zstd layers. `config.rs` remains a stub.
 
-Open questions were answered on 2026-12-25. Locked answers are in **Resolved product decisions** below. Implementation may proceed.
+The six open decisions were locked to the recommended defaults before implementation. See **Open decisions** and [docs/decisions/002-oci-layer-extract.md](../decisions/002-oci-layer-extract.md).
 
 ## GitHub tracking
 
 | Field | Value |
 |-------|-------|
-| Feature id | `oci-registry-pull` |
-| Parent issue | #8 — https://github.com/SpektrNO/graft/issues/8 |
-| Open tasks | Implementation complete. GitHub close/label calls failed with `Resource not accessible by integration`; tasks #9–#15 may still show open. |
+| Feature id | `oci-layer-extract` |
+| Parent issue | #16 — https://github.com/SpektrNO/graft/issues/16 |
+| Open tasks | Implementation complete. Tasks #17–#23 closed. Parent #16 stays open until the PR merges. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
-`spec` is #9. Close only that task when this handoff is accepted. Never close parent #8.
+`spec` is #17. Close only that task when this handoff is accepted. Never close parent #16.
 
 `create-feature-issues.sh` always emits `runtime`, `backend`, and `cli` tasks. This feature’s real code belongs in `oci-core`. See **Layer ownership** below.
 
 ## Intent
 
-After this feature, `oci-core` can anonymously pull a `linux/arm64` image from Docker Hub or a generic OCI distribution registry, complete the bearer `WWW-Authenticate` challenge, and store digest-checked blobs (config, layers, and the resolved manifest) in a content-addressable directory. Unpack, run, and guest DNS stay later features.
+After this feature, `oci-core` can read compressed layer blobs already stored by pull, decompress gzip or zstd, and merge those layers into one contained rootfs plus a sidecar that records ownership and device nodes the app UID cannot apply. Runtime fake-root, `graft run`, and guest execution stay later features.
 
 ## Goal
 
-Give Graft the first Phase 1 slice: download the image graph that `alpine:latest` (and other public `linux/arm64` images) actually is — index or manifest, config blob, compressed layer blobs — and keep only bytes whose SHA-256 matches the digest that named them.
+Give Graft the second Phase 1 slice: turn digest-checked gzip/zstd layer blobs into one unpacked tree per image digest, with whiteouts applied in layer order, every write and delete kept inside the destination root, and metadata the filesystem cannot store written beside that tree.
 
 ## Scope
 
 In scope for this feature:
 
-- Anonymous pull of `linux/arm64` only.
-- Docker Hub (`registry-1.docker.io`, auth realm `https://auth.docker.io/token`) and a generic OCI distribution registry that speaks the same `/v2/` manifest and blob API.
-- Bearer challenge from `WWW-Authenticate` **before** any other registry feature (no skip-auth “just fetch the manifest”).
-- Resolve an image index / manifest list to `os=linux`, `architecture=arm64`, preferring `variant` `v8` or empty.
-- Stream each blob to a temp file, hash while streaming, rename into `blobs/sha256/<hex>`.
-- Reject a blob whose computed digest does not match the expected digest.
-- Fail the pull when a layer media type names a compression other than gzip or zstd.
-- Pull never compresses and never unpacks.
-- Sync HTTP: `ureq` + `rustls`. Hash: `sha2`. JSON: `serde` + `serde_json`. Library errors: `thiserror`.
-- TLS roots: Mozilla (`webpki-roots`) and/or Termux `$PREFIX/etc/tls/cert.pem`. Not `rustls-platform-verifier`. Not `/etc/ssl/certs`.
-- DNS: `std::net` / bionic `getaddrinfo`. Do not hardcode `/etc/resolv.conf`.
-- Host-testable `oci-core`: no ptrace, no Android-only syscalls in this crate.
-- Content-addressable store layout used later by extract. The store is part of this feature; there is no separate backlog row for it.
+- Library extract in `oci-core`. Read layer blobs from the existing content-addressable store (`Store::open_blob` / `blobs/sha256/<hex>`). Do not re-download. Do not unpack during pull.
+- Decompress gzip and zstd, then read tar entries. Planned crates: `tar`, `flate2` with the `rust_backend`, `ruzstd` (decode only). No C zlib, no C zstd.
+- Apply layers bottom to top. For each layer: apply that layer’s whiteouts to the tree built so far, then unpack that layer’s files on top.
+- Contained paths: resolve every tar name inside the destination root. Reject `..` after normalization when the result leaves the root. Do not rely on string prefix checks alone.
+- Create parent directories without traversing a symlink that leaves the root. The sequence `usr -> /data/...` then write `usr/passwd` must fail the extract.
+- Whiteouts use the same containment rule. `.wh.<name>` removes `<name>` inside the root only. `.wh..wh..opq` clears prior children of that directory only. A whiteout must not follow a symlink out of the tree. Whiteout marker files are not left in the guest tree.
+- Hard-link targets in the tar must name a file that already exists inside the root. A hard link that would escape the root fails the extract.
+- Absolute symlink *targets* may be stored (`/bin/sh` → `/bin/busybox`). Extract must not open or traverse those targets as host paths.
+- Metadata: apply mode bits the app UID is allowed to set. Attempt `chown`; when it fails, record uid, gid, and mode in the sidecar. Skip device nodes and record them. Skip xattrs that fail.
+- Sidecar: custom length-prefixed binary, version byte, written atomically (temp file, then rename). Not SQLite. Not `bincode` unless a format break is later accepted.
+- Materialize one unpacked tree per image (resolved manifest) digest under the same store root as blobs. `/sdcard` is not a rootfs location.
+- Host-testable `oci-core`: no ptrace. Extract-time containment helpers may live in `vfs_policy`. Runtime bind matching and guest `ELOOP` resolution stay later features.
+- Library errors: `thiserror` in `oci-core`.
 
 Design sources:
 
-- [docs/oci-android-runner-plan.md](../oci-android-runner-plan.md) — Decisions 1 and 5, Section 3, Section 4.1, Phase 1 exit, Section 7 non-goals
-- [docs/learn/oci-registry-pull.md](../learn/oci-registry-pull.md)
-- [docs/learn/content-addressable-store.md](../learn/content-addressable-store.md)
-- [docs/feature-backlog.md](../feature-backlog.md) row `oci-registry-pull`
+- [docs/feature-backlog.md](../feature-backlog.md) row `oci-layer-extract`
+- [docs/oci-android-runner-plan.md](../oci-android-runner-plan.md) — Decision 5 (tar/gzip/zstd/sidecar), Section 2 (store location), Section 4.2, Phase 1 unit tests, Section 7 non-goals
+- [docs/learn/layer-extract-and-whiteouts.md](../learn/layer-extract-and-whiteouts.md)
+- [docs/learn/fake-root-and-sidecar-metadata.md](../learn/fake-root-and-sidecar-metadata.md) — extract records metadata; runtime fake-root is `ptrace-fake-root`
+- [docs/learn/content-addressable-store.md](../learn/content-addressable-store.md) — store keeps compressed layers; extract reads blobs
+- [docs/decisions/001-oci-registry-pull.md](../decisions/001-oci-registry-pull.md) and [docs/handoffs/archive/2026-12-25-oci-registry-pull.md](archive/2026-12-25-oci-registry-pull.md)
 - [README.md](../../README.md), [CONTRIBUTING.md](../../CONTRIBUTING.md)
 
 ## Non-goals
 
-- Image build, push, tag, delete, or a registry server.
-- `dockerd`, Compose, CNI, or the Docker Engine API.
-- Unpacking layers, whiteouts, sidecar metadata, or materializing a rootfs (`oci-layer-extract`).
-- Merging image config with CLI flags, writing guest `resolv.conf` / `hosts` (`oci-runtime-spec`).
+- Registry pull, digest re-check of already-stored blobs as a store fsck, or changing pull media-type policy (already locked: gzip/zstd stored compressed; uncompressed fails the pull).
+- Merging image `Entrypoint` / `Cmd` / `Env` / `WorkingDir`, writing guest `resolv.conf` / `hosts`, or default binds (`oci-runtime-spec`).
 - Running a container (`proot-backend`, `cli-run`).
-- `linux/amd64`, `linux/arm/v7`, qemu, or binfmt.
-- Describing Graft as a security sandbox. Digest check is integrity of downloaded bytes, not isolation.
+- Runtime fake-root, sidecar `stat` patch, `chown` / `mknod` emulation (`ptrace-fake-root`). Extract only records.
+- Full guest path policy: bind longest-prefix match, dirfd resolution, follow vs nofollow last component (`ptrace-path-slice`, `ptrace-vfs`).
+- Writable container copy and hard-link clone of an unpacked tree onto a per-container directory. Plan Section 4.2 mentions clone-after-probe; that belongs with prepare/run, not this unpack slice. Do not hard-link onto shared storage.
+- `linux/amd64`, qemu, binfmt.
+- Describing Graft as a security sandbox. Contained extract is path policy for a compatibility shim, not isolation.
 - Putting ptrace, `RuntimeSpec` execution, or backend selection in this feature.
-- A new `docs/learn/` lesson file during spec. The two learn notes above already teach this slice. The `docs` task may refresh those notes if implementation details diverge; it must not invent a third lesson unless the user asks.
+- A `graft extract` CLI command. Pull was library-only; `cli-run` later pulls if needed and prepares a rootfs.
+- Marking the backlog ✅ or `oci-layer-extract` implemented during spec.
 
 ## Behavior spec
 
 | Field | Value |
 |-------|-------|
-| Trigger | A caller asks `oci-core` to pull one image reference into a store root. Host tests call the library. This feature is library-only: the `graft` CLI stays a scaffold. |
-| Inputs | Docker-style image reference (see **Resolved product decisions**). Store root path (`PathBuf`). Default store is `~/.local/share/graft`, overridden by `GRAFT_STORE`. Optional registry base URL for tests / generic OCI (see crate contract). Process environment that affects TLS (`PREFIX` on Termux) and DNS (`std::net`). |
-| Outputs | On success: blobs under `<store>/blobs/sha256/<hex>` for the resolved manifest, the config, and every layer; a structured pull result naming the resolved manifest digest, config digest, layer digests, and layer media types. On failure: a typed error; no new blob renamed into `blobs/sha256/` for the failed object; temp file removed or left only under `<store>/tmp`. |
-| Acceptance | See **Acceptance criteria**. Host tests with a fake registry are required and sufficient for `verify`. |
+| Trigger | A caller asks `oci-core` to unpack one already-pulled image into the store. Host tests call the library with fixture tars (plain, gzip, or zstd) and a temp store/destination. This feature is library-only: the `graft` CLI stays a scaffold. |
+| Inputs | Store root (`PathBuf`). Ordered layer list: digest + media type, as in `PullResult.layers` (manifest order, bottom to top). Image digest used as the unpacked-tree key: the resolved manifest digest from pull. Optional explicit destination for tests. Process identity is the current UID/GID (Termux app user on device). |
+| Outputs | On success: one rootfs directory for that image digest, plus a sidecar file recording uid/gid/mode and skipped device nodes. Whiteout names absent. On failure: a typed error; no published complete tree for that digest; no writes or deletes outside the destination root. |
+| Acceptance | See **Acceptance criteria**. Host tests with fixture archives are required and sufficient for `verify`. |
 
-### Locked pull sequence
+### Locked extract sequence
 
-Implement this order. Do not invent a parallel “fast path” that skips the challenge.
+Implement this order. Do not unpack layers in reverse, and do not apply every whiteout after every layer has been unpacked.
 
-1. **Parse the reference** into registry host, repository name, and tag or digest, using the Docker-style grammar in **Resolved product decisions**. Host tests may still pass an already-split `{registry, repository, reference}` or a loopback base URL so protocol tests do not depend on Docker Hub.
-2. **GET** `{scheme}://{registry}/v2/{repository}/manifests/{reference}` with `Accept` covering OCI and Docker schema 2 indexes and manifests:
-   - `application/vnd.oci.image.index.v1+json`
-   - `application/vnd.docker.distribution.manifest.list.v2+json`
-   - `application/vnd.oci.image.manifest.v1+json`
-   - `application/vnd.docker.distribution.manifest.v2+json`
-3. **If the response is `401` with `WWW-Authenticate: Bearer`:** parse `realm`, `service`, and `scope`. `GET` the realm with those query parameters (anonymous: no username/password). Read JSON `token` (accept `access_token` if `token` is absent — Docker Hub returns `token`). Retry the original request with `Authorization: Bearer <token>`. A client that treats the first `401` as fatal cannot pull `library/alpine` from Docker Hub. Implement this challenge **before** blob download, index walking, or any other registry feature.
-4. **If the authorized body is an index / manifest list:** select the descriptor whose `platform.os` is `linux` and `platform.architecture` is `arm64`, and whose `platform.variant` is `v8` or missing/empty. Reject `amd64`, `arm`, and any other pair. If no matching descriptor exists, fail. Then **GET** `/v2/{repository}/manifests/{selected-digest}` with manifest `Accept` types (not the index types only).
-5. **If the authorized body is already an image manifest:** use it. Platform is confirmed from the config blob (`os` / `architecture`) after the config is stored; if that config is not `linux`/`arm64`, fail the pull. Do not keep a non-arm64 image “to try later”.
-6. **Manifest bytes are content.** Hash the manifest response body. If the request used a digest reference, or the registry sent `Docker-Content-Digest`, the computed `sha256:…` must match; mismatch fails. Store the manifest blob at `blobs/sha256/<hex>` with the same temp-hash-rename path as any other blob. Remember the manifest digest even when the user asked for a tag (a tag moves; the digest does not).
-7. **Config blob:** `GET /v2/{repository}/blobs/{config.digest}`, stream-hash-rename, reject mismatch. Parse JSON only after the digest matches. Require `os=linux` and `architecture=arm64`.
-8. **Each layer blob, in manifest order:** inspect `mediaType` **before** treating the bytes as a usable layer. Accept gzip and zstd types listed under **Layer media types**. Unknown compression fails the pull. Then download with the same stream-hash-rename and digest check. Do not decompress during pull. Do not compress.
-9. **Idempotent store:** if `blobs/sha256/<hex>` already exists, skip the download for that digest. Still require that a later extract can open that path. Re-hashing an existing blob on every pull is **not** required by the plan; do not add a full-store fsck in this feature.
-10. **Success result** returns the resolved manifest digest, config digest, and the ordered layer list (`digest`, `mediaType`, `size` as given by the manifest).
+1. **Resolve inputs.** Open the store. Require every layer blob to exist at `blobs/sha256/<hex>`. Missing blob fails extract. Media type must be one of the gzip or zstd types accepted by pull; any other type fails extract (unknown compression). Do not treat uncompressed tar as success.
+2. **Prepare destination.** Create an empty destination root for this image digest (see **Store layout**). Tests may pass a temp destination. Do not unpack onto `/sdcard`.
+3. **For each layer, bottom to top:**
+   1. Open the blob and wrap a streaming decoder: gzip (`flate2` rust backend) or zstd (`ruzstd`). Do not buffer a whole uncompressed layer in memory if the tar reader can stream.
+   2. Read tar entries. Collect this layer’s whiteout markers and apply them to the **current** tree before creating this layer’s non-whiteout files. Whiteout application uses the containment rules below.
+   3. Unpack this layer’s remaining entries (files, directories, symlinks, hard links, metadata) on top of the tree.
+   4. Do not leave `.wh.*` or `.wh..wh..opq` names in the destination.
+4. **Sidecar.** After all layers succeed, write the sidecar atomically beside the tree. A crash must not leave a truncated sidecar at the final path.
+5. **Publish.** The unpacked tree for that image digest is complete only after layers and sidecar succeed. Prefer unpacking into a temp directory under the store and renaming into place so a failed extract does not look like a finished rootfs.
 
-Scheme: live Docker Hub and public registries use `https`. Host tests against a fake registry may use `http` on loopback so tests do not need TLS. Production pulls must not silently fall back from HTTPS to HTTP.
+A file added in layer 1, whiteout’d in layer 2, and added again in layer 3 must be present after the merge. A file whiteout’d in the last layer must be absent.
 
-Blob and manifest `GET`s must follow HTTP redirects (`307`/`302` and similar). Docker Hub and many OCI registries redirect blob downloads to a CDN; a client that stops at the first redirect cannot finish the pull. Stay on HTTPS for production redirects. Do not log `Authorization` or bearer tokens when following a redirect. The exact hop limit may follow `ureq` defaults unless a later verify pull fails.
+### Layer media types (extract)
 
-Docker Hub repository mapping is locked: `alpine` → `library/alpine`, host `docker.io` → `registry-1.docker.io`. Tests that talk to a fake registry pass the repository path the fake expects, or a full reference whose host is rewritten by `registry_base_url`.
+Accept and decompress:
 
-### Layer media types
+- gzip: `application/vnd.oci.image.layer.v1.tar+gzip`, `application/vnd.docker.image.rootfs.diff.tar.gzip`
+- zstd: `application/vnd.oci.image.layer.v1.tar+zstd`
 
-Accept (gzip):
+Fail extract for uncompressed tar types and any other `mediaType`, matching pull.
 
-- `application/vnd.oci.image.layer.v1.tar+gzip`
-- `application/vnd.docker.image.rootfs.diff.tar.gzip`
+### Tar names and containment
 
-Accept (zstd):
+For each entry name (and each hard-link `linkname`, and each whiteout target):
 
-- `application/vnd.oci.image.layer.v1.tar+zstd`
+1. Treat the name as relative to the archive / destination root. Leading `./` is normal and must be accepted after normalization.
+2. Reject a name that is absolute (`/etc/passwd`) or that normalizes outside the destination root (`../outside`, `etc/../../outside`).
+3. `.` and an internal `..` that stays inside the root are allowed (`etc/./hostname`, `foo/../etc/hostname`).
+4. Join to the destination root only after the relative name is known to stay inside.
+5. When creating parents or writing a child, do not use a host `open`/`create` that follows a symlink out of the tree.
+6. A string prefix check (`path.starts_with(root)`) is not sufficient.
 
-Fail the pull (unknown compression), including uncompressed tar and any other `+…` suffix:
+**Parent symlinks (extract rule, matching plan Section 4.2):**
 
-- `application/vnd.oci.image.layer.v1.tar`
-- `application/vnd.docker.image.rootfs.diff.tar`
-- anything else
+- Never follow a symlink target as a host path. Absolute targets such as `/bin/busybox` or `/data/...` must not be opened on the host during extract.
+- If a parent component is a symlink whose traversal would leave the destination root, fail the extract. The plan’s case: layer plants `usr -> /data/...`, then writes `usr/passwd` → extract fails; nothing is written to host `/data/...`.
+- Relative symlink parents that stay inside the root (typical merged-`/usr`: `bin -> usr/bin`) must be resolvable inside the destination so common `linux/arm64` images unpack. Resolve those parents component-wise inside the root; do not call host APIs that interpret the target as an absolute host path.
+- If `etc` is a symlink to somewhere outside the root, applying `.wh.passwd` or `.wh..wh..opq` under `etc` must fail the extract.
+- Cap symlink follows during this extract-time walk so a loop cannot hang the unpacker. Exact `ELOOP` number is not specified; a small fixed cap (for example 40) is enough. Runtime guest `ELOOP` policy stays with later `vfs_policy` work.
 
-Nondistributable / foreign layer types fail the pull in this feature. The plan does not describe fetching layer URLs outside the registry blob API.
+**Absolute symlink entries:** create the symlink node with the tar target bytes unchanged. Do not `stat` or `open` the target on the host to “verify” it.
+
+**Directories vs files:** if a later layer replaces a path, follow normal overlay behavior: unpacking a file over a directory (or the reverse) replaces the previous node inside the root. Containment still applies.
+
+### Whiteouts
+
+OCI / AUFS-style markers in the layer tar:
+
+| Marker | Effect |
+|--------|--------|
+| `<dir>/.wh.<name>` | Remove `<dir>/<name>` from the tree built by **lower** layers, inside the root only. If the name is absent, the whiteout is a no-op. |
+| `<dir>/.wh..wh..opq` | Opaque directory: remove every child of `<dir>` that came from lower layers. Keep `<dir>` itself. Children unpacked later from **this same layer** remain. |
+
+Rules:
+
+- Apply whiteouts of layer N to the tree as it exists **before** unpacking layer N’s non-whiteout entries.
+- A whiteout in the same layer as a replacement file: whiteout first, then unpack, so the same-layer file wins.
+- Whiteout files and opaque markers are not guest-visible names after extract.
+- Removing a directory whiteout removes that directory tree inside the root only.
+- Whiteout paths use the same containment and parent-symlink rules as ordinary entries.
+
+### Hard links
+
+- Tar type hard link: create a hard link at the contained destination to the contained `linkname` target.
+- The target must already exist inside the destination root as a regular file (or another hard-linkable non-directory node the tar names). 
+- Reject absolute `linkname`, `linkname` that normalizes outside the root, and any target path whose parent walk would follow a symlink out of the tree.
+- Do not create a hard link to a host path outside the destination.
+
+### Entry types
+
+| Tar type | Extract action |
+|----------|----------------|
+| Regular file | Create parents under containment; write bytes; apply allowed mode bits. |
+| Directory | Create under containment; apply allowed mode bits. |
+| Symlink | Create the link; store target unchanged; do not follow. |
+| Hard link | Contained hard link as above. |
+| Character / block device | Do not `mknod`. Record type, major, minor, uid, gid, mode, and guest path in the sidecar. |
+| FIFO | Skip creating the node if the host cannot; record in the sidecar if skipped. If the host allows `mkfifo` as the app user, creating it is allowed. |
+| Socket | Do not create a host socket in the rootfs; skip. Recording is optional; Phase 1 guests do not need extract-time sockets. |
+| PAX / GNU metadata headers | Consume as tar metadata; do not create guest files from header entries. |
+
+Unknown or unsupported entry types fail the extract rather than silently dropping a file the guest needs. Device nodes are the explicit skip-and-record case from the plan.
+
+### Metadata and sidecar
+
+The unpacking process runs as the current user (Termux app UID on device). It is not root.
+
+- Apply permission bits the process is allowed to set (`chmod` / create mode).
+- Attempt `chown` to the tar uid/gid. On success, a sidecar record is still allowed but not required for that path. On failure (`EPERM` or equivalent), record uid, gid, and mode for that guest path.
+- Always record enough for a later fake-root `stat` to recover image uid/gid/mode for files extract created. Recommended: record uid, gid, and mode for every created file, directory, symlink, and hard link, even when `chown` succeeds on a privileged host. That keeps host tests and device behavior aligned.
+- Skip xattrs that fail to apply (`ENOTSUP`, `EPERM`, `EOPNOTSUPP`). Do not fail the extract solely because an xattr cannot be stored. Successful xattr apply is allowed; this feature does not require xattr round-trip tests.
+- Guest paths in the sidecar are relative to the rootfs, using `/` separators, no leading slash (example: `etc/hostname`). The empty path may denote the rootfs directory itself if its metadata is recorded.
+
+Sidecar encoding (plan Decision 5; exact bytes are a **recommended default**, see Open decisions):
+
+```text
+byte 0:     version = 1
+then records until EOF:
+  u32 LE    payload length
+  payload:  length-prefixed UTF-8 guest path, then kind-specific fields
+```
+
+Recommended record kinds for version 1:
+
+- kind `1` inode: `u32 uid`, `u32 gid`, `u32 mode` (tar mode bits)
+- kind `2` device: `u32 uid`, `u32 gid`, `u32 mode`, `u8 dev_type` (`c` or `b`), `u32 major`, `u32 minor`
+
+Write to a temp file in the same directory as the final sidecar, then `rename`. Readers of a later feature must see either no sidecar or a complete version-1 file.
+
+Phase 1 `proot -0` and Phase 2 sidecar `stat` patch consume this file later. This feature only writes it. `RuntimeSpec.meta_db` already exists; populating it is `oci-runtime-spec` / `cli-run`.
 
 ### Store layout
 
-Under the caller-supplied store root:
+Pull already created:
 
 ```text
 <store>/
-  blobs/sha256/<64-hex>    # complete blobs only
-  tmp/                     # in-progress downloads; same filesystem as blobs/
+  blobs/sha256/<64-hex>
+  tmp/
 ```
 
-Rules from the store lesson and plan Section 4.1:
+Extract adds unpacked images under the same store root. **Recommended default** (confirm if the user wants different names):
 
-- Create the temp file under `<store>/tmp`, not under the process `/tmp`, so `rename` stays on one filesystem.
-- Hash with `sha2::Sha256` while copying chunks from the HTTP body to the temp file. Do not buffer a whole layer in memory.
-- Compare the full digest. A one-character difference is a mismatch.
-- Rename into `blobs/sha256/<hex>` only after the digest matches. The filename is the hex only; the directory names the algorithm.
-- On mismatch: do not rename; do not leave a file at the final blob path; return a digest-mismatch error.
-- On other I/O or HTTP failure mid-stream: do not rename a partial file into `blobs/sha256/`.
-- The store keeps compressed layers and config/manifest JSON. It does not unpack.
+```text
+<store>/
+  blobs/sha256/<hex>
+  tmp/
+  images/sha256/<manifest-hex>/
+    rootfs/          # merged tree
+    meta             # sidecar, versioned binary
+```
 
-`fsync` before rename is not specified in the plan. Default for this feature: `rename` after a successful hash is enough; do not add an `fsync` policy unless the user asks. Temp cleanup on error is required so a failed pull does not accumulate unbounded junk; leftover files may remain under `tmp/` only if the process is killed.
+- Key the tree by the resolved **manifest** digest, not by tag. A tag can move; the digest does not.
+- Extract reads layers from `blobs/sha256/`. It does not copy compressed blobs into `images/`.
+- Temp unpack directories live under `<store>/tmp/` so rename stays on one filesystem.
+- Default store root remains `~/.local/share/graft`, override `GRAFT_STORE`. Callers may pass an explicit store root. Host tests use a temp directory.
+- Idempotent extract: if `images/sha256/<manifest-hex>/rootfs` and `meta` already exist as a complete pair, returning those paths without re-unpacking is allowed. Re-hashing every blob on extract is not required.
 
-Default store root is `~/.local/share/graft`. `GRAFT_STORE` overrides that path. Callers may still pass an explicit store root. `/sdcard` is the wrong place (often `noexec`, not app-private).
+### How extract obtains the layer list
 
-### TLS and DNS (runner process)
+Pull already returns `PullResult { manifest_digest, config_digest, layers }`. Extract must also work after process restart, when only the store remains.
 
-- HTTP client: `ureq` with `rustls`. No `reqwest`, no Tokio, no `openssl` / `native-tls`.
-- CA material the process can read: Mozilla roots via `webpki-roots`, plus Termux `$PREFIX/etc/tls/cert.pem` when that file exists. When both exist, trust the **union**.
-- Do not use `rustls-platform-verifier`. Do not look for `/etc/ssl/certs`.
-- Name resolution uses `std::net` (bionic `getaddrinfo` on Android). Do not ship a resolver that only reads `/etc/resolv.conf`.
-- Guest DNS files are out of scope (`oci-runtime-spec`).
+Recommended library shape:
 
-### Platform selection details
+- `extract` takes the store, the manifest digest, and the ordered `LayerDescriptor` list (digest + media type).
+- A helper may reload the stored manifest blob (`blobs/sha256/<manifest-hex>`) and parse `layers[]` so callers need not keep `PullResult` in memory. Parsing `Entrypoint` / `Cmd` stays out of scope (`config.rs` remains a stub except if a tiny layers-only parse is required to reload the list).
 
-When walking an index:
-
-| Entry | Result |
-|-------|--------|
-| `linux` / `arm64` / variant `v8` | candidate |
-| `linux` / `arm64` / variant missing or `""` | candidate |
-| `linux` / `arm64` / any other variant (`v7`, `v6`, …) | ignore |
-| any other `os` or `architecture` | ignore |
-
-If both a `v8` entry and an empty-variant entry exist, prefer `v8`. If exactly one candidate exists, select it. If zero candidates exist, fail with a platform error.
-
-Do not select by manifest list order alone when a platform object is present. If a descriptor has no `platform` object, ignore it for selection (cannot prove it is `linux/arm64`).
-
-### Auth scope of this feature
-
-Locked: anonymous bearer challenge only. Private / authenticated pulls (username, password, `docker login` files, PATs) are out of scope. A `401` whose challenge is not a usable Bearer realm, or a token request that fails, is a pull error. Do not add a credential store in this feature.
+Do not contact the registry from extract.
 
 ## Errors
 
-Library errors use `thiserror` in `oci-core`. Do not use `anyhow` in this crate.
+Library errors use `thiserror` in `oci-core`. Do not use `anyhow` in this crate. Extend `Error`; keep existing pull/store variants.
 
-Every failure below is observable in host tests. Messages should name the reference or digest when known. Do not log bearer tokens.
+Every failure below is observable in host tests. Messages should name the digest or tar path when known.
 
 | Condition | Expected result |
 |-----------|-----------------|
-| First response `401` without a Bearer `WWW-Authenticate` the client can parse | Auth error; no blob stored |
-| Token realm HTTP failure or JSON without a token field | Auth error |
-| Authorized manifest `404` | Not-found error |
-| Index has no `linux/arm64` (`v8` or empty variant) | Platform error |
-| Config `os`/`architecture` is not `linux`/`arm64` | Platform error |
-| Computed SHA-256 ≠ expected digest | Digest mismatch; temp not renamed |
-| Layer media type not gzip or zstd | Unsupported compression; pull fails |
-| Manifest JSON missing `config` or `layers` | Manifest error |
-| HTTP / DNS / TLS failure | Transport error |
-| Blob or manifest `GET` redirected and the redirect cannot be followed | Transport error; no partial blob renamed into `blobs/sha256/` |
-| Store I/O failure | Store error |
-| Unknown digest algorithm (not `sha256`) | Fail; this feature accepts SHA-256 only |
+| Layer blob missing from the store | Store / not-found error; no published rootfs |
+| Media type not gzip or zstd | Unsupported compression; extract fails |
+| gzip/zstd stream corrupt or truncated | Extract error; no published rootfs |
+| Tar name or hard-link target escapes the root after normalization | Containment error; nothing written outside the destination |
+| Parent symlink leaves the root, or whiteout applied through such a symlink | Containment error; extract fails |
+| Hard-link target missing or outside the root | Containment error |
+| Absolute tar entry name | Containment error |
+| Sidecar or destination I/O failure | Store / I/O error |
+| Unsupported tar entry type that is not an explicit skip | Extract error |
 
-Retry and timeout policy: a single attempt with `ureq` defaults. No `429` / `5xx` retry loop in this feature.
+On any extract failure: do not publish a complete `rootfs` + `meta` pair for that digest. Remove or leave incomplete work only under `<store>/tmp/`.
 
 ## Crate contract
 
-`oci-core` stays free of ptrace. `runtime-api` does not grow pull types in this feature: `RuntimeSpec` is the prepared rootfs invocation, which does not exist until extract and config merge.
+`oci-core` stays free of ptrace. `runtime-api` does not grow extract types in this feature. `RuntimeSpec.rootfs` and `RuntimeSpec.meta_db` stay as they are until `oci-runtime-spec` fills them.
 
-Exact Rust names may vary; the fields below must exist so later features can pull without reading HTTP details.
+Exact Rust names may vary; the fields below must exist so `cli-run` can prepare a rootfs without reading tar internals.
+
+### `oci_core::extract`
+
+| Field / API | Type | Source | Notes |
+|-------------|------|--------|-------|
+| extract request | store + manifest digest + ordered layers | caller / tests | Layers are bottom to top, same order as `PullResult.layers`. |
+| destination override | optional `PathBuf` | tests | Production uses the store layout above. |
+| extract result | `rootfs: PathBuf`, `meta_db: PathBuf`, `manifest_digest` | extract | Paths a later runtime spec can copy into `RuntimeSpec`. |
+| decompress | gzip / zstd by media type | layer descriptor | Streaming; no whole-layer requirement. |
+| whiteout apply | internal | tar names | Not a public CLI flag. |
+
+### `oci_core::vfs_policy`
+
+| Field / API | Type | Source | Notes |
+|-------------|------|--------|-------|
+| contained join / normalize | root + relative tar name → path inside root or error | extract | Reject escape after `.` / `..` normalization. Not a string-prefix check alone. |
+| parent walk | destination root + relative path | extract | Resolve relative in-root symlink parents; fail if traversal would leave the root; never follow absolute symlink targets as host paths. |
+| runtime bind resolver | — | later features | Do **not** implement bind matching, dirfd rules, or ptrace scratch paths in this feature. Leave those for `ptrace-path-slice` / `ptrace-vfs`. A stub remainder is acceptable if extract helpers are real. |
 
 ### `oci_core::store`
 
 | Field / API | Type | Source | Notes |
 |-------------|------|--------|-------|
-| Store root | `PathBuf` | caller | Required argument to pull. `default_store_root()` returns `$GRAFT_STORE` or `~/.local/share/graft`. |
-| `blobs/sha256/<hex>` | file path | digest | Hex is lowercase `[0-9a-f]{64}` if the algorithm question is answered “sha256 only”. |
-| `tmp/` | directory | store | Same filesystem as `blobs/`. |
-| open blob by digest | read path or `File` | extract later | Extract will read layers from this store. |
-| digest newtype | `sha256:` + hex, or algorithm + hex | manifest / blob name | Parse and compare full digest strings. |
-
-### `oci_core::registry`
-
-| Field / API | Type | Source | Notes |
-|-------------|------|--------|-------|
-| pull request | reference + store + optional registry base URL | caller / tests | Fake registry injects base URL. Live Docker Hub uses `registry-1.docker.io`. |
-| pull result | manifest digest, config digest, `Vec` of `{digest, mediaType, size}` | registry + store | Ordered as in the manifest. |
-| bearer challenge | internal | `WWW-Authenticate` | Not a public CLI flag. |
-| TLS / DNS | process-wide client setup | Decision 1 | One place to load CA roots; tests may disable TLS on loopback HTTP. |
-
-`config.rs`, `extract.rs`, and `vfs_policy.rs` stay stubs. Do not parse `Entrypoint` / `Cmd` here beyond reading `os` and `architecture` from the config blob for the platform check.
+| `open_blob` | existing | pull feature | Extract reads compressed layers here. |
+| unpacked image paths | recommended `images/sha256/<manifest-hex>/` | this feature | Add helpers if useful; do not change blob ingest semantics. |
 
 ### Other crates
 
@@ -230,100 +293,109 @@ Exact Rust names may vary; the fields below must exist so later features can pul
 | `runtime-api` | No change. Leave `RuntimeSpec` / `RuntimeBackend` as they are. |
 | `backend-proot` | No change. Stub `exec` stays. |
 | `backend-ptrace` | No change. |
-| `cli` (`graft`) | Library-only. Leave the scaffold (`--help` works; other invocations exit 1). `cli-run` owns `graft run` and “pull if needed”. |
+| `cli` (`graft`) | Library-only. Leave the scaffold (`--help` works; `run` stub stays). `cli-run` owns prepare + exec. |
+| `config.rs` | Stays a stub. Do not merge image config in this feature. |
 
 ## Acceptance criteria
 
 Host (`cargo test -p oci-core` and `cargo test --workspace`) must cover at least:
 
-1. **Bearer challenge:** fake registry returns `401` + `WWW-Authenticate: Bearer realm=…,service=…,scope=…` on the first manifest GET. Client fetches the realm, retries with `Authorization: Bearer`, then succeeds. A client that stops at the first `401` fails this test.
-2. **Index selection:** index with `linux/amd64`, `linux/arm64` variant `v8`, and `linux/arm/v7` selects the `arm64` `v8` manifest and downloads that manifest’s blobs only.
-3. **Empty variant:** index whose only arm64 entry has missing or empty `variant` is accepted.
-4. **No arm64:** index with only `amd64` fails; store gains no layer blobs for that pull.
-5. **Digest match:** blob body hashes to the manifest digest; file appears at `blobs/sha256/<hex>`; temp name is gone.
-6. **Digest mismatch:** body hash differs by one hex character from the expected digest; pull fails; `blobs/sha256/` has no new file for that digest.
-7. **Stream path:** download writes through a temp file under the store, not by renaming an unchecked HTTP body onto the final path. (Test by mismatch + absence of the final path, as in the store lesson exercise 3.)
-8. **Unknown compression:** manifest layer `mediaType` that is neither gzip nor zstd fails the pull.
-9. **Gzip and zstd accepted:** manifests whose layers use the accepted gzip and zstd media types succeed at the pull layer (bytes stored compressed; no unpack).
-9a. **Redirect follow:** fake registry answers a blob `GET` with `307` (or `302`) to another URL that serves the bytes. The client follows the redirect, hashes the final body, and stores the blob.
-10. **Existing blob skip:** second pull of the same digest does not require the fake registry to serve that blob body again if the file is already present (optional optimization the lesson describes; if implemented, test it).
-11. **No ptrace:** `oci-core` still builds and tests on the Linux host with no `backend-ptrace` dependency.
-12. **Workspace:** `cargo build --workspace` and `cargo test --workspace` succeed. CLI stub behavior stays (`graft --help` works; other invocations exit 1).
+1. **Gzip layer:** a gzip-compressed tar blob unpacks a regular file into the destination; contents match.
+2. **Zstd layer:** a zstd-compressed tar blob unpacks the same way.
+3. **Unknown compression:** a layer whose media type is uncompressed tar (or any non-gzip/zstd type) fails extract.
+4. **Whiteout order:** layer A adds `etc/motd`; layer B contains `etc/.wh.motd`; layer C adds `etc/motd` again. After merge, `etc/motd` exists with C’s contents. After A then B only, `etc/motd` is absent. `.wh.motd` is not present in the rootfs.
+5. **Opaque directory:** lower layers create `var/cache/a` and `var/cache/b`. Next layer contains `var/cache/.wh..wh..opq` and `var/cache/c`. After merge, `var/cache` contains `c` and does not contain `a`, `b`, or `.wh..wh..opq`.
+6. **Whiteout of missing name:** `.wh.absent` for a name that does not exist is success and creates no guest file named `.wh.absent`.
+7. **Normalization accept:** `etc/./hostname` and `foo/../etc/hostname` unpack to `etc/hostname` inside the root.
+8. **Normalization reject:** `../outside`, `etc/../../outside`, and `/etc/passwd` fail extract; a sibling directory outside the destination gains no new file.
+9. **Symlink escape:** a layer creates `usr` as a symlink to a directory **outside** the destination (absolute host path such as the plan’s `/data/...` stand-in under the test temp dir), then writes `usr/passwd`. Extract fails. The outside directory does not contain `passwd`.
+10. **Whiteout through escaping symlink:** `etc` is a symlink outside the root; the layer contains `etc/.wh.passwd` or `etc/.wh..wh..opq`. Extract fails. Files outside the root are not deleted.
+11. **Absolute symlink stored, not followed:** tar contains `bin/sh` → `/bin/busybox`. After extract, `bin/sh` is a symlink with that target. Extract does not require host `/bin/busybox` to exist and does not replace the symlink with a copy of a host file.
+12. **Relative in-root symlink parent:** lower layer creates directory `usr/bin` and symlink `bin -> usr/bin`. Upper layer writes `bin/tool`. Extract succeeds and `usr/bin/tool` exists. This keeps merged-`/usr` images unpackable.
+13. **Hard-link inside root:** tar hard-links `b` to existing `a` inside the archive; both names exist in the rootfs and share content.
+14. **Hard-link escape:** tar hard-link `linkname` is `../outside` or an absolute path outside the root. Extract fails. No hard link is created to a file outside the destination.
+15. **Sidecar recorded:** after unpacking a file whose tar header has uid 0 / gid 0, the sidecar exists, starts with version byte `1`, and a test reader (or documented decode) can recover that path’s uid, gid, and mode. Device-node entries in the tar do not appear as host device files; they appear in the sidecar.
+16. **Mode bits:** a tar file with mode `0755` is executable by the current user after extract when the filesystem allows that chmod.
+17. **Missing blob:** extract of a digest that is not in `blobs/sha256/` fails.
+18. **No ptrace:** `oci-core` still builds and tests on the Linux host with no `backend-ptrace` dependency.
+19. **Workspace:** `cargo build --workspace` and `cargo test --workspace` succeed. CLI stub behavior stays (`graft --help` works; existing `run` stub unchanged).
+20. **Pull still green:** existing `cargo test -p oci-core` pull/store tests continue to pass. Extract does not decompress during pull.
 
-Phase 1 exit on a device (pull `alpine:latest`, run `sh`, `apk add`, DNS, TLS fetch, `-v` bind) is **not** this feature’s exit. This feature only has to make the pull half of that story possible.
+Phase 1 exit on a device (pull `alpine:latest`, run `sh`, `apk add`, DNS, TLS fetch, `-v` bind) is **not** this feature’s exit. This feature only has to make the unpack half of that story possible.
 
-Live Docker Hub `library/alpine` from the host or phone is **not** required for `verify`. Host tests with a fake registry are required and sufficient, so CI does not depend on Docker Hub availability.
+Live unpack of a Docker Hub `alpine` image is **not** required for `verify`. Fixture tars on the host are required and sufficient. A phone check that the tree can live on Termux private storage remains Phase 1 device territory unless verify is told to require it.
 
 ## How this fits Phase 1
 
 Wave P1 order: `oci-registry-pull` → `oci-layer-extract` → `oci-runtime-spec` → `proot-backend` → `cli-run`.
 
-This feature produces digest-checked compressed blobs and a resolved manifest digest. Extract later reads those layer blobs, decompresses gzip/zstd, and unpacks. Runtime-spec later reads the config blob (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`). `cli-run` later pulls if the image is missing, then prepares a rootfs.
+This feature consumes compressed blobs and layer media types from pull. Runtime-spec later points `RuntimeSpec.rootfs` at the unpacked tree and `meta_db` at the sidecar. `cli-run` later pulls if needed, extracts, merges config, and execs.
 
-Plan Section 4.1 is fully this feature. Plan Section 4.2’s sentence “Unknown compression fails the pull” is enforced here at media-type check time; actual decompress stays in extract. Phase 1 exit unit tests named in the plan (whiteout order, symlink-escape extract, config merge) belong to later features. The digest-mismatch unit test belongs here.
+Plan Section 4.2 is this feature, except the last sentences about a **container writable copy** and hard-link clone, which wait for prepare/run. Plan Section 4.1 stays in pull: unknown compression already fails the pull; extract still decompresses and still rejects a bad media type if asked. Phase 1 unit tests named in the plan: whiteout order, opaque directories, symlink-escape extract, and hard-link escape belong here. Config and env merge belong to `oci-runtime-spec`. Digest mismatch belonged to pull.
 
 ## Layer ownership
 
 | Task | Issue | This feature |
 |------|-------|----------------|
-| `oci` | #10 | **Implement.** `crates/oci-core` registry + store + host tests. Add workspace deps: `ureq`, `rustls`, `webpki-roots` (if that CA path is chosen), `sha2`, `serde`, `serde_json`, `thiserror`. |
-| `runtime` | #11 | **No code.** Close as skipped: pull does not change `RuntimeSpec`. |
-| `backend` | #12 | **No code.** Close as skipped: pull does not exec `proot` or ptrace. |
-| `cli` | #13 | **No code.** Close as skipped: library-only; leave the `graft` scaffold. |
-| `verify` | #14 | **Run** workspace build/test and the acceptance list. Live network pull only if the user requires it. |
-| `docs` | #15 | **Update** README if new commands or test instructions appear; point the backlog Spec column at this handoff when the feature later completes. Do not mark the backlog ✅ during spec. Do not describe Graft as a sandbox. Learn notes already exist; update them only if the implemented protocol lesson would otherwise be wrong. |
+| `oci` | #18 | **Implement.** Real extract and extract-time `vfs_policy` live in `crates/oci-core`. Add workspace deps as needed: `tar`, `flate2` (`rust_backend`), `ruzstd`. Host tests in `oci-core`. |
+| `runtime` | #19 | **Likely skip.** Extract does not change `RuntimeSpec`. Close as skipped unless extract truly requires a runtime-api change (it should not). Do not invent `RuntimeSpec` work. |
+| `backend` | #20 | **Likely skip.** Extract does not exec `proot` or ptrace. |
+| `cli` | #21 | **Likely skip.** Library-only; leave the `graft` scaffold. Do not invent a `graft extract` command. |
+| `verify` | #22 | **Run** workspace build/test and the acceptance list, especially whiteout order, opaque dirs, symlink-escape, and hard-link escape. |
+| `docs` | #23 | **Update** README/learn/`docs/` as needed (test commands, extract entrypoint, store layout). Point lasting decisions at a short ADR if on-disk layout or sidecar bytes are locked at implement time. Do not mark the backlog ✅ during spec. Do not describe Graft as a sandbox. Learn notes already exist; update them only if implementation would otherwise make the lesson wrong. |
 
 ## Teaching (spec-level)
 
 Instructional material for this feature already lives in the repo. Implementation should preserve these ideas so a later reader can match code to the notes. Do not add a new lesson file during spec.
 
-**OCI registry (Rust, HTTP, OS).** An image is a graph of digests, not a tarball with a tag. Tags move. Manifests name config and layers by digest. Docker Hub’s first response is often `401` plus `WWW-Authenticate: Bearer realm=…`; anonymous pull still does that round trip, then retries with `Authorization: Bearer`. In Rust this is a synchronous state machine (`ureq`), not an async runtime. On Android the process must resolve names through `std::net` (bionic / netd) and trust a CA bundle the app can read.
+**Layers (tar, compression, order).** An image is a stack of compressed tar archives. Graft decompresses gzip or zstd, then applies layers bottom to top. Whiteouts hide names from lower layers; they are not a rewrite of the lower tar. Order is the feature: whiteout then unpack, per layer.
 
-**Content-addressable store (hashing, filesystems).** SHA-256 names the bytes. Stream the body: read a chunk, `Sha256::update`, write the chunk. `rename` from `<store>/tmp` to `blobs/sha256/<hex>` publishes a complete file; writing the final path in place would let a crash look like a finished blob. Same digest, same path: a second pull can reuse the file. The store does not unpack.
+**Containment (paths, symlinks, hard links).** A layer is untrusted input. Normalize `.` and `..`, keep the result inside the destination root, and do not follow a parent symlink out of the tree. Absolute symlink targets are guest data: store them, do not open them as host paths. Hard-link targets must already live inside the root.
 
-**What not to teach as security.** Matching a digest means the bytes are the bytes that were named. It does not make a guest image trustworthy, and Graft is not a sandbox.
+**Sidecar (Android app UID).** The process can usually set mode bits and often cannot `chown` to uid 0 or `mknod`. Record what the filesystem cannot store. Runtime fake-root is a later feature; extract only writes the record. Graft is a compatibility shim, not a sandbox and not a root exploit.
 
-Exercises already written: tag vs digest, platform pick, hand-run bearer challenge, reject a wrong digest, same bytes same name, reject before rename, temp file on the same filesystem. Keep implementation behavior aligned with those checks.
+**What not to teach as security.** Contained extract stops a tar from writing beside the rootfs during unpack. It does not isolate a running guest.
+
+Exercises already written: whiteout order, opaque directory, reject escape by normalization, symlink parent, stub vs planned tests. Keep implementation behavior aligned with those checks. The learn note’s Python prefix check is the first half of the rule; parent-symlink refusal is the second half.
 
 ## Touchpoints
 
-- Likely edits: `crates/oci-core/Cargo.toml`, `crates/oci-core/src/lib.rs`, `crates/oci-core/src/registry.rs`, `crates/oci-core/src/store.rs`, new modules under `oci-core` if the implementer splits HTTP vs digest vs manifest parse, `Cargo.lock`, host tests under `crates/oci-core`.
-- CLI / README only if `graft pull` is approved.
-- Host tests vs device tests: protocol, digest, store, platform, and compression tests run on the Linux host against a fake registry. Termux DNS and CA files matter for a real device pull; that device check is Phase 1 exit territory unless verify is told to require a phone pull now.
+- Likely edits: `crates/oci-core/Cargo.toml`, `crates/oci-core/src/lib.rs`, `crates/oci-core/src/extract.rs`, `crates/oci-core/src/vfs_policy.rs`, `crates/oci-core/src/error.rs`, `crates/oci-core/src/store.rs` (layout helpers only), `Cargo.lock`, host tests under `crates/oci-core`.
+- `config.rs` stays a stub.
+- Host tests vs device tests: whiteouts, containment, hard links, gzip/zstd, and sidecar run on the Linux host with fixture archives. Termux private-storage unpack and later execute-from-rootfs need a phone; that is Phase 1 exit unless verify is told otherwise. Do not unpack onto `/sdcard`.
 - Must not contradict README workspace boundaries: `oci-core` stays free of ptrace.
 
 Current stubs (do not pretend they work):
 
-- `crates/oci-core/src/registry.rs` — comment only
-- `crates/oci-core/src/store.rs` — comment only
+- `crates/oci-core/src/extract.rs` — comment only
+- `crates/oci-core/src/vfs_policy.rs` — comment only
+- `crates/oci-core/src/config.rs` — comment only
 - `crates/cli` — scaffold; runner not implemented
+- Pull and store **are** implemented: `pull`, `Store::open_blob`, `PullResult.layers`
 
 ## Out of scope
 
-- Layer extract, whiteouts, contained paths, sidecar, hard-link clone
 - Runtime spec merge, guest `resolv.conf` / `hosts`, default binds
 - `proot` invocation and native ptrace
 - `graft run`, `--backend`, `selftest`
-- Authenticated pulls
+- Fake-root credential presentation and sidecar `stat` patch
+- Container writable copy / hard-link clone probe
 - Cross-compile / 16 KB linker flags (`ops-android-build`)
-- Marking `oci-registry-pull` implemented or ✅ in the backlog
+- Marking `oci-layer-extract` implemented or ✅ in the backlog
+- Authenticated pulls, store fsck, re-download
 
-## Resolved product decisions
+## Open decisions
 
-Answered 2026-12-25. These replace the earlier open questions.
+These are not fully specified by the backlog, README, plan, or learn notes. Recommended defaults are in the behavior spec so implementation can proceed. Change them only with user confirmation, because Phase 2 and `cli-run` will read the paths and sidecar bytes.
 
-1. **Store root:** default `~/.local/share/graft`, override `GRAFT_STORE`. Pull still takes an explicit `PathBuf`. Host tests pass a temp directory.
-2. **Image-reference grammar:** Docker-style `alpine`, `alpine:tag`, `library/alpine:latest`, `docker.io/library/alpine:latest`, `registry.example.com/repo:tag`, and digest pins `name@sha256:…`. Map `docker.io` / `index.docker.io` to `registry-1.docker.io`. Map a single-segment name to `library/<name>` on Docker Hub only. Default tag is `latest` when neither tag nor digest is present.
-3. **CLI surface:** library-only. Leave the `graft` scaffold. `cli-run` pulls later if needed.
-4. **Auth:** anonymous bearer challenge only.
-5. **Retry / timeout:** `ureq` defaults, single attempt. No `429` / `5xx` retry.
-6. **Verify network:** host tests with a fake registry are sufficient.
-7. **CA bundle:** union of Mozilla `webpki-roots` and Termux `$PREFIX/etc/tls/cert.pem` when the file exists.
-8. **Digest algorithms:** SHA-256 only; fail on `sha512:` and other algorithms.
-9. **Arm64 variant tie-break:** prefer `v8` over an empty/missing variant.
-10. **Uncompressed layers:** fail the pull.
+1. **Unpacked tree path under the store.** Plan: one unpacked tree per image digest, under private storage. Recommended: `<store>/images/sha256/<manifest-hex>/{rootfs,meta}`.
+2. **Sidecar v1 record layout.** Plan: length-prefixed binary, version byte, atomic write. Recommended encoding is in **Metadata and sidecar**. Lock the bytes in an ADR during `docs` if implementation keeps that layout.
+3. **Absolute parent symlink.** Plan example requires fail for `usr -> /data/...` then `usr/passwd`. Recommended: fail when a parent symlink target is absolute (do not remap `/data` into the rootfs; do not follow it as a host path). Relative in-root parents (`bin -> usr/bin`) are resolved inside the root. If a real `linux/arm64` image uses absolute intra-image parent links (`bin -> /usr/bin`), revisit toward guest-root remapping that still cannot write outside the destination.
+4. **Always record inode metadata vs only on failed `chown`.** Plan: record when `chown` fails. Recommended: record uid/gid/mode for every created node so host tests on a rootful CI user still produce a sidecar Phase 2 can read.
+5. **Reload layers from the stored manifest.** Recommended: yes, so extract works after restart without a live pull.
+6. **FIFO / socket tar entries.** Plan names device nodes. Recommended: record devices; create FIFOs only if the host allows; skip sockets.
 
-Implementer defaults for previously unspecified items: `User-Agent: graft/0.1.0`; follow redirects with `ureq` defaults; if a Bearer challenge omits `scope`, request `repository:<repository>:pull`.
+Library-only (no `graft extract`) follows the pull ADR and `cli-run` ownership; treat that as locked unless the user asks for a CLI.
 
 ---
 
@@ -331,41 +403,35 @@ Implementer defaults for previously unspecified items: `User-Agent: graft/0.1.0`
 
 ### Changes
 
-- `oci-core` pull: Docker-style references, anonymous bearer challenge, index selection (`linux/arm64`, prefer `v8`), stream-hash-rename into `blobs/sha256/<hex>`, gzip/zstd media types, redirect follow.
-- Store: temp file under `<store>/tmp`, SHA-256 while streaming, rename only on match; skip download when the blob already exists.
-- TLS: union of Mozilla roots (`webpki-root-certs`) and Termux `$PREFIX/etc/tls/cert.pem` when present. HTTP via `ureq` 3.2.1 + rustls.
-- Host tests in `crates/oci-core` against a loopback fake registry.
-- Docs: README test commands, learn notes, [docs/decisions/001-oci-registry-pull.md](../decisions/001-oci-registry-pull.md).
-- `runtime-api`, backends, and the `graft` CLI are unchanged.
+- `oci_core::extract` / `extract_with_destination` decompress gzip (`flate2` rust backend) and zstd (`ruzstd`), apply layers bottom to top (whiteouts, then unpack), and publish `<store>/images/sha256/<manifest-hex>/{rootfs,meta}`.
+- `layers_from_manifest` reloads `layers[]` from the stored manifest blob. Pull still stores compressed layers and does not unpack.
+- Extract-time `vfs_policy` normalizes tar names, walks parents without following absolute symlink targets as host paths, resolves relative in-root parents, and caps symlink follows at 40.
+- Sidecar v1 is written atomically. Inode uid/gid/mode are always recorded. Device nodes are recorded and not created. FIFOs are created only if `mkfifo` succeeds. Sockets are skipped.
+- Host tests live in `crates/oci-core/tests/extract.rs`. `runtime-api`, backends, and the `graft` CLI were not changed.
 
 ### Verification
 
-- [x] `cargo test -p oci-core` and `cargo test --workspace`
-- [x] `cargo build --workspace`
-- [x] `graft --help` succeeds; other CLI invocations still exit 1
-- [ ] Live Docker Hub pull and Termux DNS/CA check remain manual (Phase 1 device exit)
+- [x] How tested: `cargo test -p oci-core` (extract fixtures plus existing pull/store tests); `cargo build --workspace`; `cargo test --workspace`; `cargo run -p graft -- --help`. Acceptance covered gzip, zstd, unknown compression, whiteout order, opaque dirs, missing whiteout, normalization accept/reject, symlink escape, whiteout through escaping symlink, absolute symlink stored, relative in-root parent, hard-link inside/escape, sidecar + devices, mode bits, missing blob.
+- [x] What remains manual: Termux private-storage unpack and later execute-from-rootfs (Phase 1 device exit). Live Alpine unpack is not required.
 
 ### Deviations from spec
 
-- `ureq` 3.2.1 is pinned because newer 3.x releases need a newer rustc than some environments provide. Behavior still matches the locked sync + rustls stack.
-- Mozilla certificates are loaded from `webpki-root-certs` (DER) so they can be unioned with Termux PEMs in `ureq`’s `RootCerts::Specific` list.
+- Xattrs are not applied. The spec allows skipping failed xattrs and does not require round-trip tests.
+- Socket entries are skipped without a sidecar record (recording was optional).
+- Directory permission bits from tar are applied after all layers so a restrictive mode cannot block later unpack writes.
 
 ### Follow-ups
 
-- `oci-layer-extract` reads layer blobs from this store.
-- `cli-run` should call `pull` / `default_store_root` when `graft run` lands.
-- GitHub task issues could not be labeled or closed from this run (`Resource not accessible by integration`). Parent #8 was already closed when the spec PR merged.
-
-### GitHub tracking note
-
-Open tasks at implementation start were `spec` #9, `oci` #10, `runtime` #11, `backend` #12, `cli` #13, `verify` #14, `docs` #15. This agent cannot mutate those issues.
+- `oci-runtime-spec` should copy extract `rootfs` / `meta_db` into `RuntimeSpec`.
+- If a real `linux/arm64` image uses absolute intra-image parent links (`bin -> /usr/bin`), revisit guest-root remapping that still cannot write outside the destination.
+- Runtime fake-root (`ptrace-fake-root`) consumes sidecar v1.
 
 ---
 
 ## Handoff summary
 
-- Implement anonymous `linux/arm64` pull in `oci-core` only: bearer challenge first, index → arm64 (`v8` or empty), stream-hash-rename into `blobs/sha256/<hex>`, reject digest mismatch and unknown layer compression.
-- Locked stack: `ureq` + `rustls`, `sha2`, `serde`/`serde_json`; TLS Mozilla roots or Termux `cert.pem`; DNS via `std::net`; no ptrace in `oci-core`; Graft is not a sandbox.
-- `runtime`, `backend`, and `cli` are skips. Extract, unpack, and `graft run` stay later features.
-- Host tests with a fake registry are mandatory, including following blob redirects; live Docker Hub verify is not required.
-- Product decisions are locked in **Resolved product decisions**. This feature is library-only: no `graft pull` CLI.
+- Implement contained gzip/zstd layer extract in `oci-core` only: read compressed blobs from the store, apply layers bottom to top (whiteouts, then unpack), keep every write/delete inside the destination root, store absolute symlink targets without following them as host paths.
+- Record sidecar metadata (uid/gid/mode, skipped device nodes) as a versioned length-prefixed binary written atomically. Runtime fake-root is a later feature. `oci-core` stays free of ptrace. Contained extract is path policy, not a sandbox.
+- `oci` #18 owns the code. `runtime` #19 / `backend` #20 / `cli` #21 are likely skips. `verify` #22 must host-test whiteout order, opaque dirs, symlink-escape, and hard-link escape. `docs` #23 updates README/learn as needed and must not mark the backlog ✅ during spec.
+- Host fixture tests are mandatory; live Alpine unpack and device execute are not this feature’s exit.
+- Confirm open decisions on store paths, sidecar bytes, and absolute parent-symlink policy if the recommended defaults should change before `oci` publishes those layouts.

@@ -17,6 +17,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | Date | ID | Feature | GitHub | Notes |
 |------|-----|---------|--------|-------|
 | 2026-12-25 | `oci-registry-pull` | Pull OCI / Docker Hub images for `linux/arm64`, including bearer challenge and digest check | #8 | Anonymous linux/arm64 pull in oci-core; library-only |
+| 2026-12-26 | `oci-layer-extract` | Unpack gzip and zstd layers with contained paths, whiteouts, and sidecar metadata | #16 | Library extract in oci-core; sidecar v1 and images/sha256 layout locked in ADR 002 |
 | _—_ | _pipeline completions append here (newest first)_ | | | |
 
 ## A. Phase 1 — OCI on proot
@@ -24,6 +25,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | ID | Feature | Completed | Spec | Notes |
 |----|---------|-----------|------|-------|
 | `oci-registry-pull` | Pull OCI / Docker Hub images for `linux/arm64`, including bearer challenge and digest check | 2026-12-25 | `docs/decisions/001-oci-registry-pull.md` | Anonymous linux/arm64 pull in oci-core; library-only |
+| `oci-layer-extract` | Unpack gzip and zstd layers with contained paths, whiteouts, and sidecar metadata | 2026-12-26 | `docs/decisions/002-oci-layer-extract.md` | Library extract in oci-core; sidecar v1 and images/sha256 layout locked in ADR 002 |
 
 ## B. Phase 2 — native ptrace
 
