@@ -68,8 +68,8 @@ cargo tree -p backend-ptrace
 What you should see:
 
 - The five package names: `backend-proot`, `backend-ptrace`, `graft`, `oci-core`, `runtime-api`.
-- `--help` succeeds and says the binary is a scaffold.
-- Any other invocation of `graft` exits with status 1.
+- `--help` succeeds and prints the `graft run` usage.
+- An unknown invocation of `graft` exits with status 125.
 - `backend-ptrace` depends on `runtime-api` and on nothing else inside the workspace.
 
 A tiny workspace of your own, separate from Graft:

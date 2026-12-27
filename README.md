@@ -2,7 +2,7 @@
 
 Userspace OCI container runner for unrooted Android (Termux, aarch64). Graft pulls `linux/arm64` images, unpacks them under Termux private storage, and runs them without root.
 
-`oci-core` can anonymously pull a `linux/arm64` image into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. The native ptrace backend is still a stub, and the `graft` CLI is still a scaffold.
+`oci-core` can anonymously pull a `linux/arm64` image into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. `graft run` connects these steps into one command. The native ptrace backend is still a stub.
 
 Graft is a compatibility shim, not a security sandbox. Containers share Android’s network namespace. v1 targets F-Droid or GitHub Termux (`targetSdkVersion` 28). Play Store Termux is out of scope until that host decision is reopened.
 
@@ -68,19 +68,43 @@ The `proot` backend’s host tests use a fake `proot` script and need no `proot`
 cargo test -p backend-proot
 ```
 
-On a Termux phone, the ignored device test pulls `alpine:latest` and runs it with the real `proot`:
+The `graft run` host tests cover argument parsing, pull and reuse, cleanup, and exit status with a fake registry and a fake `proot`:
+
+```bash
+cargo test -p graft
+```
+
+On a Termux phone, the ignored device tests pull `alpine:latest` and run it with the real `proot`. `device_proot` checks the backend library. `device_run` checks the Phase 1 exit through `graft run`: a `-v` bind, `apk add`, name resolution, and a TLS fetch.
 
 ```bash
 pkg install proot
 cargo test -p graft --test device_proot -- --ignored --nocapture
+cargo test -p graft --test device_run -- --ignored --nocapture
 ```
 
-The CLI is a scaffold. `--help` prints that the runner is not implemented, and `graft run` only echoes its arguments:
+## Run an image
+
+On a Termux phone with `proot` installed:
 
 ```bash
-cargo run -p graft -- --help
-cargo run -p graft -- run alpine:latest sh
+cargo build -p graft
+./target/debug/graft --help
+./target/debug/graft run --rm -v ~/data:/data alpine:latest sh
 ```
+
+```text
+graft [--backend proot] run [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
+```
+
+- Flags come before `IMAGE`. Everything after `IMAGE` is the guest command.
+- `-e KEY=VALUE` sets a guest variable, `-w DIR` sets the guest working directory, and `-v HOST:GUEST` binds an existing host path into the guest.
+- The first run pulls the image. Later runs reuse the stored image offline. `--pull` fetches it again.
+- The container is always removed when the run ends, so `--rm` is accepted and changes nothing. Keep files through a `-v` bind.
+- Stdin, stdout, and stderr are inherited. The host `TERM` is passed to the guest unless `-e TERM=...` overrides it.
+- `graft` exits with the guest’s status. Its own failures exit 125 with a `graft:` message on stderr.
+- `--backend proot` is the default. `--backend native` is not available yet.
+
+See [docs/decisions/005-cli-run.md](docs/decisions/005-cli-run.md).
 
 ## Contributing
 

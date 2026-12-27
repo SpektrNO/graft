@@ -13,7 +13,7 @@ On `main`:
 - `src/guest.rs` finds the guest’s `env` binary inside the rootfs.
 - `src/signals.rs` waits for `proot` and forwards signals to the guest.
 - `src/sys.rs` holds the unsafe signal calls.
-- `crates/cli/tests/device_proot.rs` is an ignored test for a phone. The `graft` binary does not call the backend yet.
+- `crates/cli/tests/device_proot.rs` is an ignored test for a phone. `graft run` calls the backend.
 
 Plan Section 4.4 is the design source. Backlog id: `proot-backend`. Locked choices: [docs/decisions/004-proot-backend.md](../decisions/004-proot-backend.md).
 
@@ -23,7 +23,7 @@ Plan Section 4.4 is the design source. Backlog id: `proot-backend`. Locked choic
 | --- | --- |
 | Crate | `backend-proot` |
 | Plan | Section 4 Phase 1, especially 4.4; Phase 1 exit criteria |
-| Status | Implemented as a library API. `graft run` wiring comes with `cli-run`. |
+| Status | Implemented. `graft run` uses this backend. |
 | Host tests | Unit tests in `crates/backend-proot/src/`, `tests/backend.rs`, and `tests/signals.rs` |
 | Device test | `crates/cli/tests/device_proot.rs` |
 | Runs on | **Needs an Android phone** with Termux `proot` for the real backend. The host tests use a fake `proot` script. Graft’s supported host is Termux. |
@@ -435,4 +435,4 @@ On a phone, the fake `proot` receives `PROOT_TMP_DIR` and `TERMUX_EXEC__PROC_SEL
 
 ## What comes next
 
-`cli-run` connects `graft run` to this backend. When Phase 1 exit passes on a device, Phase 2 starts. The native tracer has to do the path rewrite, the fake root, and the `SIGSYS` repair that `proot` currently provides. The next lesson is [aarch64 ptrace tracer](aarch64-ptrace-tracer.md).
+[Graft CLI and runtime backend](graft-cli-and-runtime-backend.md) shows how `graft run` uses this backend. When Phase 1 exit passes on a device, Phase 2 starts. The native tracer has to do the path rewrite, the fake root, and the `SIGSYS` repair that `proot` currently provides. The next lesson is [aarch64 ptrace tracer](aarch64-ptrace-tracer.md).
