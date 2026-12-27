@@ -13,6 +13,7 @@ graft - userspace OCI runner for unrooted Android
 
 Usage:
   graft [--backend proot] run [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
+  graft tui
   graft --help
   graft run --help
 
@@ -40,6 +41,7 @@ Environment:
 pub(crate) enum Invocation {
     Help,
     Run(RunRequest),
+    Tui,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -82,7 +84,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
     loop {
         let arg = args
             .next()
-            .ok_or_else(|| usage("missing command; expected `run`"))?;
+            .ok_or_else(|| usage("missing command; expected `run` or `tui`"))?;
         match arg.as_str() {
             "-h" | "--help" => return Ok(Invocation::Help),
             "-b" | "--backend" => match value(&mut args, &arg)?.as_str() {
@@ -91,6 +93,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
                 other => return Err(usage(format!("unknown backend `{other}`"))),
             },
             "run" => break,
+            "tui" => {
+                return match args.next().as_deref() {
+                    None => Ok(Invocation::Tui),
+                    Some("-h" | "--help") => Ok(Invocation::Help),
+                    Some(_) => Err(usage("`tui` takes no arguments")),
+                }
+            }
             flag if flag.starts_with('-') => return Err(usage(format!("unknown flag `{flag}`"))),
             other => return Err(usage(format!("unknown command `{other}`"))),
         }
@@ -143,7 +152,7 @@ mod tests {
     fn request(args: &[&str]) -> RunRequest {
         match parse_str(args).unwrap() {
             Invocation::Run(request) => request,
-            Invocation::Help => panic!("unexpected help for {args:?}"),
+            other => panic!("unexpected {other:?} for {args:?}"),
         }
     }
 
@@ -166,6 +175,14 @@ mod tests {
         ] {
             assert_eq!(parse_str(args), Ok(Invocation::Help), "{args:?}");
         }
+    }
+
+    #[test]
+    fn tui() {
+        assert_eq!(parse_str(&["tui"]), Ok(Invocation::Tui));
+        assert_eq!(parse_str(&["-b", "proot", "tui"]), Ok(Invocation::Tui));
+        assert_eq!(parse_str(&["tui", "--help"]), Ok(Invocation::Help));
+        assert!(error(&["tui", "alpine"]).contains("no arguments"));
     }
 
     #[test]

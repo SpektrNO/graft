@@ -87,6 +87,20 @@ impl Fixture {
         script
     }
 
+    /// Install a fake `proot` that records its arguments and then runs `body`,
+    /// which should use only shell builtins.
+    pub fn fake_proot_body(&self, body: &str) -> PathBuf {
+        let script = self.prefix().join("bin/proot");
+        let script_text = format!(
+            "#!{}\nprintf '%s\\n' \"$@\" > {}\n{body}\n",
+            tool("sh").display(),
+            quote(&self.path("args"))
+        );
+        fs::write(&script, script_text).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
     pub fn recorded(&self) -> Vec<String> {
         fs::read_to_string(self.path("args"))
             .unwrap()

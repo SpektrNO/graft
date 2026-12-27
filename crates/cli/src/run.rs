@@ -5,7 +5,7 @@ use std::fmt::Display;
 use std::fs;
 use std::path::PathBuf;
 
-use backend_proot::ProotBackend;
+use backend_proot::{OutputStream, ProotBackend, StopHandle};
 use oci_core::{
     cached_image, default_store_root, extract, merge_config, parse_bind, prepare_container,
     pull_and_record, remove_container, Error, HostContext, ImageConfig, ImageRef, PullOptions,
@@ -77,10 +77,42 @@ pub(crate) fn run(request: &RunRequest, context: &RunContext) -> u8 {
     match execute(request, context) {
         Ok(status) => status,
         Err(message) => {
-            eprintln!("graft: {message}");
+            to_stderr(&format!("graft: {message}"));
             GRAFT_ERROR
         }
     }
+}
+
+/// Receives each `graft:` message of a run.
+pub(crate) type Messages<'a> = &'a (dyn Fn(&str) + Sync);
+
+fn to_stderr(message: &str) {
+    eprintln!("{message}");
+}
+
+/// Hooks for a run whose guest output is captured.
+pub(crate) struct Capture<'a> {
+    pub(crate) messages: Messages<'a>,
+    pub(crate) output: &'a (dyn Fn(OutputStream, &[u8]) + Sync),
+    pub(crate) started: &'a dyn Fn(),
+    pub(crate) stop: &'a StopHandle,
+}
+
+/// How a captured run ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Exited(u8),
+    /// Stopped during preparation, before the guest started.
+    Cancelled,
+}
+
+/// Run `request` with captured output and no host terminal in the guest.
+pub(crate) fn run_captured(
+    request: &RunRequest,
+    context: &RunContext,
+    capture: &Capture<'_>,
+) -> Result<Outcome, String> {
+    execute_with(request, context, capture.messages, Some(capture))
 }
 
 fn text(err: impl Display) -> String {
@@ -88,6 +120,18 @@ fn text(err: impl Display) -> String {
 }
 
 fn execute(request: &RunRequest, context: &RunContext) -> Result<u8, String> {
+    match execute_with(request, context, &to_stderr, None)? {
+        Outcome::Exited(status) => Ok(status),
+        Outcome::Cancelled => unreachable!("only captured runs can be cancelled"),
+    }
+}
+
+fn execute_with(
+    request: &RunRequest,
+    context: &RunContext,
+    messages: Messages<'_>,
+    capture: Option<&Capture<'_>>,
+) -> Result<Outcome, String> {
     let mut options = validate(request).map_err(text)?;
     let image = ImageRef::parse(&request.image).map_err(text)?;
     let credentials = context
@@ -107,7 +151,7 @@ fn execute(request: &RunRequest, context: &RunContext) -> Result<u8, String> {
     let pulled = match cached {
         Some(pulled) => pulled,
         None => {
-            eprintln!("graft: pulling {}", request.image);
+            messages(&format!("graft: pulling {}", request.image));
             let pull_options = PullOptions {
                 store_root,
                 registry_base_url: context.registry_base_url.clone(),
@@ -118,17 +162,34 @@ fn execute(request: &RunRequest, context: &RunContext) -> Result<u8, String> {
     };
     let image = extract(&store, &pulled.manifest_digest, &pulled.layers).map_err(text)?;
 
-    if let Some(term) = context.term.as_deref().filter(|term| !term.is_empty()) {
+    let mut host = context.host.clone();
+    if capture.is_some() {
+        host.stdio_ttys.clear();
+    } else if let Some(term) = context.term.as_deref().filter(|term| !term.is_empty()) {
         options.env.insert(0, format!("TERM={term}"));
     }
-    let container = prepare_container(&store, &image, &options, &context.host).map_err(text)?;
+    let container = prepare_container(&store, &image, &options, &host).map_err(text)?;
     let spec = to_runtime_spec(container.clone());
 
-    let result = RuntimeBackend::exec(&context.backend, &spec);
+    let result = match capture {
+        None => Some(RuntimeBackend::exec(&context.backend, &spec)),
+        Some(capture) if capture.stop.is_requested() => None,
+        Some(capture) => {
+            (capture.started)();
+            Some(
+                context
+                    .backend
+                    .exec_captured(&spec, capture.stop, capture.output),
+            )
+        }
+    };
     if let Err(err) = remove_container(&store, &container) {
-        eprintln!("graft: warning: {err}");
+        messages(&format!("graft: warning: {err}"));
     }
-    exit_status(result?)
+    match result {
+        Some(result) => exit_status(result?).map(Outcome::Exited),
+        None => Ok(Outcome::Cancelled),
+    }
 }
 
 fn exit_status(code: i32) -> Result<u8, String> {
@@ -190,7 +251,7 @@ fn config(reason: String) -> Error {
 
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
-mod common;
+pub(crate) mod common;
 
 #[cfg(test)]
 mod tests {
@@ -243,7 +304,7 @@ mod tests {
             let args = ["run"].iter().chain(args).map(OsString::from);
             match parse(args).unwrap() {
                 Invocation::Run(request) => run(&request, &self.context),
-                Invocation::Help => panic!("unexpected help"),
+                other => panic!("unexpected {other:?}"),
             }
         }
 

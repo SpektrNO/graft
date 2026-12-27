@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io::Read;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -10,6 +11,10 @@ use serde::Deserialize;
 use ureq::config::RedirectAuthHeaders;
 use ureq::http::{HeaderValue, Uri};
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
 use ureq::{Agent, ResponseExt};
 
 use crate::digest::Digest;
@@ -20,6 +25,10 @@ use crate::store::Store;
 const DOCKER_HUB_TOKEN_REALM: &str = "https://auth.docker.io/token";
 
 const USER_AGENT: &str = "graft/0.1.0";
+/// Limit for name resolution and for opening a connection.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Limit for each wait for more bytes from the server.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const ACCEPT_INDEX_AND_MANIFEST: &str = concat!(
     "application/vnd.oci.image.index.v1+json,",
     "application/vnd.docker.distribution.manifest.list.v2+json,",
@@ -570,14 +579,81 @@ struct BearerChallenge {
 }
 
 fn build_agent(https_only: bool) -> Result<Agent> {
+    build_agent_with(https_only, CONNECT_TIMEOUT, READ_TIMEOUT)
+}
+
+fn build_agent_with(https_only: bool, connect: Duration, read: Duration) -> Result<Agent> {
     let tls = TlsConfig::builder().root_certs(root_certs()?).build();
     let config = Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
         .https_only(https_only)
         .redirect_auth_headers(RedirectAuthHeaders::Never)
+        .timeout_resolve(Some(connect))
+        .timeout_connect(Some(connect))
         .build();
-    Ok(config.into())
+    let connector = DefaultConnector::default().chain(ReadTimeout(read));
+    Ok(Agent::with_parts(
+        config,
+        connector,
+        DefaultResolver::default(),
+    ))
+}
+
+/// Caps every wait for input. `ureq`'s own `timeout_recv_response` would also
+/// cap the whole body download, which fails large layers on slow networks.
+#[derive(Debug)]
+struct ReadTimeout(Duration);
+
+impl<T: Transport> Connector<T> for ReadTimeout {
+    type Out = ReadTimeoutTransport<T>;
+
+    fn connect(
+        &self,
+        _: &ConnectionDetails,
+        chained: Option<T>,
+    ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(|inner| ReadTimeoutTransport {
+            inner,
+            limit: self.0,
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct ReadTimeoutTransport<T> {
+    inner: T,
+    limit: Duration,
+}
+
+impl<T: Transport> Transport for ReadTimeoutTransport<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.inner.buffers()
+    }
+
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: NextTimeout,
+    ) -> std::result::Result<(), ureq::Error> {
+        self.inner.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, mut timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
+        if *timeout.after > self.limit {
+            timeout.after = self.limit.into();
+            timeout.reason = ureq::Timeout::RecvBody;
+        }
+        self.inner.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.inner.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.inner.is_tls()
+    }
 }
 
 fn root_certs() -> Result<RootCerts> {
@@ -926,6 +1002,76 @@ mod tests {
         };
         let err = client.fetch_token(&challenge).unwrap_err().to_string();
         assert!(err.contains("without HTTPS"), "{err}");
+    }
+
+    /// Serve one response on loopback and return its URL.
+    fn serve_once(script: impl FnOnce(&mut std::net::TcpStream) + Send + 'static) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            script(&mut stream);
+        });
+        url
+    }
+
+    #[test]
+    fn stalled_responses_time_out() {
+        use std::io::Write;
+        let agent = build_agent_with(false, CONNECT_TIMEOUT, Duration::from_millis(200)).unwrap();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let silent = serve_once(move |_| {
+            let _ = hold.recv();
+        });
+        let err = agent.get(&silent).call().unwrap_err();
+        assert!(matches!(err, ureq::Error::Timeout(_)), "{err}");
+        drop(release);
+
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let partial = serve_once(move |stream| {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab")
+                .unwrap();
+            let _ = hold.recv();
+        });
+        let mut response = agent.get(&partial).call().unwrap();
+        let mut body = Vec::new();
+        let err = response.body_mut().as_reader().read_to_end(&mut body);
+        assert!(err.is_err());
+        drop(release);
+    }
+
+    #[test]
+    fn slow_but_steady_bodies_finish() {
+        use std::io::Write;
+        let agent = build_agent_with(false, CONNECT_TIMEOUT, Duration::from_millis(500)).unwrap();
+        let url = serve_once(|stream| {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")
+                .unwrap();
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(100));
+                stream.write_all(b"x").unwrap();
+            }
+        });
+        let mut response = agent.get(&url).call().unwrap();
+        let mut body = Vec::new();
+        response
+            .body_mut()
+            .as_reader()
+            .read_to_end(&mut body)
+            .unwrap();
+        assert_eq!(body, b"xxxxxxxx");
+    }
+
+    #[test]
+    fn pulls_have_connect_timeouts() {
+        let timeouts = build_agent(false).unwrap().config().timeouts();
+        assert_eq!(timeouts.connect, Some(CONNECT_TIMEOUT));
+        assert_eq!(timeouts.resolve, Some(CONNECT_TIMEOUT));
+        assert_eq!(timeouts.global, None);
     }
 
     #[test]

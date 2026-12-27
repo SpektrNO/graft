@@ -6,9 +6,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use backend_proot::{OutputStream, ProotBackend, ShutdownSignals, StopHandle};
 use common::{quote, script_lock, tool, Fixture};
 use runtime_api::RuntimeBackend;
 
@@ -380,5 +382,174 @@ fn ignored_signals_stay_ignored() {
         signal_self(libc::SIGTERM);
         assert_eq!(run.finish(), Ok(128 + libc::SIGTERM));
         assert_ne!(signal_mask("self", "SigIgn") & hup, 0);
+    });
+}
+
+/// Output collected from a captured run.
+#[derive(Default)]
+struct Captured {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn spawn_captured(
+    backend: ProotBackend,
+    spec: runtime_api::RuntimeSpec,
+    stop: &StopHandle,
+) -> (JoinHandle<Result<i32, String>>, Arc<Mutex<Captured>>) {
+    let captured = Arc::new(Mutex::new(Captured::default()));
+    let sink = captured.clone();
+    let stop = stop.clone();
+    let handle = thread::spawn(move || {
+        backend.exec_captured(&spec, &stop, |stream, bytes| {
+            let mut captured = sink.lock().unwrap();
+            match stream {
+                OutputStream::Stdout => captured.stdout.extend_from_slice(bytes),
+                OutputStream::Stderr => captured.stderr.extend_from_slice(bytes),
+            }
+        })
+    });
+    (handle, captured)
+}
+
+fn joined(handle: JoinHandle<Result<i32, String>>) -> Result<i32, String> {
+    wait_until("exec_captured to return", || {
+        handle.is_finished().then_some(())
+    });
+    handle.join().unwrap()
+}
+
+fn process_group(pid: u32) -> u32 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let rest = &stat[stat.rfind(')').unwrap() + 1..];
+    rest.split_whitespace().nth(2).unwrap().parse().unwrap()
+}
+
+fn captured_guest(fixture: &Fixture, sleep: &Path) -> (u32, u32) {
+    let ready = fixture.path("ready");
+    wait_until("the fake guest", || {
+        let text = fs::read_to_string(&ready).ok()?;
+        let proot: u32 = text.strip_suffix('\n')?.parse().ok()?;
+        children_of(proot)
+            .into_iter()
+            .find(|&pid| is_sleep(pid, sleep))
+            .map(|guest| (proot, guest))
+    })
+}
+
+fn sleeping_proot(fixture: &Fixture, sleep: &Path, trap: &str) -> ProotBackend {
+    fixture.fake_proot(&format!(
+        "{trap}\n\
+         echo $$ > {ready}\n\
+         {sleep} 10\n\
+         exit $?",
+        ready = quote(&fixture.path("ready")),
+        sleep = launch(sleep),
+    ))
+}
+
+#[test]
+fn captured_run_pipes_output_with_empty_stdin() {
+    let _lock = script_lock();
+    let fixture = Fixture::new();
+    let backend = fixture.fake_proot(
+        "if read line; then echo stdin-open; else echo stdin-empty; fi\n\
+         echo warning >&2\n\
+         i=0\n\
+         while [ $i -lt 4000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done\n\
+         exit 7",
+    );
+    let (handle, captured) = spawn_captured(backend, fixture.spec.clone(), &StopHandle::new());
+    assert_eq!(joined(handle), Ok(7));
+    let captured = captured.lock().unwrap();
+    let stdout = String::from_utf8_lossy(&captured.stdout);
+    assert!(stdout.starts_with("stdin-empty\n"));
+    assert_eq!(stdout.lines().count(), 4001);
+    assert_eq!(captured.stderr, b"warning\n");
+}
+
+#[test]
+fn stop_handle_terminates_the_captured_guest() {
+    isolated("stop_handle_terminates_the_captured_guest", || {
+        let fixture = Fixture::new();
+        let sleep = own_sleep(&fixture);
+        let backend = sleeping_proot(&fixture, &sleep, "trap ':' TERM");
+        let stop = StopHandle::new();
+        let before = dispositions();
+        let (handle, _) = spawn_captured(backend, fixture.spec.clone(), &stop);
+        let (proot, guest) = captured_guest(&fixture, &sleep);
+        assert_eq!(process_group(proot), proot);
+        assert_eq!(process_group(guest), proot);
+        assert_eq!(dispositions(), before);
+        stop.stop();
+        assert_eq!(joined(handle), Ok(128 + libc::SIGTERM));
+    });
+}
+
+#[test]
+fn captured_guest_is_killed_after_the_grace_period() {
+    isolated("captured_guest_is_killed_after_the_grace_period", || {
+        let fixture = Fixture::new();
+        let sleep = own_sleep(&fixture);
+        let backend = sleeping_proot(&fixture, &sleep, "trap '' TERM");
+        let stop = StopHandle::with_grace(Duration::from_millis(200));
+        let (handle, _) = spawn_captured(backend, fixture.spec.clone(), &stop);
+        captured_guest(&fixture, &sleep);
+        stop.stop();
+        assert_eq!(joined(handle), Ok(128 + libc::SIGKILL));
+    });
+}
+
+#[test]
+fn second_stop_kills_the_captured_guest() {
+    isolated("second_stop_kills_the_captured_guest", || {
+        let fixture = Fixture::new();
+        let sleep = own_sleep(&fixture);
+        let backend = sleeping_proot(&fixture, &sleep, "trap '' TERM");
+        let stop = StopHandle::with_grace(Duration::from_secs(60));
+        let (handle, _) = spawn_captured(backend, fixture.spec.clone(), &stop);
+        captured_guest(&fixture, &sleep);
+        stop.stop();
+        thread::sleep(Duration::from_millis(100));
+        assert!(!handle.is_finished());
+        stop.stop();
+        assert_eq!(joined(handle), Ok(128 + libc::SIGKILL));
+    });
+}
+
+#[test]
+fn stop_before_start_spawns_nothing() {
+    let _lock = script_lock();
+    let fixture = Fixture::new();
+    let ran = fixture.path("ran");
+    let backend = fixture.fake_proot(&format!("echo ran > {}", quote(&ran)));
+    let stop = StopHandle::new();
+    stop.stop();
+    let (handle, _) = spawn_captured(backend, fixture.spec.clone(), &stop);
+    assert_eq!(joined(handle), Ok(128 + libc::SIGTERM));
+    assert!(!ran.exists());
+}
+
+#[test]
+fn shutdown_signals_survive_a_captured_run() {
+    isolated("shutdown_signals_survive_a_captured_run", || {
+        let before = dispositions();
+        for signal in [libc::SIGHUP, libc::SIGTERM] {
+            let shutdown = ShutdownSignals::install().unwrap();
+            let fixture = Fixture::new();
+            let sleep = own_sleep(&fixture);
+            let backend = sleeping_proot(&fixture, &sleep, "trap ':' TERM");
+            let stop = StopHandle::new();
+            let (handle, _) = spawn_captured(backend, fixture.spec.clone(), &stop);
+            captured_guest(&fixture, &sleep);
+            assert_eq!(shutdown.received(), None);
+            signal_self(signal);
+            wait_until("the shutdown signal", || shutdown.received());
+            assert_eq!(shutdown.received(), Some(signal));
+            stop.stop();
+            assert_eq!(joined(handle), Ok(128 + libc::SIGTERM));
+            drop(shutdown);
+            assert_eq!(dispositions(), before);
+        }
     });
 }
