@@ -43,7 +43,7 @@ extern "C" fn record(
         args.push(b'\n');
     }
     if hidden {
-        // Make `/proc/self/environ` unreadable, as it is on some Android devices.
+        // Make `/proc/self/environ` unreadable to show the recorder does not use it.
         // SAFETY: PR_SET_DUMPABLE has no memory-safety preconditions.
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) };
         // SAFETY: geteuid has no preconditions.

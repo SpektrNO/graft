@@ -70,13 +70,15 @@ So Graft splits them:
 
 The temp directory is the first existing absolute directory among `$TMPDIR`, `$PREFIX/tmp`, and `/tmp`. Android has no `/tmp`, and Termux normally sets `TMPDIR` to `$PREFIX/tmp`.
 
-A program reads its environment from the `envp` list that `execve` handed it. In Rust, `std::env::vars_os()` walks that list. `/proc/<pid>/environ` is a separate view of the memory where the kernel placed those strings. Some Android devices do not let an app read that file, so Graft’s tests ask the started program for its own environment instead. A shell adds variables such as `PWD` before it starts a child, so the tests use a program that reports exactly what it received.
+A program reads its environment from the `envp` list that `execve` handed it. In Rust, `std::env::vars_os()` walks that list. `/proc/<pid>/environ` is a separate view of the memory where the kernel placed those strings. Graft’s tests ask the started program for its own environment. A shell adds variables such as `PWD` before it starts a child, and a fake `proot` shell has no `LD_PRELOAD` to start helpers with on some Termux builds, so the tests use the test binary itself.
 
 ### What termux-exec adds
 
 Termux loads the `termux-exec` library into its processes with `LD_PRELOAD`. That library replaces the C library’s `execve` function. On Android 10 and later, when the app is not allowed to execute files in its own data directory, `termux-exec` starts the program through `/system/bin/linker64` and adds `TERMUX_EXEC__PROC_SELF_EXE` to the new process’s environment. This happens inside the `execve` call, after Graft has built the environment, so `proot` can receive that variable too.
 
 `proot` passes its environment on, and the guest’s `env -i` then discards it. The guest still sees only `RuntimeSpec.env`. The host tests ignore this one injected variable and reject any other extra one.
+
+The fake `proot` in the signal tests has no `LD_PRELOAD` either. When this mode is active, it starts its fake guest through `/system/bin/linker64` itself.
 
 ### Finding env inside the rootfs
 
@@ -134,7 +136,7 @@ Signals that were already ignored stay ignored, so `nohup` keeps working. If Gra
 
 `waitpid` returns an encoded integer. For a normal exit the exit code is in bits 8–15. For a signal death the signal number is in the low 7 bits. Rust decodes it with `ExitStatus::code()` and `ExitStatusExt::signal()`.
 
-Shells report a signal death as `128 + signal`, so `SIGTERM` (15) becomes 143. Graft uses the same convention. Termux `proot` already exits with `128 + signal` when the guest dies from a signal.
+Shells report a signal death as `128 + signal`, so `SIGTERM` (15) becomes 143. Graft uses the same convention. Termux `proot` 5.1.107.104 and later already exit with `128 + signal` when the guest dies from a signal. Older builds exit with 255.
 
 ### What Phase 1 deliberately does not do
 
@@ -417,7 +419,7 @@ cargo test -p graft --test device_proot -- --ignored --nocapture
 
 Read `crates/cli/tests/device_proot.rs` and explain why the test records the guest environment with `awk`.
 
-**Check.** The run reports `1 passed`. The test pulls `alpine:latest` into a private store, prepares a container, and checks that the guest wrote `graft-device-ok`, saw uid `0`, started with exactly the spec’s environment, and that a later run returned `7`. `awk`’s `ENVIRON` holds the environment `awk` received from `execve`. A shell would add variables of its own, and `/proc/<pid>/environ` cannot be read on some Android devices.
+**Check.** The run reports `1 passed`. The test pulls `alpine:latest` into a private store, prepares a container, and checks that the guest wrote `graft-device-ok`, saw uid `0`, started with exactly the spec’s environment, and that a later run returned `7`. `awk`’s `ENVIRON` holds the environment `awk` received from `execve`. A shell would add variables of its own.
 
 ### 11. Observe a child’s environment
 

@@ -122,8 +122,7 @@ fn alpine_sh_and_echo() {
         "graft-device-ok\n"
     );
     assert_eq!(fs::read_to_string(out.join("uid.txt")).unwrap(), "0\n");
-    // `awk` reports the environment it was started with. `/proc/<pid>/environ`
-    // is unavailable on some Android devices.
+    // `awk` reports exactly the environment it was started with.
     spec.entrypoint_argv = strings(&[
         "awk",
         r#"BEGIN { for (k in ENVIRON) print k "=" ENVIRON[k] > "/graft-out/env.txt" }"#,
