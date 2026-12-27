@@ -6,7 +6,7 @@ The CLI is the program the user runs. It parses arguments, prepares a rootfs whe
 
 Two backlog slices belong here after the Phase 1 pieces exist: `cli-run` (`graft run`) and `cli-backend-select` (`--backend proot|native`). `cli-selftest` covers host checks and the device probe.
 
-On `main`, `crates/cli/src/main.rs` is a stub. `--help` prints a short scaffold message and exits 0. Any other invocation prints that the runner is not implemented and exits 1. `runtime-api` defines the trait the CLI will call. Both backends return stub errors if called.
+On `main`, `crates/cli/src/main.rs` is a stub. `--help` prints a short scaffold message and exits 0. Any other invocation prints that the runner is not implemented and exits 1. `runtime-api` defines the trait the CLI will call. `backend-proot` can run a spec with Termux `proot`, and `backend-ptrace` returns a stub error if called.
 
 ## Where it lives
 

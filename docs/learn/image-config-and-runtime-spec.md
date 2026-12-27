@@ -11,7 +11,7 @@ On `main`:
 - `crates/oci-core/src/config.rs` loads the stored image config and merges it with run overrides.
 - `crates/oci-core/src/container.rs` copies the image into a per-container directory, writes the guest DNS files, and builds the bind list.
 - `crates/cli/src/spec.rs` maps the result onto `runtime_api::RuntimeSpec`. The `graft` binary does not call it yet.
-- `crates/runtime-api/src/lib.rs` defines `BindMount`, `RuntimeSpec`, and `RuntimeBackend`. No backend runs a spec yet.
+- `crates/runtime-api/src/lib.rs` defines `BindMount`, `RuntimeSpec`, and `RuntimeBackend`. `backend-proot` runs a spec.
 
 Plan sections: 3 (the struct), 4.3 (runtime spec), and 2 (guest DNS and default binds). Backlog ids: `oci-runtime-spec`, and later `cli-run` / `cli-backend-select`. Locked choices: [docs/decisions/003-oci-runtime-spec.md](../decisions/003-oci-runtime-spec.md).
 
@@ -274,7 +274,7 @@ An image has `etc` with mode `0o555`. Why can a normal user not create `etc/reso
 
 Run `cargo tree -p oci-core --depth 1` and `cargo tree -p runtime-api`. Where do the two meet?
 
-**Check.** Neither depends on the other. `crates/cli/src/spec.rs` depends on both and maps `PreparedContainer` onto `RuntimeSpec`, turning `meta_db` into `Some(path)`. `ProotBackend::exec` still returns `Err("backend-proot is a scaffold stub")`.
+**Check.** Neither depends on the other. `crates/cli/src/spec.rs` depends on both and maps `PreparedContainer` onto `RuntimeSpec`, turning `meta_db` into `Some(path)`. `ProotBackend::exec` runs that spec with Termux `proot`.
 
 ## Phone note
 

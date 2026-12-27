@@ -76,7 +76,7 @@ The temp directory is the first existing absolute directory among `$TMPDIR`, `$P
 
 Alpine’s `/usr/bin/env` is a symlink to `/bin/busybox`. If Graft simply called `fs::metadata(rootfs.join("usr/bin/env"))`, the host kernel would follow that absolute target to the host’s `/bin/busybox`.
 
-`guest.rs` walks the path one component at a time in guest space. It inspects each component with `symlink_metadata`. An absolute symlink target restarts at the guest `/`, and a relative one continues from the link’s directory. `..` stops at `/`. Binds are applied with the longest matching guest prefix. After 40 symlinks the candidate counts as absent. The final file must be a regular file with the owner execute bit.
+`guest.rs` walks the path one component at a time in guest space. It inspects each component with `symlink_metadata`. An absolute symlink target restarts at the guest `/`, and a relative one continues from the link’s directory. `..` stops at `/`. Binds are set up the way `proot` sets them up: the host side is canonicalized, and the guest side is resolved through any symlinks on the way. The longest matching guest prefix wins. After 40 symlinks the candidate counts as absent. The final file must be a regular file with the owner execute bit.
 
 Graft passes the guest path `/usr/bin/env` itself, so BusyBox sees the `env` applet name in `argv[0]`. An image without `/usr/bin/env` or `/bin/env` is rejected.
 
@@ -86,11 +86,25 @@ A hard link is a second directory entry for the same inode. A symlink is a separ
 
 With `--link2symlink`, `proot` moves the file to a hidden backing name and turns both names into symlinks that point at it. `proot` then rewrites `stat` results so the guest sees an ordinary hard-linked file. Without `PROOT_L2S_DIR`, the backing files live next to the original.
 
+On the host, `ln /bin/busybox /tmp/bb` leaves a chain like this:
+
+```text
+bin/busybox            -> <rootfs>/bin/.l2s.busybox0001
+bin/.l2s.busybox0001   -> <rootfs>/bin/.l2s.busybox0001.0002
+bin/.l2s.busybox0001.0002   (the file itself; 0002 is the link count)
+```
+
+These targets are absolute host paths. `guest.rs` recognizes the `.l2s.` names and maps them back into the guest, so the next run of the same container still finds `env`.
+
+The same rewriting reaches bound host directories. A hard link inside a bind turns the host file into a symlink and leaves `.l2s.*` files beside it. A hard link from the rootfs into a bind leaves a host entry that points into the container copy, and that entry dangles after the container is removed.
+
 ### Signals and process groups
 
 A signal is an asynchronous notification from the kernel. Each signal has a disposition: default (`SIG_DFL`), ignored (`SIG_IGN`), or a handler. `execve` resets handlers to default and keeps ignores.
 
 Graft forwards `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM`. It sends them to the direct child of `proot`, because `proot` ignores most of them. The child is found by reading `/proc/<pid>/stat`, whose format is `pid (comm) state ppid ...`. The `comm` field may contain spaces and parentheses, so parsing starts after the last `)`.
+
+`proot` forks short-lived probe children before it starts the guest. Those probes still run `proot`’s executable, so Graft compares `/proc/<pid>/exe` and only signals a child that has executed another program.
 
 When you press Ctrl-C, the terminal driver sends `SIGINT` to every process in the foreground process group. Graft, `proot`, and the guest share that group, so the guest already got the signal. `SA_SIGINFO` gives the handler a `siginfo_t`, and `si_code` says where the signal came from:
 
@@ -102,11 +116,11 @@ When you press Ctrl-C, the terminal driver sends `SIGINT` to every process in th
 
 A handler can interrupt any code, including code that holds the allocator’s lock. It must be async-signal-safe. Graft’s handler only sets a bit with `AtomicU32::fetch_or`. The wait loop takes the bits with `swap(0)`, forwards them, and sleeps 10 ms. If the guest child does not exist yet, the bits go back.
 
-Signals that were already ignored stay ignored, so `nohup` keeps working. `/proc/<pid>/status` lists caught signals in `SigCgt` and ignored ones in `SigIgn`, as hex bitmasks where bit `n - 1` is signal `n`.
+Signals that were already ignored stay ignored, so `nohup` keeps working. If Graft itself is killed with `SIGKILL`, `proot` and the guest keep running. `/proc/<pid>/status` lists caught signals in `SigCgt` and ignored ones in `SigIgn`, as hex bitmasks where bit `n - 1` is signal `n`.
 
 ### Unsafe code and the Drop guard
 
-`std` cannot install a signal handler, so `sys.rs` calls `libc::sigaction` and `libc::kill`. Those are C functions whose contracts the compiler cannot check, which is why the calls sit in `unsafe` blocks. Keeping every `unsafe` block in one private module means the rest of the crate uses safe functions.
+`std` cannot install a signal handler, so `sys.rs` calls `libc::sigaction` and `libc::kill`. Those are C functions whose contracts the compiler cannot check, which is why the calls sit in `unsafe` blocks. Keeping the library’s `unsafe` blocks in one private module means the rest of the library uses safe functions.
 
 `SignalGuard::install` saves each previous `sigaction`. Its `Drop` implementation restores them. Rust runs `Drop` whenever the guard leaves scope, including an early `?` return, so handlers come back on every path. A static `Mutex<()>` allows one `exec` at a time because dispositions are process-wide.
 
@@ -322,9 +336,9 @@ A spec has rootfs `/s/rootfs`, cwd `/`, `fake_root = false`, one bind `/dev/null
 
 ### 3. Rejected input
 
-Why does validation reject `argv[0]` of `a=b`, and a bind host of `/data/x:y`?
+Why does validation reject `argv[0]` of `a=b` or `-`, and a bind host of `/data/x:y`?
 
-**Check.** `env` would treat `a=b` as another assignment. `-b host:guest` splits on the first `:`, so the bind would be misread.
+**Check.** `env` would treat `a=b` as another assignment and `-` as another `-i`. `-b host:guest` splits on the first `:`, so the bind would be misread.
 
 ### 4. Which variables reach proot?
 

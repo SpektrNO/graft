@@ -511,7 +511,7 @@ Include host examples that run with `sh`, `python3`, or `rustc`, and one phone e
 
 Current state (do not pretend stubs work):
 
-- `crates/backend-proot/src/lib.rs` — stub `exec`
+- `crates/backend-proot/src/lib.rs` — implemented `exec`
 - `crates/backend-ptrace` — stub `exec`
 - `crates/runtime-api/src/lib.rs` — types only
 - `crates/cli/src/main.rs` — scaffold that parses `--backend` and prints the `run` arguments with exit status 0
@@ -536,20 +536,20 @@ None. Every choice for this feature is in **Locked decisions** and **Behavior sp
 
 ### Changes
 
-- `backend-proot` implements `ProotBackend::exec`. `src/command.rs` validates the spec, locates `proot`, and builds the argument list and the minimal `proot` environment. `src/guest.rs` resolves the guest `/usr/bin/env` or `/bin/env` through symlinks and binds. `src/signals.rs` polls `proot` and forwards signals to its child. `src/sys.rs` confines the `libc` signal calls and restores dispositions in `Drop`.
+- `backend-proot` implements `ProotBackend::exec`. `src/command.rs` validates the spec, locates `proot`, and builds the argument list and the minimal `proot` environment. `src/guest.rs` resolves the guest `/usr/bin/env` or `/bin/env` through symlinks, binds, and `--link2symlink` chains. `src/signals.rs` polls `proot` and forwards signals to its child. `src/sys.rs` confines the `libc` signal calls and restores dispositions in `Drop`.
 - `ProotHost` and `ProotBackend::with_host` let tests supply host facts. `libc = "0.2"` is the only new dependency of the crate.
 - `crates/backend-proot/tests/backend.rs` and `tests/signals.rs` run `exec` against a fake `proot` script, with shared fixtures in `tests/common/mod.rs`.
 - `crates/cli/tests/device_proot.rs` adds the ignored Alpine device test. `oci-core`, `runtime-api`, `backend-ptrace`, and the `graft` binary were not changed.
-- README, ADR 004, `docs/learn/proot-backend.md`, and the status lines in `docs/learn/README.md` describe the feature.
+- README, ADR 004, `docs/learn/proot-backend.md`, and the status lines in `docs/learn/README.md`, `docs/learn/image-config-and-runtime-spec.md`, and `docs/learn/graft-cli-and-runtime-backend.md` describe the feature.
 
 ### Verification
 
-- [x] How tested: `cargo fmt --all -- --check`; `cargo test -p backend-proot` on rustc 1.83 (26 passed: 18 unit, 5 in `tests/backend.rs`, 3 in `tests/signals.rs`); `cargo check -p backend-proot --all-targets --target aarch64-linux-android`; `cargo tree -p backend-proot` shows only `libc` and `runtime-api`; `cargo +stable build --workspace`; `cargo +stable test --workspace` (99 passed, 1 ignored device test); `cargo +stable run -p graft -- --help` and `cargo +stable run -p graft -- run alpine:latest sh` behave as before. The workspace was built with stable rustc 1.101 because the locked `zeroize` 1.9.2 requires 1.85. A throwaway, uncommitted test against a Termux `proot` fork build and an x86_64 Alpine rootfs confirmed environment separation, fake root, exit codes 0, 7, and 127, `--link2symlink`, and forwarding of all six signals. The lesson’s host examples were run.
+- [x] How tested: `cargo fmt --all -- --check`; `cargo test -p backend-proot` on rustc 1.83 (34 passed: 25 unit, 5 in `tests/backend.rs`, 4 in `tests/signals.rs`); `cargo check -p backend-proot --all-targets --target aarch64-linux-android`; `cargo tree -p backend-proot` shows only `libc` and `runtime-api`; `cargo +stable build --workspace`; `cargo +stable test --workspace` (107 passed, 1 ignored device test); `cargo +stable run -p graft -- --help` and `cargo +stable run -p graft -- run alpine:latest sh` behave as before. The workspace was built with stable rustc 1.101 because the locked `zeroize` 1.9.2 requires 1.85. A throwaway, uncommitted test against a Termux `proot` fork build and an x86_64 Alpine rootfs confirmed environment separation, fake root, exit codes 0, 7, and 127, `--link2symlink`, and forwarding of all six signals. The lesson’s host examples were run.
 - [x] What remains manual: `cargo test -p graft --test device_proot -- --ignored --nocapture` on an aarch64 Termux phone.
 
 ### Deviations from spec
 
-- None in the locked behavior. Clarifications: NUL in `rootfs` is rejected during validation; guest lookup treats a missing parent of a bind mount point as a directory, as `proot` does; `tests/backend.rs` compares the recorded arguments and environment with the specified layout, since `build_command` is crate-private; the signal test readiness check also accepts a `sleep` child identified by `/proc/<pid>/cmdline` or `exe`, for multi-call binaries.
+- None in the locked behavior. Clarifications: NUL in `rootfs` is rejected during validation; `tests/backend.rs` compares the recorded arguments and environment with the specified layout, since `build_command` is crate-private; the signal test readiness check also accepts a `sleep` child identified by `/proc/<pid>/cmdline` or `exe`, for multi-call binaries.
 
 ### Follow-ups
 
