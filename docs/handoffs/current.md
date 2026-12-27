@@ -267,7 +267,7 @@ Graft adds no variables to `RuntimeSpec.env`. A shell inside the guest may set i
 
 Forward these six signals: `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM`. Leave every other signal alone, including the job-control signals `SIGTSTP`, `SIGCONT`, `SIGTTIN`, and `SIGTTOU`, and `SIGWINCH`.
 
-**Target.** `proot` ignores most of these signals, so Graft sends them to the guest process. Find it by scanning `/proc/<pid>/stat` for processes whose parent pid is the `proot` pid. Parse the parent pid after the last `)` in `stat`. Keep only children whose `/proc/<pid>/exe` differs from `/proc/<proot>/exe`, and send the signal with `kill` to each of them. This skips `proot`’s startup probes and holds signals until the guest has been executed. Normally there is exactly one guest, and it keeps the same pid when `env` replaces itself with the guest command. Comparing executables was chosen over checking `TracerPid` so the host tests do not need `ptrace`.
+**Target.** `proot` ignores most of these signals, so Graft sends them to the guest process. Find it by scanning `/proc/<pid>/stat` for processes whose parent pid is the `proot` pid. Parse the parent pid after the last `)` in `stat`. Keep only children whose `/proc/<pid>/exe` differs from `/proc/<proot>/exe`, and send the signal with `kill` to each of them. When `/proc/<pid>/exe` cannot be read, as after a multithreaded process’s main thread exits, read `/proc/<pid>/task/<tid>/exe` from a live thread instead. This skips `proot`’s startup probes and holds signals until the guest has been executed. Normally there is exactly one guest, and it keeps the same pid when `env` replaces itself with the guest command. Comparing executables was chosen over checking `TracerPid` so the host tests do not need `ptrace`.
 
 **Terminal Ctrl-C.** `proot` and the guest stay in Graft’s process group. When the user presses Ctrl-C, the kernel sends `SIGINT` to that whole group, so the guest already receives it. The handler reads `si_code` and drops any signal whose `si_code` is `SI_KERNEL`. Signals sent by another process with `kill` (`SI_USER`) or `tgkill` (`SI_TKILL`) are forwarded. Graft’s handler also keeps Ctrl-C from ending Graft before the guest exits.
 
@@ -396,11 +396,11 @@ Signal test isolation:
   ```sh
   trap ':' HUP INT QUIT USR1 USR2 TERM
   echo $$ > <ready-file>
-  <absolute-sleep> 10
+  <fixture>/sleep 10
   exit $?
   ```
 
-  The trap keeps the shell alive when it receives one of these signals, and `execve` resets caught signals to default in `sleep`. Do not start `sleep` with `&`: a non-interactive shell starts background jobs with `SIGINT` and `SIGQUIT` ignored.
+  The trap keeps the shell alive when it receives one of these signals, and `execve` resets caught signals to default in `sleep`. Do not start `sleep` with `&`: a non-interactive shell starts background jobs with `SIGINT` and `SIGQUIT` ignored. `<fixture>/sleep` is a copy of the host `sleep`, so the fake guest has its own executable even when `sh` and `sleep` are one multi-call binary.
 - Every wait in a test has a 10 second deadline.
 - Check dispositions by reading `SigCgt` and `SigIgn` from `/proc/self/status`.
 
@@ -459,7 +459,7 @@ Host tests (`cargo test -p backend-proot`) must cover at least the following.
 14. **Fake proot receives the command:** the recorded arguments and `/proc/$$/environ` match `build_command`. No guest variable and no host variable appear in the fake `proot` environment.
 15. **Exit codes:** a fake `proot` that exits 0, 7, and 143 returns `Ok(0)`, `Ok(7)`, and `Ok(143)`.
 16. **Signal death of proot:** a fake `proot` that runs `kill -KILL $$` returns `Ok(137)`.
-17. **Forwarding:** for each of `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM`, sending the signal to the test child while the fake `proot` ignores it ends the fake guest, and `exec` returns `Ok(128 + signal)`. A signal sent while the fake `proot` runs a probe child that shares its executable is held until the guest starts.
+17. **Forwarding:** for each of `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM`, sending the signal to the test child while the fake `proot` ignores it ends the fake guest, and `exec` returns `Ok(128 + signal)`. A signal sent while the fake `proot` runs a probe child that shares its executable is held until the guest starts. A guest whose main thread has exited is still found through a live thread.
 18. **Kernel signals:** `should_forward(SI_KERNEL)` is false, and `should_forward(SI_USER)` and `should_forward(SI_TKILL)` are true.
 19. **Restoration:** `SigCgt` and `SigIgn` after `exec` equal their values before `exec`. While `exec` is running, `SigCgt` includes the six forwarded signals.
 20. **Ignored signals stay ignored:** with `SIGHUP` ignored before `exec`, the fake guest’s `/proc/<pid>/status` shows `SIGHUP` ignored, and `SIGHUP` is still ignored after `exec`.
