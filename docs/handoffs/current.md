@@ -7,7 +7,7 @@
 
 The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `oci-core` can pull, extract, and prepare a container, `backend-proot` can run a `RuntimeSpec`, and `crates/cli/src/spec.rs` maps one onto the other. `crates/cli/src/main.rs` is still a scaffold.
 
-**Open decisions remain.** Every choice in **Open decisions** is waiting for the user. The behavior, crate contract, and acceptance criteria below describe the recommended option for each one. Do not start implementation until the user has accepted or changed those decisions and this handoff has been updated to record them as locked.
+All decisions for this feature are in **Locked decisions**. No open decisions remain.
 
 ## GitHub tracking
 
@@ -92,162 +92,24 @@ These points were already settled by earlier features. `cli-run` uses them uncha
 6. `ProotBackend::exec` runs the spec, forwards signals while it runs, and returns the guest status or `128 + signal`.
 7. Guest stdin, stdout, and stderr are inherited from `graft`.
 
-## Open decisions
+## Locked decisions
 
-Each item changes user-visible behavior. The recommended option is the one the rest of this handoff describes.
+The user accepted D1–D14 on 2026-12-27. Implement them as written.
 
-### D1. Automatic pull
-
-`oci_core::pull` always contacts the registry for the manifest and skips blobs it already has. The store has no record of which manifest a tag resolved to, so `graft` cannot tell today whether `alpine:latest` is already present.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Pull automatically when the reference is not recorded in the store. Later runs reuse the recorded manifest without network access. `--pull` forces a fresh pull. |
-| B | Call `pull` on every run. Tags are always current, but every run needs the network and counts against Docker Hub’s rate limit. No new store layout. |
-| C | Never pull from `graft run`. Add a separate `graft pull` command that must be run first. |
-
-Recommendation: **A**. It matches “pull if needed” in the backlog and ADR 001, and it lets a phone rerun an image offline. The cost is a new reference mapping in the store and a tag that stays stale until `--pull` is used.
-
-### D2. When the container directory is removed
-
-Each run creates a full copy of the image under `<store>/containers/<id>/`. Plan Section 4 shows `tool run --rm alpine:latest sh`, and ADR 003 leaves the timing to `cli-run`.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Always remove the container when the run ends. Accept `--rm` so the plan’s command works; it changes nothing. |
-| B | Keep the container unless `--rm` is given, as Docker does. |
-| C | Always remove, and reject `--rm` as unknown. |
-| D | Remove by default, and keep the container when `--keep` is given, printing its path on stderr. |
-
-Recommendation: **A**. Graft has no command to list, reuse, or delete a kept container, so B would fill the phone’s storage with unused copies. Files the user wants to keep go through a `-v` bind. D is the alternative if inspecting a finished container matters now.
-
-### D3. Backend while `cli-backend-select` is not done
-
-The scaffold accepts `-b|--backend proot|native` before the subcommand and defaults to `proot`. `PtraceBackend::exec` returns a stub error. ADR 004 expects `cli-run` to call `ProotBackend::default().exec(&spec)`.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Run with `proot`. Keep accepting `--backend proot` and reject `--backend native` before any pull, saying the native backend is not available yet. |
-| B | Run with `proot` and remove `--backend` until `cli-backend-select` adds it. |
-| C | Select either backend from `--backend` and let `native` fail inside `exec` after pull and preparation. |
-
-Recommendation: **A**. It keeps the existing flag working for the only usable backend and fails early for `native`.
-
-### D4. Exit status
-
-ADR 004 says `cli-run` exits with the status the backend returns. The scaffold uses 2 for an unknown command or backend and 1 for a missing backend name.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Exit with the guest’s status unchanged. Every failure of Graft itself, including usage errors, exits 125. |
-| B | Guest status unchanged. Usage errors exit 2 and setup failures exit 125. |
-| C | Guest status unchanged. Usage errors exit 2 and setup failures exit 1. |
-
-Recommendation: **A**. 125 is the code `docker run` uses for its own failures, and it is less likely than 1 or 2 to be confused with a guest failure. A guest that itself exits 125 is still indistinguishable, so Graft’s failures also print a `graft:` message on stderr.
-
-### D5. Missing `proot`
-
-`ProotBackend::exec` looks for `proot` only after validating the spec, and the lookup is private to `backend-proot`. Its error already suggests `pkg install proot`.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Check that `proot` and its host settings are usable before pulling. Add a small public check to `ProotBackend`. |
-| B | Leave `backend-proot` unchanged. Pull, extract, and prepare first, then report the error from `exec` and remove the container. |
-
-Recommendation: **A**. A user without `proot` learns that immediately and downloads nothing.
-
-### D6. Host `TERM`
-
-The guest environment never inherits host variables. ADR 003 says `cli-run` passes `TERM` as an override if the guest should see it.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | When the host `TERM` is set and non-empty, pass `TERM=<host value>` before the user’s `-e` overrides, so `-e TERM=...` still wins. |
-| B | Pass no host variable. Users add `-e TERM=$TERM` themselves. |
-| C | Pass `TERM` only when stdin is a terminal. |
-
-Recommendation: **A**. An interactive `sh` and full-screen programs behave poorly without `TERM`. This overrides a `TERM` set by the image.
-
-### D7. Flag syntax
-
-The scaffold comment suggests the image comes first and flags follow it. Docker and plan Section 4 put flags before the image.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Flags come before the image. Only the short forms `-e`, `-w`, and `-v` exist, each followed by a separate value. Everything after the image is the guest command. |
-| B | Same as A, plus the long forms `--env`, `--workdir`, and `--volume`, and `--flag=value`. |
-| C | Flags may also follow the image until the first non-flag argument. |
-
-Recommendation: **A**. It is the smallest grammar and leaves every guest argument untouched. C would consume a guest command’s own `-e` or `-v`.
-
-### D8. Interactive flags
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | `-i`, `-t`, and `-it` are unknown flags. Stdio is always inherited. |
-| B | Accept `-i`, `-t`, and `-it` and ignore them. |
-
-Recommendation: **A**. Graft allocates no pseudo-terminal, and silently ignoring `-t` would suggest otherwise.
-
-### D9. Fake root and DNS flags
-
-`RunOptions` has `fake_root` (default `true`) and `fallback_dns`.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | No flags for either. Fake root is always on, and `GRAFT_DNS_FALLBACK` remains the DNS override. |
-| B | Add `--no-fake-root`. |
-| C | Add `--dns-fallback <ip,...>`. |
-
-Recommendation: **A**. `apk add` needs fake root, and the DNS override already has an environment variable.
-
-### D10. Store location
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | `GRAFT_STORE` is the only override. |
-| B | Also add a `--store <dir>` flag. |
-
-Recommendation: **A**. It keeps the existing mechanism from ADR 001.
-
-### D11. Progress output
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Print one line on stderr when a pull starts: `graft: pulling <reference>`. Print nothing else on success. |
-| B | Print nothing on success. |
-| C | Print a line for each stage: pull, extract, prepare. |
-
-Recommendation: **A**. A first pull on mobile data can take a while, and stdout stays reserved for the guest.
-
-### D12. Cleanup failure
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | If `remove_container` fails, print a warning on stderr and keep the guest’s status. |
-| B | Turn a successful guest run into a Graft failure when cleanup fails. |
-
-Recommendation: **A**. The guest’s result is the result of the command.
-
-### D13. Hosts other than aarch64
-
-Pull always fetches `linux/arm64`, and the plan excludes emulation.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | No architecture check. On another architecture the run proceeds and `proot` fails to start the guest. |
-| B | Refuse to run unless `graft` was built for aarch64. |
-
-Recommendation: **A**. The host tests run the real binary on x86_64 with a fake `proot`.
-
-### D14. Whether the phone run gates completion
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | `verify` passes on the host tests. The device test is recorded as remaining manual work, as for `proot-backend`. |
-| B | Keep the feature open until the device test has passed on a phone. |
-
-Recommendation: **A** for finishing the implementation. Phase 2 still waits for a passing device run.
+- **D1. Automatic pull.** Pull automatically when the reference is not recorded in the store. Later runs reuse the recorded manifest without network access. `--pull` forces a fresh pull. This matches “pull if needed” in the backlog and ADR 001 and lets a phone rerun an image offline. A tag stays stale until `--pull` is used.
+- **D2. Container removal.** Always remove the container when the run ends. Accept `--rm` so the plan’s `tool run --rm alpine:latest sh` command works; it changes nothing. Graft has no command to list, reuse, or delete a kept container. Files the user wants to keep go through a `-v` bind.
+- **D3. Backend.** Run with `proot` while `cli-backend-select` is not done. Keep accepting `--backend proot`. Reject `--backend native` before any pull, saying the native backend is not available yet.
+- **D4. Exit status.** Exit with the guest’s status unchanged. Every failure of Graft itself, including usage errors, exits 125 and prints a `graft:` message on stderr. 125 is the code `docker run` uses for its own failures.
+- **D5. Missing `proot`.** Check that `proot` and its host settings are usable before pulling, through `ProotBackend::check_host()`.
+- **D6. Host `TERM`.** When the host `TERM` is set and non-empty, pass `TERM=<host value>` before the user’s `-e` overrides, so `-e TERM=...` still wins. This overrides a `TERM` set by the image.
+- **D7. Flag syntax.** Flags come before the image. The value flags are only the short forms `-e`, `-w`, and `-v`, each followed by a separate value. Everything after the image is the guest command.
+- **D8. Interactive flags.** `-i`, `-t`, and `-it` are unknown flags. Stdio is always inherited, and Graft allocates no pseudo-terminal.
+- **D9. Fake root and DNS.** No flags for either. Fake root is always on, and `GRAFT_DNS_FALLBACK` remains the DNS override.
+- **D10. Store location.** `GRAFT_STORE` is the only override.
+- **D11. Progress output.** Print one line on stderr when a pull starts: `graft: pulling <reference>`. Print nothing else on success.
+- **D12. Cleanup failure.** If `remove_container` fails, print a warning on stderr and keep the guest’s status.
+- **D13. Hosts other than aarch64.** No architecture check. On another architecture the run proceeds and `proot` fails to start the guest. The host tests run the real binary on x86_64 with a fake `proot`.
+- **D14. Completion.** `verify` passes on the host tests. The device test is recorded as remaining manual work, as for `proot-backend`. Phase 2 still waits for a passing device run.
 
 ## Behavior spec
 
@@ -305,7 +167,7 @@ Reuse `merge_config` with a placeholder `ImageConfig` whose `cmd` is non-empty t
 
 1. Parse and validate the arguments.
 2. Check the backend host with `ProotBackend::check_host()` (D5).
-3. Resolve `default_store_root()` and open the store.
+3. Resolve `default_store_root()` and open the store (D10).
 4. Find or pull the image (D1).
 5. `extract(&store, &manifest_digest, &layers)`.
 6. Add the host `TERM` in front of `RunOptions.env` when it applies (D6). Ignore a host `TERM` that is not valid UTF-8.
@@ -314,6 +176,8 @@ Reuse `merge_config` with a placeholder `ImageConfig` whose `cmd` is non-empty t
 9. `backend.exec(&spec)`.
 10. `remove_container(&store, &container)`, whether `exec` returned `Ok` or `Err`.
 11. Exit with the resulting status.
+
+Do not check the host architecture (D13).
 
 An error in steps 1–7 stops there. No container directory exists at that point. Blobs, the reference mapping, and an extracted image that were already stored remain for the next run.
 
@@ -377,7 +241,7 @@ This table follows D4. Return the status from `main` as `ExitCode` after cleanup
 
 ## Crate contract
 
-Exact internal names may vary. The public entry points below must exist under the recommended decisions.
+Exact internal names may vary. The public entry points below must exist.
 
 ### `oci-core`
 
@@ -387,7 +251,7 @@ Exact internal names may vary. The public entry points below must exist under th
 | `pull_and_record(reference, &PullOptions)` | `Result<PullResult>` | registry | Calls `pull`, then records the mapping for the normalized reference. |
 | `Store::refs_dir()` | `PathBuf` | store | `<store>/refs/sha256`. Created on first write. |
 
-`pull`, `extract`, `prepare_container`, and `remove_container` keep their behavior. If D1 is B, `oci-core` needs no change.
+`pull`, `extract`, `prepare_container`, and `remove_container` keep their behavior.
 
 ### `backend-proot`
 
@@ -395,7 +259,7 @@ Exact internal names may vary. The public entry points below must exist under th
 |-------------|------|--------|-------|
 | `ProotBackend::check_host()` | `Result<(), String>` | `ProotHost` | Runs the existing `proot` lookup and host environment checks. Starts no process. Uses the same host source as `exec`. |
 
-`exec` keeps its behavior. If D5 is B, `backend-proot` needs no change.
+`exec` keeps its behavior.
 
 ### `graft` (cli)
 
@@ -480,7 +344,7 @@ Steps inside the test:
 
 ## Acceptance criteria
 
-These criteria follow the recommended decisions. Update them with any decision the user changes.
+Host tests must cover at least the following.
 
 1. **Help:** `graft --help`, `graft -h`, and `graft run --help` print usage on stdout and exit 0.
 2. **Usage errors:** no arguments, an unknown subcommand, `graft run` alone, an unknown flag, `-it`, a flag without a value, and a non-UTF-8 argument exit 125 with a `graft:` message on stderr.
@@ -512,9 +376,9 @@ This feature finishes Phase 1. `cli-backend-select` later turns `--backend nativ
 
 | Task | Issue | This feature |
 |------|-------|----------------|
-| `oci` | #42 | **Implement** the reference mapping, `cached_image`, and `pull_and_record`, with tests. No-op if D1 is B. |
+| `oci` | #42 | **Implement** the reference mapping, `cached_image`, and `pull_and_record`, with tests. |
 | `runtime` | #43 | **No-op.** `RuntimeSpec` and `RuntimeBackend` stay unchanged. Mark as skipped. |
-| `backend` | #44 | **Implement** `ProotBackend::check_host` with tests. No-op if D5 is B. |
+| `backend` | #44 | **Implement** `ProotBackend::check_host` with tests. |
 | `cli` | #45 | **Implement** the parser, the execution sequence, the host tests, and `crates/cli/tests/device_run.rs`. |
 | `verify` | #46 | **Run** workspace format, build, and test and the acceptance list. Record the device test as manual (D14). |
 | `docs` | #47 | **Update** README, add `docs/decisions/005-cli-run.md`, and rewrite `docs/learn/graft-cli-and-runtime-backend.md`. Do not describe Graft as a sandbox. |
@@ -555,6 +419,10 @@ Current state (do not pretend stubs work):
 - Cross-compile / 16 KB linker flags (`ops-android-build`)
 - Marking `cli-run` implemented or ✅ in the backlog during spec
 
+## Open decisions
+
+None. Every choice for this feature is in **Locked decisions** and **Behavior spec**.
+
 ---
 
 ## Implementation result
@@ -583,7 +451,7 @@ Current state (do not pretend stubs work):
 ## Handoff summary
 
 - Implement `graft run [--rm] [--pull] [-e K=V] [-w DIR] [-v HOST:GUEST] IMAGE [CMD...]` in `crates/cli`: find or pull, extract, prepare, run with `ProotBackend`, remove the container, and exit with the guest status.
-- Recommended defaults: pull only when missing with a stored reference mapping, always remove the container, use `proot`, exit 125 on Graft failures, and check for `proot` before pulling.
+- Locked behavior: pull only when missing with a stored reference mapping, always remove the container, use `proot`, exit 125 on Graft failures, and check for `proot` before pulling.
 - `oci` #42 adds the reference mapping, `backend` #44 adds `check_host`, `cli` #45 implements the command and tests, `runtime` #43 is a no-op, `verify` #46 runs host checks, and `docs` #47 adds ADR 005 and the updated lesson.
 - All four Phase 1 exit items (`apk add`, name resolution, TLS fetch, `-v` bind) are covered by the ignored `device_run` test.
-- D1–D14 are open. Implementation waits for the user’s decisions.
+- D1–D14 are locked, and no open decisions remain.
