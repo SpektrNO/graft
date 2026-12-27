@@ -323,6 +323,61 @@ fn draws_a_narrow_screen_with_a_masked_password() {
     tiny.draw(|frame| view::draw(frame, &mut app)).unwrap();
 }
 
+fn screen_rows(terminal: &mut Terminal<TestBackend>, app: &mut App) -> Vec<String> {
+    terminal.draw(|frame| view::draw(frame, app)).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect()
+}
+
+#[test]
+fn long_log_lines_wrap_at_40_columns() {
+    let mut app = App::default();
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    let error = "graft: authentication failed for `registry-1.docker.io/org/app:latest`: token service rejected the credentials (HTTP 401)";
+    let json = r#"{"level":"info","ts":"2026-12-27T23:43:00Z","caller":"podinfo/main.go","msg":"Starting podinfo"}"#;
+    app.log.push(error, true);
+    app.log.push(json, true);
+    let rows = screen_rows(&mut terminal, &mut app);
+    let text: String = rows.iter().map(|row| row.trim_end()).collect();
+    for expected in ["(HTTP 401)", r#""msg":"Starting"#, "podinfo\"}"] {
+        assert!(text.contains(expected), "{expected} missing: {rows:#?}");
+    }
+    assert_eq!(
+        rows.iter().filter(|row| row.starts_with("ERR  ")).count(),
+        2
+    );
+
+    // Following shows the end of a line taller than the log window.
+    let mut app = App::default();
+    screen_rows(&mut terminal, &mut app);
+    let height = app.log_height;
+    let tall: String = (0..height + 3).map(|i| format!("{i:0>40}")).collect();
+    app.log.push(&tall, false);
+    let rows = screen_rows(&mut terminal, &mut app);
+    let row = |i: usize| format!("{i:0>40}");
+    assert!(rows.contains(&row(height + 2)));
+    assert!(!rows.contains(&row(0)));
+
+    app.key(Key::PageUp);
+    let before = screen_rows(&mut terminal, &mut app);
+    assert!(before.contains(&row(0)));
+    app.log.push(&"x".repeat(100), false);
+    assert_eq!(screen_rows(&mut terminal, &mut app), before);
+
+    for _ in 0..5 {
+        app.key(Key::PageDown);
+    }
+    assert!(app.log.is_following());
+    let rows = screen_rows(&mut terminal, &mut app);
+    assert!(rows.iter().any(|row| row.trim_end() == "x".repeat(20)));
+}
+
 #[test]
 fn session_runs_and_reuses_the_image() {
     let _lock = script_lock();
@@ -344,6 +399,7 @@ fn session_runs_and_reuses_the_image() {
         .app
         .log
         .visible(100)
+        .iter()
         .any(|l| l.text == "oops" && l.stderr));
     let args = s.fixture.recorded();
     assert!(args.ends_with(&["sh".into(), "-c".into(), "true".into()]));

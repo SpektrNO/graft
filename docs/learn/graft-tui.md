@@ -214,9 +214,9 @@ In `crates/cli/src/tui/log.rs`, follow `"\u{1b}[1;32mok"` through `sanitize`.
 
 ### 6. Scroll position
 
-The log is scrolled up by 5 lines and 3 new lines arrive. What is the new offset, and why?
+The log is scrolled up by 5 rows and a new line arrives that wraps onto 3 rows. What is the new offset, and why?
 
-**Check.** 8. The offset counts lines hidden below the view, so increasing it keeps the same lines on screen.
+**Check.** 8. The offset counts wrapped rows hidden below the view, so increasing it keeps the same rows on screen.
 
 ### 7. Add a key
 

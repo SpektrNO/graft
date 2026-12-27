@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 
 use backend_proot::OutputStream;
+use ratatui::text::Span;
 
 pub(super) const MAX_LINES: usize = 2000;
 const MAX_LINE_BYTES: usize = 4096;
@@ -13,11 +14,73 @@ pub(super) struct LogLine {
     pub(super) stderr: bool,
 }
 
+/// Marks the first row of a stderr line.
+pub(super) const STDERR_MARK: &str = "ERR  ";
+
+/// One screen row of a wrapped log line.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LogRow<'a> {
+    pub(super) text: &'a str,
+    pub(super) stderr: bool,
+    /// Whether this row carries the stderr mark.
+    pub(super) marked: bool,
+}
+
+impl LogLine {
+    /// Split into rows of at most `width` columns. Zero keeps one row.
+    fn rows(&self, width: usize) -> Vec<LogRow<'_>> {
+        let row = |text, first: bool| LogRow {
+            text,
+            stderr: self.stderr,
+            marked: self.stderr && first,
+        };
+        if width == 0 {
+            return vec![row(&self.text, true)];
+        }
+        let mut rows = Vec::new();
+        let mut rest = self.text.as_str();
+        let mut room = if self.stderr {
+            width.saturating_sub(STDERR_MARK.len())
+        } else {
+            width
+        };
+        loop {
+            let (head, tail) = rest.split_at(fit(rest, room));
+            rows.push(row(head, rows.is_empty()));
+            if tail.is_empty() {
+                return rows;
+            }
+            rest = tail;
+            room = width;
+        }
+    }
+}
+
+/// Byte length of the prefix of `text` that fits in `room` columns, breaking
+/// after a space when one is available.
+fn fit(text: &str, room: usize) -> usize {
+    let mut used = 0;
+    let mut space = None;
+    let mut buf = [0u8; 4];
+    for (at, c) in text.char_indices() {
+        let width = Span::raw(&*c.encode_utf8(&mut buf)).width();
+        if used + width > room && at > 0 {
+            return space.unwrap_or(at);
+        }
+        used += width;
+        if c == ' ' {
+            space = Some(at + 1);
+        }
+    }
+    text.len()
+}
+
 #[derive(Default)]
 pub(super) struct Log {
     lines: VecDeque<LogLine>,
-    /// Lines hidden below the visible window. Zero follows new output.
+    /// Rows hidden below the visible window. Zero follows new output.
     scroll: usize,
+    width: usize,
 }
 
 impl Log {
@@ -26,18 +89,53 @@ impl Log {
             if self.lines.len() == MAX_LINES {
                 self.lines.pop_front();
             }
-            self.lines.push_back(LogLine {
+            let line = LogLine {
                 text: sanitize(part),
                 stderr,
-            });
+            };
             if self.scroll > 0 {
-                self.scroll = (self.scroll + 1).min(self.lines.len() - 1);
+                self.scroll += line.rows(self.width).len();
             }
+            self.lines.push_back(line);
         }
     }
 
+    /// Set the column width used for wrapping and scrolling.
+    pub(super) fn set_width(&mut self, width: usize) {
+        if width == self.width {
+            return;
+        }
+        if self.scroll > 0 {
+            // Keep the same log line at the bottom of the view.
+            let mut hidden = 0;
+            let mut count = 0;
+            for line in self.lines.iter().rev() {
+                let rows = line.rows(self.width).len();
+                if hidden + rows > self.scroll {
+                    break;
+                }
+                hidden += rows;
+                count += 1;
+            }
+            self.scroll = self
+                .lines
+                .iter()
+                .rev()
+                .take(count)
+                .map(|line| line.rows(width).len())
+                .sum::<usize>()
+                .max(1);
+        }
+        self.width = width;
+    }
+
     pub(super) fn scroll_up(&mut self, by: usize, height: usize) {
-        let max = self.lines.len().saturating_sub(height.max(1));
+        let total: usize = self
+            .lines
+            .iter()
+            .map(|line| line.rows(self.width).len())
+            .sum();
+        let max = total.saturating_sub(height.max(1));
         self.scroll = (self.scroll + by).min(max);
     }
 
@@ -53,11 +151,36 @@ impl Log {
         self.scroll == 0
     }
 
-    /// The `height` lines currently in view.
-    pub(super) fn visible(&self, height: usize) -> impl Iterator<Item = &LogLine> {
-        let end = self.lines.len().saturating_sub(self.scroll);
-        let start = end.saturating_sub(height);
-        self.lines.range(start..end)
+    /// The `height` wrapped rows currently in view.
+    pub(super) fn visible(&self, height: usize) -> Vec<LogRow<'_>> {
+        let mut rows = Vec::with_capacity(height);
+        let mut skip = self.scroll;
+        for line in self.lines.iter().rev() {
+            for row in line.rows(self.width).into_iter().rev() {
+                if skip > 0 {
+                    skip -= 1;
+                } else if rows.len() < height {
+                    rows.push(row);
+                } else {
+                    break;
+                }
+            }
+            if rows.len() == height {
+                break;
+            }
+        }
+        if rows.len() < height && self.scroll > 0 {
+            // Older lines were dropped while scrolled up.
+            rows = self
+                .lines
+                .iter()
+                .flat_map(|line| line.rows(self.width))
+                .take(height)
+                .collect();
+            return rows;
+        }
+        rows.reverse();
+        rows
     }
 
     #[cfg(test)]
@@ -190,8 +313,12 @@ mod tests {
         for i in 0..20 {
             log.push(&i.to_string(), false);
         }
-        let view =
-            |log: &Log| -> Vec<String> { log.visible(5).map(|line| line.text.clone()).collect() };
+        let view = |log: &Log| -> Vec<String> {
+            log.visible(5)
+                .iter()
+                .map(|row| row.text.to_string())
+                .collect()
+        };
         assert_eq!(view(&log), ["15", "16", "17", "18", "19"]);
         log.scroll_up(5, 5);
         log.push("20", true);

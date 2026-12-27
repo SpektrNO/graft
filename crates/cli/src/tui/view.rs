@@ -7,6 +7,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::app::{App, Focus, State};
+use super::log::STDERR_MARK;
 
 const LABEL_WIDTH: usize = 10;
 
@@ -24,6 +25,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(area);
     app.log_height = usize::from(log.height).max(1);
+    app.log.set_width(usize::from(log.width).max(1));
 
     let status = format!("[{}]", app.state.label());
     let gap = width.saturating_sub(5 + status.len()).max(1);
@@ -101,14 +103,15 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let lines: Vec<Line> = app
         .log
         .visible(app.log_height)
-        .map(|line| {
-            if line.stderr {
+        .into_iter()
+        .map(|row| {
+            if row.marked {
                 Line::from(vec![
-                    Span::styled("ERR  ", Style::new().fg(Color::Red)),
-                    Span::raw(line.text.as_str()),
+                    Span::styled(STDERR_MARK, Style::new().fg(Color::Red)),
+                    Span::raw(row.text),
                 ])
             } else {
-                Line::raw(line.text.as_str())
+                Line::raw(row.text)
             }
         })
         .collect();
