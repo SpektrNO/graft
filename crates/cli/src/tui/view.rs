@@ -25,7 +25,8 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(area);
     app.log_height = usize::from(log.height).max(1);
-    app.log.set_width(usize::from(log.width).max(1));
+    app.log
+        .resize(usize::from(log.width).max(1), app.log_height);
 
     let status = format!("[{}]", app.state.label());
     let gap = width.saturating_sub(5 + status.len()).max(1);

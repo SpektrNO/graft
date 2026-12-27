@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 
 use backend_proot::OutputStream;
+use ratatui::style::Style;
 use ratatui::text::Span;
 
 pub(super) const MAX_LINES: usize = 2000;
@@ -39,11 +40,15 @@ impl LogLine {
         }
         let mut rows = Vec::new();
         let mut rest = self.text.as_str();
-        let mut room = if self.stderr {
-            width.saturating_sub(STDERR_MARK.len())
-        } else {
-            width
-        };
+        let mut room = width;
+        if self.stderr {
+            room = width.saturating_sub(STDERR_MARK.len());
+            if first_columns(rest) > room {
+                // Too narrow for the mark and text together.
+                rows.push(row("", true));
+                room = width;
+            }
+        }
         loop {
             let (head, tail) = rest.split_at(fit(rest, room));
             rows.push(row(head, rows.is_empty()));
@@ -56,20 +61,35 @@ impl LogLine {
     }
 }
 
+/// Columns `ratatui` uses to draw one grapheme cluster.
+fn columns(grapheme: &str) -> usize {
+    Span::raw(grapheme).width()
+}
+
+fn first_columns(text: &str) -> usize {
+    Span::raw(text)
+        .styled_graphemes(Style::default())
+        .next()
+        .map_or(0, |grapheme| columns(grapheme.symbol))
+}
+
 /// Byte length of the prefix of `text` that fits in `room` columns, breaking
 /// after a space when one is available.
 fn fit(text: &str, room: usize) -> usize {
     let mut used = 0;
     let mut space = None;
-    let mut buf = [0u8; 4];
-    for (at, c) in text.char_indices() {
-        let width = Span::raw(&*c.encode_utf8(&mut buf)).width();
+    let mut at = 0;
+    let span = Span::raw(text);
+    for grapheme in span.styled_graphemes(Style::default()) {
+        let symbol = grapheme.symbol;
+        let width = columns(symbol);
         if used + width > room && at > 0 {
             return space.unwrap_or(at);
         }
         used += width;
-        if c == ' ' {
-            space = Some(at + 1);
+        at += symbol.len();
+        if symbol == " " {
+            space = Some(at);
         }
     }
     text.len()
@@ -81,27 +101,50 @@ pub(super) struct Log {
     /// Rows hidden below the visible window. Zero follows new output.
     scroll: usize,
     width: usize,
+    height: usize,
+    /// Wrapped rows across all lines at the current width.
+    total: usize,
 }
 
 impl Log {
     pub(super) fn push(&mut self, text: &str, stderr: bool) {
         for part in text.split('\n') {
             if self.lines.len() == MAX_LINES {
-                self.lines.pop_front();
+                if let Some(old) = self.lines.pop_front() {
+                    self.total -= old.rows(self.width).len();
+                }
             }
             let line = LogLine {
                 text: sanitize(part),
                 stderr,
             };
+            let added = line.rows(self.width).len();
+            self.total += added;
             if self.scroll > 0 {
-                self.scroll += line.rows(self.width).len();
+                self.scroll += added;
+                self.clamp();
             }
             self.lines.push_back(line);
         }
     }
 
+    fn max_scroll(&self) -> usize {
+        self.total.saturating_sub(self.height.max(1))
+    }
+
+    fn clamp(&mut self) {
+        self.scroll = self.scroll.min(self.max_scroll());
+    }
+
+    /// Set the size of the window used for wrapping and scrolling.
+    pub(super) fn resize(&mut self, width: usize, height: usize) {
+        self.height = height;
+        self.set_width(width);
+        self.clamp();
+    }
+
     /// Set the column width used for wrapping and scrolling.
-    pub(super) fn set_width(&mut self, width: usize) {
+    fn set_width(&mut self, width: usize) {
         if width == self.width {
             return;
         }
@@ -127,16 +170,12 @@ impl Log {
                 .max(1);
         }
         self.width = width;
+        self.total = self.lines.iter().map(|line| line.rows(width).len()).sum();
     }
 
     pub(super) fn scroll_up(&mut self, by: usize, height: usize) {
-        let total: usize = self
-            .lines
-            .iter()
-            .map(|line| line.rows(self.width).len())
-            .sum();
-        let max = total.saturating_sub(height.max(1));
-        self.scroll = (self.scroll + by).min(max);
+        self.height = height;
+        self.scroll = (self.scroll + by).min(self.max_scroll());
     }
 
     pub(super) fn scroll_down(&mut self, by: usize) {
@@ -154,7 +193,7 @@ impl Log {
     /// The `height` wrapped rows currently in view.
     pub(super) fn visible(&self, height: usize) -> Vec<LogRow<'_>> {
         let mut rows = Vec::with_capacity(height);
-        let mut skip = self.scroll;
+        let mut skip = self.scroll.min(self.total.saturating_sub(height));
         for line in self.lines.iter().rev() {
             for row in line.rows(self.width).into_iter().rev() {
                 if skip > 0 {
@@ -168,16 +207,6 @@ impl Log {
             if rows.len() == height {
                 break;
             }
-        }
-        if rows.len() < height && self.scroll > 0 {
-            // Older lines were dropped while scrolled up.
-            rows = self
-                .lines
-                .iter()
-                .flat_map(|line| line.rows(self.width))
-                .take(height)
-                .collect();
-            return rows;
         }
         rows.reverse();
         rows
@@ -328,6 +357,65 @@ mod tests {
         log.scroll_down(100);
         assert!(log.is_following());
         assert_eq!(view(&log)[4], "20");
+    }
+
+    #[test]
+    fn scroll_is_clamped_when_old_lines_are_dropped() {
+        let mut log = Log::default();
+        log.resize(40, 10);
+        for i in 0..MAX_LINES {
+            log.push(&i.to_string(), false);
+        }
+        log.scroll_up(MAX_LINES, 10);
+        for i in MAX_LINES..MAX_LINES + 500 {
+            log.push(&i.to_string(), false);
+        }
+        assert_eq!(log.scroll, MAX_LINES - 10);
+        assert_eq!(log.visible(10)[0].text, "500");
+        log.scroll_down(9);
+        assert_eq!(log.visible(10)[0].text, "509");
+    }
+
+    #[test]
+    fn wraps_by_grapheme_width() {
+        let text = format!(
+            "{} disk-is-almost-full-on-/data",
+            "\u{26a0}\u{fe0f}".repeat(10)
+        );
+        let line = LogLine {
+            text,
+            stderr: false,
+        };
+        let rows = line.rows(40);
+        assert!(rows.len() > 1);
+        for row in &rows {
+            assert!(Span::raw(row.text).width() <= 40, "{:?}", row.text);
+        }
+        let joined: String = rows.iter().map(|row| row.text).collect();
+        assert_eq!(joined, line.text);
+
+        let line = LogLine {
+            text: "\u{26a0}\u{fe0f}".repeat(5),
+            stderr: false,
+        };
+        let rows: Vec<&str> = line.rows(4).iter().map(|row| row.text).collect();
+        let pair = "\u{26a0}\u{fe0f}".repeat(2);
+        assert_eq!(rows, [pair.as_str(), pair.as_str(), "\u{26a0}\u{fe0f}"]);
+    }
+
+    #[test]
+    fn narrow_widths_keep_stderr_text() {
+        for (text, width) in [("XYZ", 5), ("XYZ", 3), ("\u{754c}Z", 6)] {
+            let line = LogLine {
+                text: text.into(),
+                stderr: true,
+            };
+            let rows = line.rows(width);
+            assert!(rows[0].marked);
+            assert_eq!(rows[0].text, "");
+            let joined: String = rows.iter().map(|row| row.text).collect();
+            assert_eq!(joined, text);
+        }
     }
 
     #[test]
