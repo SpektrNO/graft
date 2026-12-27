@@ -14,7 +14,7 @@ path = "src/main.rs"
 backend-proot = { path = "../backend-proot" }
 backend-ptrace = { path = "../backend-ptrace" }
 crossterm = "0.28.1"
-# Pin ratatui 0.29: later releases need a newer rustc than 1.87.
+# ratatui 0.29 builds with Rust 1.87; Cargo.lock holds instability at 0.3.10.
 ratatui = { version = "0.29.0", default-features = false, features = ["crossterm"] }
 oci-core = { path = "../oci-core" }
 runtime-api = { path = "../runtime-api" }

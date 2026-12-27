@@ -2,7 +2,7 @@
 
 Userspace OCI container runner for unrooted Android (Termux, aarch64). Graft pulls `linux/arm64` images, unpacks them under Termux private storage, and runs them without root.
 
-`oci-core` can pull a `linux/arm64` image, anonymously or with credentials, into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. `graft run` connects these steps into one command. The native ptrace backend is still a stub.
+`oci-core` can pull a `linux/arm64` image, anonymously or with credentials, into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. `graft run` connects these steps into one command, and `graft tui` drives the same steps from a terminal screen. The native ptrace backend is still a stub.
 
 Graft is a compatibility shim, not a security sandbox. Containers share Android’s network namespace. v1 targets F-Droid or GitHub Termux (`targetSdkVersion` 28). Play Store Termux is out of scope until that host decision is reopened.
 
@@ -74,6 +74,22 @@ The `graft run` host tests cover argument parsing, pull and reuse, cleanup, and 
 cargo test -p graft
 ```
 
+The `graft tui` tests cover key handling, drawing, captured output, and cleanup, including a run inside a pseudo-terminal:
+
+```bash
+cargo test -p graft tui
+cargo test -p backend-proot --test signals
+```
+
+To type-check the Android target from a Linux host with the Android NDK:
+
+```bash
+rustup target add aarch64-linux-android
+CC_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang \
+AR_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar \
+cargo check --workspace --all-targets --target aarch64-linux-android
+```
+
 On a Termux phone, the ignored device tests pull `alpine:latest` and run it with the real `proot`. `device_proot` checks the backend library. `device_run` checks the Phase 1 exit through `graft run`: a `-v` bind, `apk add`, name resolution, and a TLS fetch.
 
 ```bash
@@ -133,6 +149,22 @@ cargo test -p graft credentials
 ```
 
 See [docs/decisions/006-registry-credentials.md](docs/decisions/006-registry-credentials.md).
+
+## Use the terminal screen
+
+```bash
+cargo build -p graft
+./target/debug/graft tui
+```
+
+- Enter an image such as `myuser/api` or `ghcr.io/org/api` and an optional tag, which defaults to `latest`. Username and password are optional as a pair and stay in memory only. Empty credential fields fall back to the `GRAFT_REGISTRY_*` variables.
+- Tab or the arrow keys move between fields and buttons. Enter starts or stops the container. Ctrl-C stops it, and a second stop kills it. PgUp and PgDn scroll the log. Ctrl-U clears a field.
+- Start reuses a stored image and runs its default command. Pull again fetches the image again and starts it.
+- The container stops when you quit or close the terminal. Files written inside it are discarded.
+- A server in the container is reachable at `127.0.0.1:<port>`. Use port 1024 or higher.
+- For longer sessions, run `termux-wake-lock` and exempt Termux from battery optimization.
+
+See [docs/decisions/007-graft-tui.md](docs/decisions/007-graft-tui.md).
 
 ## Contributing
 
