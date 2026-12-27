@@ -31,6 +31,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | `oci-layer-extract` | Unpack gzip and zstd layers with contained paths, whiteouts, and sidecar metadata | 2026-12-26 | `docs/decisions/002-oci-layer-extract.md` | Library extract in oci-core; sidecar v1 and images/sha256 layout locked in ADR 002 |
 | `oci-runtime-spec` | Merge image config with CLI flags; write guest `resolv.conf` and `hosts`; default binds | 2026-12-27 | `docs/decisions/003-oci-runtime-spec.md` | Library container preparation in oci-core; merge, DNS, and copy rules in ADR 003 |
 | `proot-backend` | Run a prepared rootfs with Termux `proot` (`-0`, `-r`, `-w`, binds) and a cleaned environment | 2026-12-27 | `docs/decisions/004-proot-backend.md` | Library proot backend in backend-proot; invocation, environment, and signal rules in ADR 004 |
+| `cli-run` | `graft run` entrypoint: pull if needed, prepare rootfs, exec via the selected backend | 2026-12-27 | `docs/decisions/005-cli-run.md` | graft run in crates/cli; pull policy, lifetime, and exit status in ADR 005 |
 
 ## B. Phase 2 — native ptrace
 
@@ -41,7 +42,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 
 | ID | Feature | Completed | Spec | Notes |
 |----|---------|-----------|------|-------|
-| `cli-run` | `graft run` entrypoint: pull if needed, prepare rootfs, exec via the selected backend | 2026-12-27 | `docs/decisions/005-cli-run.md` | graft run in crates/cli; pull policy, lifetime, and exit status in ADR 005 |
+
 ## D. Ops and device validation
 
 | ID | Feature | Completed | Spec | Notes |
