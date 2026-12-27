@@ -360,18 +360,26 @@ fn env_validation_and_defaults() {
 #[test]
 fn host_environment_does_not_leak() {
     // Re-run this test in a child so the parallel test process keeps its environment.
-    const HOOK: &str = "/nonexistent/graft-libhook.so";
-    if std::env::var("LD_PRELOAD").as_deref() != Ok(HOOK) {
+    // LD_PRELOAD is set after the child starts because bionic refuses to launch
+    // a process whose preload library is missing.
+    const CHILD: &str = "GRAFT_TEST_ENV_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok("1") {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "host_environment_does_not_leak"])
-            .env("LD_PRELOAD", HOOK)
+            .env(CHILD, "1")
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{stdout}");
-        assert!(stdout.contains("1 passed"), "{stdout}");
+        let report = format!(
+            "child {}\nstdout:\n{stdout}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{report}");
+        assert!(stdout.contains("1 passed"), "{report}");
         return;
     }
+    std::env::set_var("LD_PRELOAD", "/nonexistent/graft-libhook.so");
     let mut img = image(&[], &["sh"]);
     img.env = strings(&["LD_LIBRARY_PATH=/opt/lib"]);
     let env = merge_config(&img, &RunOptions::default()).unwrap().env;
@@ -708,9 +716,16 @@ fn copy_preserves_modes_symlinks_and_hard_links() {
     let tool = fs::symlink_metadata(c.rootfs.join("bin/tool")).unwrap();
     let link = fs::symlink_metadata(c.rootfs.join("root/tool-link")).unwrap();
     let source = fs::symlink_metadata(fx.image.rootfs.join("bin/tool")).unwrap();
-    assert_eq!(tool.ino(), link.ino());
+    assert_eq!(fs::read(c.rootfs.join("bin/tool")).unwrap(), b"tool");
+    assert_eq!(fs::read(c.rootfs.join("root/tool-link")).unwrap(), b"tool");
+    let probe = fx.base.join("link-probe");
+    fs::write(&probe, b"probe").unwrap();
+    if fs::hard_link(&probe, fx.base.join("link-probe-copy")).is_ok() {
+        assert_eq!(tool.ino(), link.ino());
+    }
     assert_ne!(tool.ino(), source.ino());
     assert_eq!(tool.mode(), source.mode());
+    assert_eq!(link.mode(), source.mode());
     assert_eq!(mode_of(&c.rootfs.join("bin")), 0o750);
     assert_eq!(mode_of(&c.rootfs.join("root")), 0o700);
     assert_eq!(

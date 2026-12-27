@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,7 +21,8 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const SIDECAR_VERSION: u8 = 1;
 const KIND_INODE: u8 = 1;
 const KIND_DEVICE: u8 = 2;
-const O_NOFOLLOW: i32 = 0o400000;
+// The value differs by architecture: x86_64's O_NOFOLLOW is aarch64's O_LARGEFILE.
+const O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
 
 /// Result of unpacking one image digest into the store (or a test destination).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -460,7 +461,8 @@ fn unpack_one<R: Read>(
                     "hard-link target must be an existing non-directory inside the root",
                 ));
             }
-            fs::hard_link(&target_path, &dest)?;
+            let linked = fs::hard_link(&target_path, &dest);
+            finish_hard_link(linked, &target_path, &dest, &meta)?;
             sidecar.record_inode(&guest, uid, gid, mode);
             Ok(())
         }
@@ -515,6 +517,74 @@ fn write_regular(dest: &Path, reader: &mut impl Read, mode: u32) -> Result<()> {
     file.flush()?;
     try_chmod(dest, mode);
     Ok(())
+}
+
+/// Android's app sandbox refuses `link()`, so a permission error falls back
+/// to an independent copy of the target. Every other error fails extract.
+fn finish_hard_link(
+    linked: io::Result<()>,
+    target: &Path,
+    dest: &Path,
+    meta: &fs::Metadata,
+) -> Result<()> {
+    match linked {
+        Ok(()) => Ok(()),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+            copy_link_target(target, dest, meta)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn copy_link_target(target: &Path, dest: &Path, meta: &fs::Metadata) -> Result<()> {
+    let mode = meta.mode() & 0o7777;
+    let kind = meta.file_type();
+    if kind.is_fifo() {
+        // Never open a FIFO: a blocking read-only open waits for a writer.
+        if !try_mkfifo(dest, mode) {
+            return Err(Error::extract("cannot copy hard-linked FIFO"));
+        }
+    } else if kind.is_file() {
+        let mut input = open_link_target(target, mode)?;
+        if !input.metadata()?.is_file() {
+            return Err(Error::extract(
+                "hard-link target changed while it was being copied",
+            ));
+        }
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(O_NOFOLLOW)
+            .open(dest)?;
+        io::copy(&mut input, &mut output)?;
+        output.flush()?;
+    } else {
+        return Err(Error::extract(
+            "hard-link target cannot be copied: expected a regular file or FIFO",
+        ));
+    }
+    try_chown(dest, meta.uid(), meta.gid());
+    fs::set_permissions(dest, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// Open `target` read-only without following a symlink. A file without
+/// owner-read gets that bit only for the duration of the open.
+fn open_link_target(target: &Path, mode: u32) -> io::Result<File> {
+    let open = || {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(target)
+    };
+    if mode & 0o400 != 0 {
+        return open();
+    }
+    fs::set_permissions(target, fs::Permissions::from_mode(mode | 0o400))?;
+    let opened = open();
+    fs::set_permissions(target, fs::Permissions::from_mode(mode))?;
+    opened
 }
 
 fn try_chmod(path: &Path, mode: u32) {
@@ -774,4 +844,123 @@ struct LayerJson {
     #[serde(rename = "mediaType")]
     media_type: String,
     size: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(temp_name("graft-link"));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    fn refused(errno: i32, target: &Path, dest: &Path) -> Result<()> {
+        let meta = fs::symlink_metadata(target).unwrap();
+        finish_hard_link(
+            Err(io::Error::from_raw_os_error(errno)),
+            target,
+            dest,
+            &meta,
+        )
+    }
+
+    #[test]
+    fn refused_hard_link_copies_content_and_mode() {
+        for errno in [libc::EACCES, libc::EPERM] {
+            for mode in [0o755, 0o4750, 0o000, 0o200] {
+                let dir = TempDir::new();
+                let (target, dest) = (dir.0.join("a"), dir.0.join("b"));
+                fs::write(&target, b"payload").unwrap();
+                chmod(&target, mode);
+                let mode = mode_of(&target);
+
+                refused(errno, &target, &dest).unwrap();
+
+                let (a, b) = (
+                    fs::symlink_metadata(&target).unwrap(),
+                    fs::symlink_metadata(&dest).unwrap(),
+                );
+                assert!(b.is_file());
+                assert_ne!(a.ino(), b.ino());
+                assert_eq!(mode_of(&target), mode);
+                assert_eq!(mode_of(&dest), mode);
+                chmod(&dest, 0o600);
+                assert_eq!(fs::read(&dest).unwrap(), b"payload");
+            }
+        }
+    }
+
+    #[test]
+    fn refused_hard_link_to_fifo_creates_fifo() {
+        let dir = TempDir::new();
+        let (target, dest) = (dir.0.join("a"), dir.0.join("b"));
+        if !try_mkfifo(&target, 0o600) {
+            return;
+        }
+        chmod(&target, 0o640);
+
+        refused(libc::EACCES, &target, &dest).unwrap();
+
+        assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_fifo());
+        assert_eq!(mode_of(&dest), 0o640);
+    }
+
+    #[test]
+    fn link_target_open_does_not_follow_symlinks() {
+        let dir = TempDir::new();
+        let (real, link) = (dir.0.join("real"), dir.0.join("link"));
+        fs::write(&real, b"x").unwrap();
+        symlink(&real, &link).unwrap();
+
+        let err = open_link_target(&link, 0o644).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+    }
+
+    #[test]
+    fn nofollow_flag_refuses_symlinks_on_this_architecture() {
+        let dir = TempDir::new();
+        let (real, link) = (dir.0.join("real"), dir.0.join("link"));
+        fs::write(&real, b"x").unwrap();
+        symlink(&real, &link).unwrap();
+
+        let err = OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW)
+            .open(&link)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_ne!(O_NOFOLLOW, libc::O_LARGEFILE);
+    }
+
+    #[test]
+    fn other_hard_link_errors_still_fail() {
+        let dir = TempDir::new();
+        let (target, dest) = (dir.0.join("a"), dir.0.join("b"));
+        fs::write(&target, b"x").unwrap();
+
+        let err = refused(libc::EXDEV, &target, &dest).unwrap_err();
+        assert!(matches!(err, Error::Io(e) if e.raw_os_error() == Some(libc::EXDEV)));
+        assert!(!dest.exists());
+    }
 }

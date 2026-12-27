@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{Cursor, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -184,6 +184,13 @@ fn add_raw_hard_link(builder: &mut Builder<Vec<u8>>, path: &str, target: &str) {
     }
     header.set_cksum();
     builder.append(&header, Cursor::new([])).unwrap();
+}
+
+/// Whether the filesystem holding `dir` lets this process create hard links.
+fn hard_links_work(dir: &Path) -> bool {
+    let probe = dir.join("link-probe");
+    fs::write(&probe, b"probe").unwrap();
+    fs::hard_link(&probe, dir.join("link-probe-copy")).is_ok()
 }
 
 fn gzip_layer(fx: &Fixture, tar: &[u8]) -> LayerDescriptor {
@@ -459,12 +466,22 @@ fn relative_in_root_symlink_parent_is_resolved() {
 fn hard_link_inside_root_shares_content() {
     let fx = Fixture::new();
     let tar = tar_from(|b| {
-        add_file(b, "a", b"shared\n", 0o644, 0, 0);
+        add_file(b, "a", b"shared\n", 0o750, 0, 0);
         add_hard_link(b, "b", "a");
     });
     let result = fx.extract(&[gzip_layer(&fx, &tar)]).unwrap();
-    assert_eq!(fs::read(result.rootfs.join("a")).unwrap(), b"shared\n");
-    assert_eq!(fs::read(result.rootfs.join("b")).unwrap(), b"shared\n");
+    let (a, b) = (result.rootfs.join("a"), result.rootfs.join("b"));
+    assert_eq!(fs::read(&a).unwrap(), b"shared\n");
+    assert_eq!(fs::read(&b).unwrap(), fs::read(&a).unwrap());
+    let (a, b) = (
+        fs::symlink_metadata(a).unwrap(),
+        fs::symlink_metadata(b).unwrap(),
+    );
+    assert!(b.is_file());
+    assert_eq!(b.mode(), a.mode());
+    if hard_links_work(&fx.root) {
+        assert_eq!(a.ino(), b.ino());
+    }
 }
 
 #[test]

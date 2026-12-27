@@ -15,6 +15,11 @@
   ```
   Compressed blobs stay in `blobs/sha256/`. Temp unpack work lives under `<store>/tmp/` so rename stays on one filesystem. A complete pair is published only after layers and sidecar succeed. If `rootfs` and `meta` already exist, extract returns those paths without re-unpacking.
 - Containment is path policy for a compatibility shim, not isolation. Absolute parent symlink targets fail extract and are never opened as host paths. Relative in-root parents (`bin -> usr/bin`) are resolved inside the destination. Absolute symlink *entries* are stored unchanged and not followed.
+- A tar hard link is first created with `fs::hard_link`. If that fails with `EACCES` or `EPERM`, as it does for Android untrusted apps, extract writes an independent copy of the target at the destination with the target's mode. Any other `hard_link` error still fails extract.
+  - The target is opened with `O_NOFOLLOW`, so a symlink is never followed. Extract takes that flag from `libc` because its value differs between x86_64 and aarch64. `O_NONBLOCK` and a regular-file check on the opened descriptor keep the open from blocking.
+  - A target without owner-read gets that bit only while it is opened, and its original mode is restored right after.
+  - A FIFO target is never opened. Extract creates a new FIFO with `mkfifo` and the same mode, and fails if that `mkfifo` fails.
+  - The sidecar still records the hard-link entry's uid, gid, and mode.
 - Sidecar v1 is a custom binary file written atomically (temp file, then rename):
   ```text
   byte 0:     version = 1
@@ -32,6 +37,8 @@
 
 ## Alternatives considered
 
+- Replace a refused hard link with a symlink. Rejected: a symlink changes the node type, and it dangles or points elsewhere once the original name is removed or replaced.
+- Fall back to a copy on every `hard_link` error. Rejected: errors such as `EXDEV` or `EMLINK` would be hidden instead of reported.
 - Key the tree by tag. Rejected: a tag can move; the manifest digest does not.
 - Record inode metadata only when `chown` fails. Rejected: a rootful host test would then write a sidecar Phase 2 could not read the same way as Termux.
 - Remap absolute parent links such as `bin -> /usr/bin` into the rootfs. Deferred: current `linux/arm64` merged-`/usr` images that use relative parents unpack; absolute parent links fail until a guest-root remap that still cannot write outside the destination is specified.
@@ -40,5 +47,7 @@
 ## Consequences
 
 `images/sha256/<manifest-hex>/{rootfs,meta}` is the shared source for each container’s own copy, and `RuntimeSpec.rootfs` and `meta_db` point at that copy (see [003-oci-runtime-spec.md](003-oci-runtime-spec.md)). Phase 2 fake-root must read sidecar v1 as specified above. Runtime bind matching and guest `ELOOP` policy stay later `vfs_policy` work.
+
+Where hard links are refused, each hard-link entry costs another copy of the file, and a later write to one name does not appear under the other. Tests always check that both names have the same content and mode, and require a shared inode only when a hard-link probe on the test filesystem succeeds.
 
 Graft remains a compatibility shim. Contained extract stops a tar from writing beside the rootfs during unpack. It does not isolate a running guest.
