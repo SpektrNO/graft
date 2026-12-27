@@ -6,7 +6,7 @@ Before Graft can run `alpine:latest`, it has to download that image. An OCI regi
 
 Docker Hub is the registry most people mean by `alpine:latest`. The same HTTP API, with small differences in media types, is the OCI distribution API. Graft’s first registry feature is an anonymous pull of `linux/arm64` only. Image build, push, and a daemon are out of scope.
 
-`crates/oci-core/src/registry.rs` implements anonymous pull. The design is in plan Section 4.1 and Section 5 (HTTP with `ureq` + `rustls`, hash with `sha2`). Backlog id: `oci-registry-pull`. Product defaults are in [docs/decisions/001-oci-registry-pull.md](../decisions/001-oci-registry-pull.md).
+`crates/oci-core/src/registry.rs` implements the pull, anonymous by default. [Registry credentials](registry-credentials.md) covers private images. The design is in plan Section 4.1 and Section 5 (HTTP with `ureq` + `rustls`, hash with `sha2`). Backlog id: `oci-registry-pull`. Product defaults are in [docs/decisions/001-oci-registry-pull.md](../decisions/001-oci-registry-pull.md).
 
 ## Where it lives
 
@@ -14,7 +14,7 @@ Docker Hub is the registry most people mean by `alpine:latest`. The same HTTP AP
 | --- | --- |
 | Crate | `oci-core`, module `registry` |
 | Plan | Section 4.1 Registry; Decision 5 (crates and Docker Hub bearer challenge) |
-| Status | Implemented for anonymous `linux/arm64` pull. Host tests use a fake registry. |
+| Status | Implemented for `linux/arm64` pull. Host tests use a fake registry. |
 
 Pulls from the runner itself run on the phone, because Android DNS and TLS are part of the supported host. The HTTP ideas below can be practiced on a normal Linux machine.
 

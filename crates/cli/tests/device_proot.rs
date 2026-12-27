@@ -72,6 +72,7 @@ fn alpine_sh_and_echo() {
         &PullOptions {
             store_root: store_root.clone(),
             registry_base_url: None,
+            credentials: None,
         },
     )
     .unwrap();

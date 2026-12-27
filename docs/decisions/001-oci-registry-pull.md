@@ -11,7 +11,7 @@ Those questions were answered on 2026-12-25 so the library could land without gu
 - Pull is a library API in `oci-core`: `oci_core::pull(reference, &PullOptions)`. This slice left the `graft` CLI a scaffold. `cli-run` later added pull-if-needed; see [ADR 005](005-cli-run.md).
 - Default store root is `~/.local/share/graft`, overridden by `GRAFT_STORE`. Callers may still pass an explicit path. `/sdcard` is not a store root.
 - Image references follow Docker-style grammar, including Hub shorthand (`alpine` → `registry-1.docker.io/library/alpine:latest`) and `name@sha256:…` pins.
-- Authentication is anonymous bearer only.
+- Authentication is anonymous bearer only. [ADR 006](006-registry-credentials.md) later added optional credentials.
 - HTTP uses `ureq` 3.2.1 + rustls, one attempt, `ureq` timeouts. Digest algorithm is SHA-256 only.
 - TLS trusts the union of Mozilla roots (`webpki-root-certs`) and Termux `$PREFIX/etc/tls/cert.pem` when that file exists. `rustls-platform-verifier` and `/etc/ssl/certs` are not used.
 - If an index lists both `linux/arm64` `v8` and an empty variant, `v8` wins.

@@ -29,6 +29,9 @@ fn graft(f: &Fixture) -> Command {
         .env("TMPDIR", &f.base)
         .env_remove("GRAFT_DNS_FALLBACK")
         .env_remove("GRAFT_PROOT_NO_SECCOMP")
+        .env_remove("GRAFT_REGISTRY_USER")
+        .env_remove("GRAFT_REGISTRY_PASSWORD")
+        .env_remove("GRAFT_REGISTRY_HOST")
         .env_remove("TERM");
     command
 }
@@ -53,6 +56,7 @@ fn seed(f: &Fixture) {
         &PullOptions {
             store_root: f.store(),
             registry_base_url: Some(registry.base_url.clone()),
+            credentials: None,
         },
     )
     .unwrap();
@@ -267,4 +271,41 @@ fn unknown_image_attempts_a_pull() {
     );
     assert!(!f.was_run());
     assert_eq!(f.containers(), 0);
+}
+
+#[test]
+fn registry_environment_is_read_and_kept_from_proot() {
+    let _lock = script_lock();
+    let f = Fixture::new();
+    f.fake_proot_with_env();
+    let output = finish(
+        graft(&f)
+            .env("GRAFT_REGISTRY_PASSWORD", "s3cret-pass")
+            .args(["run", IMAGE]),
+    );
+    assert_failure(&output);
+    assert!(
+        output.stderr.contains("GRAFT_REGISTRY_USER"),
+        "{}",
+        output.stderr
+    );
+    assert!(!output.stderr.contains("s3cret-pass"));
+    assert!(!f.store().exists());
+
+    seed(&f);
+    let output = finish(
+        graft(&f)
+            .env("GRAFT_REGISTRY_USER", "alice")
+            .env("GRAFT_REGISTRY_PASSWORD", "s3cret-pass")
+            .env("GRAFT_REGISTRY_HOST", "example.com")
+            .args(["run", IMAGE]),
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.stderr, "");
+    let seen = f.recorded().join("\n") + &fs::read_to_string(f.path("env")).unwrap();
+    assert!(seen.contains("PROOT_TMP_DIR="), "{seen}");
+    for secret in ["alice", "s3cret-pass", "GRAFT_REGISTRY"] {
+        assert!(!seen.contains(secret), "{secret} reached proot: {seen}");
+    }
 }

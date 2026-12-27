@@ -2,7 +2,7 @@
 
 Userspace OCI container runner for unrooted Android (Termux, aarch64). Graft pulls `linux/arm64` images, unpacks them under Termux private storage, and runs them without root.
 
-`oci-core` can anonymously pull a `linux/arm64` image into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. `graft run` connects these steps into one command. The native ptrace backend is still a stub.
+`oci-core` can pull a `linux/arm64` image, anonymously or with credentials, into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. `graft run` connects these steps into one command. The native ptrace backend is still a stub.
 
 Graft is a compatibility shim, not a security sandbox. Containers share Android’s network namespace. v1 targets F-Droid or GitHub Termux (`targetSdkVersion` 28). Play Store Termux is out of scope until that host decision is reopened.
 
@@ -56,7 +56,7 @@ cargo test -p oci-core --test config
 cargo test -p graft spec
 ```
 
-`oci_core::pull` takes a Docker-style reference and a store root. `oci_core::extract` unpacks already-stored layers for a manifest digest into `<store>/images/sha256/<manifest-hex>/{rootfs,meta}`. After restart, `layers_from_manifest` reloads `layers[]` from the stored manifest blob. The default store is `~/.local/share/graft`, or `$GRAFT_STORE` when set. See [docs/decisions/001-oci-registry-pull.md](docs/decisions/001-oci-registry-pull.md) and [docs/decisions/002-oci-layer-extract.md](docs/decisions/002-oci-layer-extract.md).
+`oci_core::pull` takes a Docker-style reference and a store root, plus optional `RegistryCredentials` for private images. `oci_core::extract` unpacks already-stored layers for a manifest digest into `<store>/images/sha256/<manifest-hex>/{rootfs,meta}`. After restart, `layers_from_manifest` reloads `layers[]` from the stored manifest blob. The default store is `~/.local/share/graft`, or `$GRAFT_STORE` when set. See [docs/decisions/001-oci-registry-pull.md](docs/decisions/001-oci-registry-pull.md), [docs/decisions/002-oci-layer-extract.md](docs/decisions/002-oci-layer-extract.md), and [docs/decisions/006-registry-credentials.md](docs/decisions/006-registry-credentials.md).
 
 `oci_core::prepare_container(store, &extract_result, &run_options, &host_context)` merges the stored image config with `RunOptions` and publishes a writable copy at `<store>/containers/<id>/{rootfs,meta}`. The copy gets generated `etc/resolv.conf` and `etc/hosts`; the shared image tree is left unchanged. `oci_core::remove_container` deletes that copy. Production callers pass `HostContext::from_process()`. When neither Termux nor Android supplies a nameserver, the fallback is `1.1.1.1` and `8.8.8.8`, overridable with `RunOptions.fallback_dns` or `GRAFT_DNS_FALLBACK` (comma-separated IP addresses). See [docs/decisions/003-oci-runtime-spec.md](docs/decisions/003-oci-runtime-spec.md).
 
@@ -105,6 +105,34 @@ graft [--backend proot] run [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:
 - `--backend proot` is the default. `--backend native` is not available yet.
 
 See [docs/decisions/005-cli-run.md](docs/decisions/005-cli-run.md).
+
+### Private images
+
+Set registry credentials in the environment before running a private image. Use a read-only access token as the password.
+
+```bash
+export GRAFT_REGISTRY_USER=your-docker-id
+read -rs GRAFT_REGISTRY_PASSWORD && export GRAFT_REGISTRY_PASSWORD
+./target/debug/graft run your-docker-id/private-app:latest
+unset GRAFT_REGISTRY_USER GRAFT_REGISTRY_PASSWORD
+```
+
+For another registry, also set `GRAFT_REGISTRY_HOST`, for example `export GRAFT_REGISTRY_HOST=ghcr.io`.
+
+- Credentials apply only to images from `GRAFT_REGISTRY_HOST`, which defaults to `docker.io`. Images from other registries are pulled anonymously.
+- Set both `GRAFT_REGISTRY_USER` and `GRAFT_REGISTRY_PASSWORD`. Rejected credentials fail the pull.
+- Bearer token login and direct Basic login are supported, over HTTPS only.
+- A stored image runs again without credentials. Use `--pull` to fetch it again.
+- Graft does not store the credentials or pass them to the guest. The guest still runs as your user, so run only trusted images while they are set.
+
+The credential tests use fake registries:
+
+```bash
+cargo test -p oci-core --test pull
+cargo test -p graft credentials
+```
+
+See [docs/decisions/006-registry-credentials.md](docs/decisions/006-registry-credentials.md).
 
 ## Contributing
 

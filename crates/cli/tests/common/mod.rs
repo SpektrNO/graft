@@ -70,6 +70,23 @@ impl Fixture {
         script
     }
 
+    /// Install a fake `proot` that also records its own environment.
+    ///
+    /// The script uses only shell builtins because `proot` starts without
+    /// Termux's `LD_PRELOAD`.
+    pub fn fake_proot_with_env(&self) -> PathBuf {
+        let script = self.prefix().join("bin/proot");
+        let body = format!(
+            "#!{}\nprintf '%s\\n' \"$@\" > {}\nexport -p > {}\nexit 0\n",
+            tool("sh").display(),
+            quote(&self.path("args")),
+            quote(&self.path("env"))
+        );
+        fs::write(&script, body).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
     pub fn recorded(&self) -> Vec<String> {
         fs::read_to_string(self.path("args"))
             .unwrap()
@@ -178,6 +195,7 @@ pub struct FakeRegistry {
     port: u16,
     image: Arc<Mutex<Option<Image>>>,
     requests: Arc<AtomicU32>,
+    required: Arc<Mutex<Option<String>>>,
     shutdown: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -188,10 +206,12 @@ impl FakeRegistry {
         let port = listener.local_addr().unwrap().port();
         let image = Arc::new(Mutex::new(Some(image)));
         let requests = Arc::new(AtomicU32::new(0));
+        let required = Arc::new(Mutex::new(None));
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread = {
             let image = image.clone();
             let requests = requests.clone();
+            let required = required.clone();
             let shutdown = shutdown.clone();
             thread::spawn(move || {
                 for stream in listener.incoming() {
@@ -200,7 +220,8 @@ impl FakeRegistry {
                     }
                     let Ok(stream) = stream else { continue };
                     let current = image.lock().unwrap().clone();
-                    let _ = serve(stream, current.as_ref(), &requests);
+                    let required: Option<String> = required.lock().unwrap().clone();
+                    let _ = serve(stream, current.as_ref(), required.as_deref(), &requests);
                 }
             })
         };
@@ -209,6 +230,7 @@ impl FakeRegistry {
             port,
             image,
             requests,
+            required,
             shutdown,
             thread: Some(thread),
         }
@@ -217,6 +239,11 @@ impl FakeRegistry {
     /// Replace the served image. `None` answers every request with 404.
     pub fn serve(&self, image: Option<Image>) {
         *self.image.lock().unwrap() = image;
+    }
+
+    /// Require this `Authorization` value with a Basic challenge.
+    pub fn require_basic(&self, authorization: &str) {
+        *self.required.lock().unwrap() = Some(authorization.to_string());
     }
 
     pub fn requests(&self) -> u32 {
@@ -237,6 +264,7 @@ impl Drop for FakeRegistry {
 fn serve(
     mut stream: TcpStream,
     image: Option<&Image>,
+    required: Option<&str>,
     requests: &AtomicU32,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -252,6 +280,19 @@ fn serve(
     requests.fetch_add(1, Ordering::SeqCst);
     let request = String::from_utf8_lossy(&buf);
     let path = request.split_whitespace().nth(1).unwrap_or("");
+    if let Some(required) = required {
+        let given = request.split("\r\n").find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("authorization")
+                .then(|| value.trim())
+        });
+        if given != Some(required) {
+            stream.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"fake\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )?;
+            return stream.flush();
+        }
+    }
 
     let found = image.and_then(|image| {
         if path.contains("/manifests/") {

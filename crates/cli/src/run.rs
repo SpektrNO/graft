@@ -1,5 +1,6 @@
 //! The `graft run` execution sequence.
 
+use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs;
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use backend_proot::ProotBackend;
 use oci_core::{
     cached_image, default_store_root, extract, merge_config, parse_bind, prepare_container,
     pull_and_record, remove_container, Error, HostContext, ImageConfig, ImageRef, PullOptions,
-    RunOptions, Store,
+    RegistryCredentials, RunOptions, Store,
 };
 use runtime_api::RuntimeBackend;
 
@@ -23,6 +24,8 @@ pub(crate) struct RunContext {
     /// Kept as a result so a missing store root is reported after validation.
     pub(crate) store_root: Result<PathBuf, String>,
     pub(crate) registry_base_url: Option<String>,
+    /// Registry credentials, kept as a result so bad input is reported after validation.
+    pub(crate) credentials: Result<Option<RegistryCredentials>, String>,
     pub(crate) host: HostContext,
     pub(crate) term: Option<String>,
     pub(crate) backend: ProotBackend,
@@ -33,10 +36,39 @@ impl RunContext {
         Self {
             store_root: default_store_root().map_err(text),
             registry_base_url: None,
+            credentials: credentials_from_env(|name| std::env::var_os(name)),
             host: HostContext::from_process(),
             term: std::env::var("TERM").ok(),
             backend: ProotBackend::default(),
         }
+    }
+}
+
+/// Read `GRAFT_REGISTRY_*` through `lookup`. Empty values count as unset.
+fn credentials_from_env(
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<RegistryCredentials>, String> {
+    let read = |name: &str| -> Result<Option<String>, String> {
+        match lookup(name) {
+            Some(value) if !value.is_empty() => value
+                .into_string()
+                .map(Some)
+                .map_err(|_| format!("{name} is not valid UTF-8")),
+            _ => Ok(None),
+        }
+    };
+    match (
+        read("GRAFT_REGISTRY_USER")?,
+        read("GRAFT_REGISTRY_PASSWORD")?,
+    ) {
+        (None, None) => Ok(None),
+        (Some(user), Some(password)) => {
+            let host = read("GRAFT_REGISTRY_HOST")?.unwrap_or_else(|| "docker.io".to_string());
+            RegistryCredentials::new(&host, user, password)
+                .map(Some)
+                .map_err(text)
+        }
+        _ => Err("set both GRAFT_REGISTRY_USER and GRAFT_REGISTRY_PASSWORD, or neither".into()),
     }
 }
 
@@ -57,6 +89,11 @@ fn text(err: impl Display) -> String {
 
 fn execute(request: &RunRequest, context: &RunContext) -> Result<u8, String> {
     let mut options = validate(request).map_err(text)?;
+    let image = ImageRef::parse(&request.image).map_err(text)?;
+    let credentials = context
+        .credentials
+        .clone()?
+        .filter(|credentials| credentials.applies_to(&image));
     context.backend.check_host()?;
 
     let store_root = context.store_root.clone()?;
@@ -74,6 +111,7 @@ fn execute(request: &RunRequest, context: &RunContext) -> Result<u8, String> {
             let pull_options = PullOptions {
                 store_root,
                 registry_base_url: context.registry_base_url.clone(),
+                credentials,
             };
             pull_and_record(&request.image, &pull_options).map_err(text)?
         }
@@ -179,6 +217,7 @@ mod tests {
             let context = RunContext {
                 store_root: Ok(fixture.store()),
                 registry_base_url: Some(registry.base_url.clone()),
+                credentials: Ok(None),
                 host: HostContext {
                     termux_resolv_conf: None,
                     android_dns: Vec::new(),
@@ -427,6 +466,113 @@ mod tests {
         };
         let err = validate(&request).unwrap_err().to_string();
         assert!(err.contains("bind guest"), "{err}");
+    }
+
+    fn env_credentials(vars: &[(&str, &str)]) -> Result<Option<RegistryCredentials>, String> {
+        credentials_from_env(|name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(value))
+        })
+    }
+
+    const USER: (&str, &str) = ("GRAFT_REGISTRY_USER", "alice");
+    const PASSWORD: (&str, &str) = ("GRAFT_REGISTRY_PASSWORD", "s3cret-pass");
+    const BASIC: &str = "Basic YWxpY2U6czNjcmV0LXBhc3M=";
+
+    #[test]
+    fn registry_credentials_come_from_the_environment() {
+        let image = |reference| ImageRef::parse(reference).unwrap();
+        assert!(env_credentials(&[]).unwrap().is_none());
+        assert!(env_credentials(&[("GRAFT_REGISTRY_HOST", "ghcr.io")])
+            .unwrap()
+            .is_none());
+        assert!(env_credentials(&[("GRAFT_REGISTRY_USER", "")])
+            .unwrap()
+            .is_none());
+
+        let hub = env_credentials(&[USER, PASSWORD]).unwrap().unwrap();
+        assert!(hub.applies_to(&image("alice/app")));
+        assert!(!hub.applies_to(&image("ghcr.io/alice/app")));
+
+        let ghcr = env_credentials(&[USER, PASSWORD, ("GRAFT_REGISTRY_HOST", "ghcr.io")])
+            .unwrap()
+            .unwrap();
+        assert!(ghcr.applies_to(&image("ghcr.io/alice/app")));
+
+        for vars in [
+            &[USER][..],
+            &[PASSWORD],
+            &[USER, PASSWORD, ("GRAFT_REGISTRY_HOST", "https://ghcr.io")],
+            &[("GRAFT_REGISTRY_USER", "a:b"), PASSWORD],
+        ] {
+            let err = env_credentials(vars).unwrap_err();
+            assert!(!err.contains(PASSWORD.1), "{err}");
+        }
+    }
+
+    #[test]
+    fn private_images_pull_without_exposing_credentials() {
+        let _lock = script_lock();
+        let mut s = Setup::new(Image::new());
+        s.fixture.fake_proot_with_env();
+        s.registry.require_basic(BASIC);
+        assert_eq!(s.run(&["alice/app"]), GRAFT_ERROR);
+
+        s.context.credentials = env_credentials(&[USER, PASSWORD]);
+        assert_eq!(s.run(&["alice/app"]), 0);
+        let args = s.fixture.recorded().join("\n");
+        let env = fs::read_to_string(s.fixture.path("env")).unwrap();
+        assert!(env.contains("PROOT_TMP_DIR="), "{env}");
+        for seen in [args, env] {
+            for secret in [USER.1, PASSWORD.1, &BASIC[6..], "GRAFT_REGISTRY"] {
+                assert!(!seen.contains(secret), "{secret} reached proot: {seen}");
+            }
+        }
+
+        let requests = s.registry.requests();
+        s.context.credentials = Ok(None);
+        assert_eq!(s.run(&["alice/app"]), 0);
+        assert_eq!(s.registry.requests(), requests);
+    }
+
+    #[test]
+    fn credentials_apply_only_to_their_registry() {
+        let _lock = script_lock();
+        let mut s = Setup::new(Image::new());
+        s.registry.require_basic(BASIC);
+        s.context.credentials = env_credentials(&[USER, PASSWORD]);
+        assert_eq!(s.run(&["ghcr.io/alice/app"]), GRAFT_ERROR);
+        assert_eq!(s.registry.requests(), 1);
+
+        s.context.credentials =
+            env_credentials(&[USER, PASSWORD, ("GRAFT_REGISTRY_HOST", "ghcr.io")]);
+        assert_eq!(s.run(&["ghcr.io/alice/app"]), 0);
+    }
+
+    #[test]
+    fn bad_credentials_fail_without_quoting_the_password() {
+        let _lock = script_lock();
+        let mut s = Setup::new(Image::new());
+        s.registry.require_basic("Basic other");
+        let request = RunRequest {
+            image: "alice/app".into(),
+            pull: false,
+            options: RunOptions::default(),
+            binds: Vec::new(),
+        };
+
+        s.context.credentials = env_credentials(&[PASSWORD]);
+        let err = execute(&request, &s.context).unwrap_err();
+        assert!(err.contains("GRAFT_REGISTRY_USER"), "{err}");
+        assert!(!s.fixture.store().exists());
+
+        s.context.credentials = env_credentials(&[USER, PASSWORD]);
+        let err = execute(&request, &s.context).unwrap_err();
+        assert!(err.contains("rejected the credentials"), "{err}");
+        assert!(!err.contains(PASSWORD.1) && !err.contains(&BASIC[6..]));
+        assert_eq!(s.registry.requests(), 2);
+        assert!(!s.fixture.was_run());
     }
 
     #[test]

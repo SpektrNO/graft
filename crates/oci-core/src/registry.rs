@@ -1,16 +1,23 @@
-//! Anonymous OCI / Docker registry pull for linux/arm64.
+//! OCI / Docker registry pull for linux/arm64, anonymous unless credentials are given.
 
+use std::fmt;
 use std::io::Read;
 use std::path::PathBuf;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use serde::Deserialize;
+use ureq::config::RedirectAuthHeaders;
+use ureq::http::{HeaderValue, Uri};
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
-use ureq::Agent;
+use ureq::{Agent, ResponseExt};
 
 use crate::digest::Digest;
 use crate::error::{Error, Result};
-use crate::reference::ImageRef;
+use crate::reference::{is_docker_hub, normalize_registry, ImageRef};
 use crate::store::Store;
+
+const DOCKER_HUB_TOKEN_REALM: &str = "https://auth.docker.io/token";
 
 const USER_AGENT: &str = "graft/0.1.0";
 const ACCEPT_INDEX_AND_MANIFEST: &str = concat!(
@@ -30,13 +37,67 @@ const MEDIA_GZIP: &[&str] = &[
 ];
 const MEDIA_ZSTD: &[&str] = &["application/vnd.oci.image.layer.v1.tar+zstd"];
 
-/// Inputs for one anonymous pull.
+/// Inputs for one pull.
 #[derive(Clone, Debug)]
 pub struct PullOptions {
     pub store_root: PathBuf,
     /// When set, HTTP(S) requests go here instead of `https://{registry}`.
     /// Host tests point this at a loopback fake registry.
     pub registry_base_url: Option<String>,
+    /// Credentials for the image's registry. `None` pulls anonymously.
+    pub credentials: Option<RegistryCredentials>,
+}
+
+/// A username and password that belong to one registry host.
+#[derive(Clone)]
+pub struct RegistryCredentials {
+    registry: String,
+    username: String,
+    password: String,
+}
+
+impl RegistryCredentials {
+    /// Bind `username` and `password` to the registry `host`.
+    ///
+    /// Docker Hub aliases normalize to `registry-1.docker.io`.
+    pub fn new(
+        host: &str,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Result<Self> {
+        let registry = normalize_registry(host).ok_or_else(|| {
+            Error::config("registry credentials need a host such as `docker.io` or `ghcr.io`")
+        })?;
+        let username = username.into();
+        if username.contains(':') {
+            return Err(Error::config("registry username cannot contain `:`"));
+        }
+        Ok(Self {
+            registry,
+            username,
+            password: password.into(),
+        })
+    }
+
+    /// Whether these credentials belong to the registry of `image`.
+    pub fn applies_to(&self, image: &ImageRef) -> bool {
+        self.registry == image.registry
+    }
+
+    fn basic_header(&self) -> String {
+        let pair = format!("{}:{}", self.username, self.password);
+        format!("Basic {}", STANDARD.encode(pair))
+    }
+}
+
+impl fmt::Debug for RegistryCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistryCredentials")
+            .field("registry", &self.registry)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 /// One layer as named by the resolved image manifest.
@@ -58,8 +119,8 @@ pub struct PullResult {
 /// Pull one image reference into `options.store_root`.
 pub fn pull(reference: &str, options: &PullOptions) -> Result<PullResult> {
     let image = ImageRef::parse(reference)?;
-    let store = Store::open(&options.store_root)?;
     let mut client = RegistryClient::new(&image, options)?;
+    let store = Store::open(&options.store_root)?;
     client.pull(&store)
 }
 
@@ -125,11 +186,23 @@ struct RegistryClient {
     image: ImageRef,
     base_url: String,
     agent: Agent,
-    token: Option<String>,
+    /// Full `Authorization` value sent to the registry.
+    authorization: Option<String>,
+    credentials: Option<RegistryCredentials>,
+    /// True when the test-only `registry_base_url` replaces the registry.
+    test_registry: bool,
 }
 
 impl RegistryClient {
     fn new(image: &ImageRef, options: &PullOptions) -> Result<Self> {
+        if let Some(credentials) = &options.credentials {
+            if !credentials.applies_to(image) {
+                return Err(Error::Auth {
+                    reference: image.display_name(),
+                    reason: format!("credentials belong to registry `{}`", credentials.registry),
+                });
+            }
+        }
         let base_url = match &options.registry_base_url {
             Some(url) => url.trim_end_matches('/').to_string(),
             None => format!("https://{}", image.registry),
@@ -140,12 +213,37 @@ impl RegistryClient {
                 reason: "production pulls require HTTPS".to_string(),
             });
         }
+        let test_registry = options.registry_base_url.is_some();
+        let https_only = options.credentials.is_some() && !test_registry;
         Ok(Self {
             image: image.clone(),
             base_url,
-            agent: build_agent()?,
-            token: None,
+            agent: build_agent(https_only)?,
+            authorization: None,
+            credentials: options.credentials.clone(),
+            test_registry,
         })
+    }
+
+    fn auth_error(&self, reason: impl Into<String>) -> Error {
+        Error::Auth {
+            reference: self.image.display_name(),
+            reason: reason.into(),
+        }
+    }
+
+    fn check_status(&self, status: u16, url: &str) -> Result<()> {
+        match status {
+            200..=299 => Ok(()),
+            403 => Err(self.auth_error(format!("HTTP 403 for {url}"))),
+            404 => Err(Error::NotFound {
+                reference: self.image.display_name(),
+            }),
+            _ => Err(Error::Transport {
+                reference: self.image.display_name(),
+                reason: format!("HTTP {status} for {url}"),
+            }),
+        }
     }
 
     fn pull(&mut self, store: &Store) -> Result<PullResult> {
@@ -248,6 +346,7 @@ impl RegistryClient {
             digest.as_str()
         );
         let mut response = self.get_authorized_raw(&url, "application/octet-stream")?;
+        self.check_status(response.status().as_u16(), &url)?;
         let reader = response.body_mut().as_reader();
         store.ingest(digest, reader)?;
         Ok(())
@@ -255,18 +354,7 @@ impl RegistryClient {
 
     fn get_authorized(&mut self, url: &str, accept: &str) -> Result<BufferedResponse> {
         let mut response = self.get_authorized_raw(url, accept)?;
-        let status = response.status().as_u16();
-        if status == 404 {
-            return Err(Error::NotFound {
-                reference: self.image.display_name(),
-            });
-        }
-        if !(200..300).contains(&status) {
-            return Err(Error::Transport {
-                reference: self.image.display_name(),
-                reason: format!("HTTP {status} for {url}"),
-            });
-        }
+        self.check_status(response.status().as_u16(), url)?;
         let content_type = header_value(&response, "content-type");
         let docker_content_digest = header_value(&response, "docker-content-digest");
         let mut body = Vec::new();
@@ -298,13 +386,34 @@ impl RegistryClient {
             reference: self.image.display_name(),
             reason: "401 without WWW-Authenticate".to_string(),
         })?;
-        let bearer = parse_bearer_challenge(&challenge).ok_or_else(|| Error::Auth {
-            reference: self.image.display_name(),
-            reason: "WWW-Authenticate is not a usable Bearer challenge".to_string(),
-        })?;
-        self.token = Some(self.fetch_token(&bearer)?);
+        if self.credentials.is_some() && !same_origin(&self.base_url, response.get_uri()) {
+            return Err(self.auth_error("refusing an authentication challenge after a redirect"));
+        }
+        let authorization = match (&self.credentials, is_basic_challenge(&challenge)) {
+            (Some(credentials), true) => {
+                if !self.test_registry && names_docker_hub(&self.image.registry) {
+                    return Err(self.auth_error("refusing a Basic challenge from Docker Hub"));
+                }
+                let basic = credentials.basic_header();
+                if self.authorization.as_deref() == Some(basic.as_str()) {
+                    return Err(self.auth_error("registry rejected the credentials"));
+                }
+                basic
+            }
+            _ => {
+                let bearer = parse_bearer_challenge(&challenge).ok_or_else(|| Error::Auth {
+                    reference: self.image.display_name(),
+                    reason: "WWW-Authenticate is not a usable Bearer challenge".to_string(),
+                })?;
+                format!("Bearer {}", self.fetch_token(&bearer)?)
+            }
+        };
+        self.authorization = Some(authorization);
         let retry = self.send(url, accept)?;
         if retry.status().as_u16() == 401 {
+            if self.credentials.is_some() {
+                return Err(self.auth_error("registry rejected the credentials"));
+            }
             return Err(Error::Auth {
                 reference: self.image.display_name(),
                 reason: "registry rejected the bearer token".to_string(),
@@ -319,8 +428,8 @@ impl RegistryClient {
             .get(url)
             .header("Accept", accept)
             .header("User-Agent", USER_AGENT);
-        if let Some(token) = &self.token {
-            req = req.header("Authorization", &format!("Bearer {token}"));
+        if let Some(value) = &self.authorization {
+            req = req.header("Authorization", self.secret_header(value)?);
         }
         req.call().map_err(|e| Error::Transport {
             reference: self.image.display_name(),
@@ -328,7 +437,18 @@ impl RegistryClient {
         })
     }
 
+    fn secret_header(&self, value: &str) -> Result<HeaderValue> {
+        let mut header = HeaderValue::from_str(value)
+            .map_err(|_| self.auth_error("authorization value is not a valid HTTP header"))?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+
     fn fetch_token(&self, challenge: &BearerChallenge) -> Result<String> {
+        if self.credentials.is_some() && !self.test_registry {
+            check_credential_realm(&self.image.registry, &challenge.realm)
+                .map_err(|reason| self.auth_error(reason))?;
+        }
         let scope = challenge
             .scope
             .clone()
@@ -343,16 +463,24 @@ impl RegistryClient {
         url.push_str("scope=");
         url.push_str(&urlencoding(&scope));
 
-        let mut response = self
-            .agent
-            .get(&url)
-            .header("User-Agent", USER_AGENT)
-            .call()
-            .map_err(|e| Error::Auth {
-                reference: self.image.display_name(),
-                reason: format!("token realm request failed: {e}"),
-            })?;
-        if !(200..300).contains(&response.status().as_u16()) {
+        let mut req = self.agent.get(&url).header("User-Agent", USER_AGENT);
+        if let Some(credentials) = &self.credentials {
+            req = req.header(
+                "Authorization",
+                self.secret_header(&credentials.basic_header())?,
+            );
+        }
+        let mut response = req.call().map_err(|e| Error::Auth {
+            reference: self.image.display_name(),
+            reason: format!("token realm request failed: {e}"),
+        })?;
+        let status = response.status().as_u16();
+        if self.credentials.is_some() && matches!(status, 401 | 403) {
+            return Err(self.auth_error(format!(
+                "token service rejected the credentials (HTTP {status})"
+            )));
+        }
+        if !(200..300).contains(&status) {
             return Err(Error::Auth {
                 reference: self.image.display_name(),
                 reason: format!("token realm HTTP {}", response.status().as_u16()),
@@ -367,10 +495,8 @@ impl RegistryClient {
                 reference: self.image.display_name(),
                 reason: e.to_string(),
             })?;
-        let parsed: TokenResponse = serde_json::from_slice(&body).map_err(|e| Error::Auth {
-            reference: self.image.display_name(),
-            reason: format!("token JSON: {e}"),
-        })?;
+        let parsed: TokenResponse = serde_json::from_slice(&body)
+            .map_err(|_| self.auth_error("token response is not valid JSON"))?;
         parsed
             .token
             .or(parsed.access_token)
@@ -431,7 +557,7 @@ struct ImageConfig {
     architecture: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct TokenResponse {
     token: Option<String>,
     access_token: Option<String>,
@@ -443,12 +569,13 @@ struct BearerChallenge {
     scope: Option<String>,
 }
 
-fn build_agent() -> Result<Agent> {
+fn build_agent(https_only: bool) -> Result<Agent> {
     let tls = TlsConfig::builder().root_certs(root_certs()?).build();
     let config = Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
-        .https_only(false)
+        .https_only(https_only)
+        .redirect_auth_headers(RedirectAuthHeaders::Never)
         .build();
     Ok(config.into())
 }
@@ -614,6 +741,57 @@ fn header_value(response: &ureq::http::Response<ureq::Body>, name: &str) -> Opti
         .map(|s| s.to_string())
 }
 
+fn is_basic_challenge(header: &str) -> bool {
+    header
+        .split_whitespace()
+        .next()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Basic"))
+}
+
+/// Whether `registry` names Docker Hub, ignoring case, a trailing dot, and a port.
+fn names_docker_hub(registry: &str) -> bool {
+    let host = registry.split(':').next().unwrap_or(registry);
+    is_docker_hub(&host.trim_end_matches('.').to_ascii_lowercase())
+}
+
+/// Production rules for where credentials may be sent to obtain a token.
+fn check_credential_realm(registry: &str, realm: &str) -> std::result::Result<(), &'static str> {
+    let uri = realm
+        .parse::<Uri>()
+        .map_err(|_| "token realm is not a valid URL")?;
+    let authority = uri
+        .authority()
+        .ok_or("token realm is not a valid URL")?
+        .as_str();
+    if !realm.starts_with("https://") || uri.scheme_str() != Some("https") {
+        return Err("refusing to send credentials to a token realm without HTTPS");
+    }
+    if authority.contains('@') {
+        return Err("refusing a token realm that contains user information");
+    }
+    if names_docker_hub(registry) && realm != DOCKER_HUB_TOKEN_REALM {
+        return Err("refusing to send Docker Hub credentials to an unexpected token realm");
+    }
+    Ok(())
+}
+
+fn same_origin(base_url: &str, other: &Uri) -> bool {
+    let Ok(base) = base_url.parse::<Uri>() else {
+        return false;
+    };
+    let origin = |uri: &Uri| {
+        let scheme = uri.scheme_str()?.to_string();
+        let authority = uri.authority()?;
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        Some((
+            authority.host().to_ascii_lowercase(),
+            authority.port_u16().unwrap_or(default_port),
+            scheme,
+        ))
+    };
+    matches!((origin(&base), origin(other)), (Some(a), Some(b)) if a == b)
+}
+
 fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
     let header = header.trim();
     let rest = header
@@ -684,4 +862,87 @@ fn urlencoding(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credentials_need_an_https_realm() {
+        assert!(
+            check_credential_realm("registry.gitlab.com", "https://gitlab.com/jwt/auth").is_ok()
+        );
+        for realm in [
+            "http://ghcr.io/token",
+            "HTTP://ghcr.io/token",
+            "//ghcr.io/token",
+            "/token",
+            "https://user:pass@ghcr.io/token",
+            "not a url",
+        ] {
+            assert!(check_credential_realm("ghcr.io", realm).is_err(), "{realm}");
+        }
+    }
+
+    #[test]
+    fn docker_hub_credentials_go_only_to_its_token_service() {
+        assert!(check_credential_realm("registry-1.docker.io", DOCKER_HUB_TOKEN_REALM).is_ok());
+        for registry in ["registry-1.docker.io", "Registry-1.docker.io:443"] {
+            for realm in [
+                "https://example.com/token",
+                "https://auth.docker.io.example.com/token",
+                "https://auth.docker.io/other",
+                "https://auth.docker.io:8443/token",
+                "https://auth.docker.io/token?x=1",
+            ] {
+                assert!(check_credential_realm(registry, realm).is_err(), "{realm}");
+            }
+        }
+    }
+
+    #[test]
+    fn production_credentials_force_https() {
+        let image = ImageRef::parse("alpine").unwrap();
+        let mut options = PullOptions {
+            store_root: PathBuf::new(),
+            registry_base_url: None,
+            credentials: None,
+        };
+        let anonymous = RegistryClient::new(&image, &options).unwrap();
+        assert!(!anonymous.agent.config().https_only());
+
+        options.credentials = Some(RegistryCredentials::new("docker.io", "u", "p").unwrap());
+        let client = RegistryClient::new(&image, &options).unwrap();
+        assert!(client.agent.config().https_only());
+        assert_eq!(
+            client.agent.config().redirect_auth_headers(),
+            RedirectAuthHeaders::Never
+        );
+        let challenge = BearerChallenge {
+            realm: "http://127.0.0.1:9/token".into(),
+            service: None,
+            scope: None,
+        };
+        let err = client.fetch_token(&challenge).unwrap_err().to_string();
+        assert!(err.contains("without HTTPS"), "{err}");
+    }
+
+    #[test]
+    fn origins_compare_scheme_host_and_port() {
+        let uri = |s: &str| s.parse::<Uri>().unwrap();
+        assert!(same_origin(
+            "https://ghcr.io",
+            &uri("https://GHCR.io:443/v2/")
+        ));
+        assert!(!same_origin("https://ghcr.io", &uri("http://ghcr.io/v2/")));
+        assert!(!same_origin(
+            "https://ghcr.io",
+            &uri("https://cdn.example.com/x")
+        ));
+        assert!(!same_origin(
+            "http://127.0.0.1:1",
+            &uri("http://127.0.0.1:2/")
+        ));
+    }
 }

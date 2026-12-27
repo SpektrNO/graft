@@ -72,11 +72,28 @@ fn split_registry(name: &str) -> (String, String) {
     }
 }
 
+/// Normalize a registry host the way [`ImageRef::parse`] does.
+pub(crate) fn normalize_registry(host: &str) -> Option<String> {
+    let malformed = host.is_empty()
+        || !is_registry_host(host)
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | '\\'));
+    if malformed {
+        return None;
+    }
+    Some(if is_docker_hub(host) {
+        DOCKER_HUB_REGISTRY.to_string()
+    } else {
+        host.to_string()
+    })
+}
+
 fn is_registry_host(first: &str) -> bool {
     first == "localhost" || first.contains('.') || first.contains(':')
 }
 
-fn is_docker_hub(registry: &str) -> bool {
+pub(crate) fn is_docker_hub(registry: &str) -> bool {
     matches!(
         registry,
         "docker.io" | "index.docker.io" | "registry-1.docker.io"
