@@ -83,7 +83,7 @@ Items 1–4 are the user’s decisions. Items 5–16 were settled during spec af
 9. **`proot` location.** A test override on `ProotHost` wins. Otherwise use `$PREFIX/bin/proot`, then the first `proot` on `PATH`.
 10. **`proot` environment.** Start `proot` with an empty environment plus `PROOT_TMP_DIR`, and `PROOT_NO_SECCOMP=1` only when the operator opts in with `GRAFT_PROOT_NO_SECCOMP=1`. The real variable name is `PROOT_TMP_DIR`; `PROOT_TMPDIR` does not exist. No other `PROOT_*` variable is set.
 11. **Guest environment wrapper.** Run the guest’s own `/usr/bin/env` or `/bin/env` with `-i --` and the `KEY=VALUE` pairs in front of the guest argv. An image with neither fails before `proot` starts.
-12. **Signal target.** `proot` ignores `SIGINT`, `SIGTERM`, and `SIGHUP`, so Graft forwards `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` to the guest process, which is the direct child of `proot`. Kernel-generated signals such as terminal Ctrl-C are not forwarded again.
+12. **Signal target.** `proot` ignores `SIGINT`, `SIGTERM`, and `SIGHUP`, so Graft forwards `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` to the guest process, which is the direct child of `proot` that no longer runs `proot`’s own executable. Kernel-generated signals such as terminal Ctrl-C are not forwarded again.
 13. **Signal implementation.** Use the existing `libc` 0.2 dependency inside one private `crates/backend-proot/src/sys.rs` module. No new crate is added.
 14. **Exit status.** Return `proot`’s exit code, or `128 + signal` when the `proot` process itself dies by a signal. Termux `proot` already reports a guest signal death as `128 + signal`.
 15. **Host tests.** Build the command in a separate function and run `exec` against a fake `proot` shell script. Signal tests run in a re-executed child test process.
@@ -98,14 +98,17 @@ These facts were checked on a Linux host against the Termux `proot` fork (commit
 - `PROOT_TMP_DIR` names the directory for `proot`’s temporary files. A missing directory makes startup fail.
 - Any value of `PROOT_NO_SECCOMP`, including `0`, disables `proot`’s seccomp acceleration.
 - The Termux package compiles in the loader path `$PREFIX/libexec/proot`, so `PROOT_LOADER` is unnecessary.
-- Without `PROOT_L2S_DIR`, `--link2symlink` stores its backing files next to the linked file inside the rootfs.
+- Without `PROOT_L2S_DIR`, `--link2symlink` stores its backing files next to the linked file. The linked names become symlinks to an absolute host path `<dir>/.l2s.<name>NNNN`, which points to `<dir>/.l2s.<name>NNNN.NNNN`. `proot` maps those host paths back into the guest.
+- `--link2symlink` also rewrites hard-linked files inside bound host directories, and it allows a hard link from the rootfs into a bind.
 - `-b host:guest` splits on the first `:`. A trailing `!` on the guest path changes symlink handling. A later bind to the same guest path replaces an earlier one. A missing bind host is only a warning and is skipped.
+- `proot` canonicalizes the rootfs and each bind host. It resolves each bind guest path through intermediate guest symlinks, and through the final component when the bind host is not a directory.
+- Before starting the guest, `proot` forks short-lived probe children that keep running `proot`’s executable. The guest child runs that executable until it calls `execvp`.
 - `proot` creates missing bind mount points temporarily and removes them on exit.
 - A missing cwd is only a warning, and `proot` falls back to `/`.
 - `proot`’s event loop ignores most signals, including `SIGINT`, `SIGTERM`, and `SIGHUP`. `SIGQUIT` sent to `proot` kills every guest process and exits 255. `SIGUSR1` and `SIGUSR2` print debug output.
 - A signal sent to the guest process, the direct child of `proot`, reaches the guest. If that guest dies from it, `proot` exits with `128 + signal`.
 - With `--kill-on-exit`, `sh -c 'sleep 5 & exit 3'` returns 3 immediately. Without it, the same command returned 0 after `sleep` ended.
-- BusyBox `env -i -- -K=-v A=b=c ...` and GNU `env -i -- ...` both accept keys and values that start with `-`. Both keep the guest `argv[0]` unchanged. A missing command exits 127.
+- BusyBox `env -i -- -K=-v A=b=c ...` and GNU `env -i -- ...` both accept keys and values that start with `-`. A command named exactly `-` is read by `env` as another `-i`. Both keep the guest `argv[0]` unchanged. A missing command exits 127.
 - Alpine’s `/usr/bin/env` is an absolute symlink to `/bin/busybox`, and Alpine has no `/bin/env`.
 
 ## Behavior spec
@@ -135,11 +138,11 @@ Steps 1–4 happen before any handler is installed or any process is started.
 
 | Input | Rule |
 |-------|------|
-| `entrypoint_argv` | Non-empty, and `argv[0]` is non-empty. No argument contains NUL. `argv[0]` does not contain `=`, because `env` would read it as an assignment. |
+| `entrypoint_argv` | Non-empty, and `argv[0]` is non-empty. No argument contains NUL. `argv[0]` does not contain `=`, because `env` would read it as an assignment. `argv[0]` is not exactly `-`, because `env` would read it as `-i`. |
 | `rootfs` | Absolute path to an existing directory (`fs::metadata` follows a symlink). |
 | `cwd` | Starts with `/` and contains no NUL. Passed through unchanged. |
 | `binds[i].host` | Absolute path that exists (`fs::metadata`). Contains no `:` and no NUL. |
-| `binds[i].guest` | Starts with `/`, is not `/`, and contains no `:` and no NUL. Does not end with `!`. |
+| `binds[i].guest` | Starts with `/` and contains no `:` and no NUL. Does not end with `!`. Its lexically normalized path is not `/`, so `//`, `/.`, and `/..` are also rejected. |
 | `env` | Each key is non-empty and contains no `=` and no NUL. Each value contains no NUL. |
 | `fake_root` | Any value. |
 | `meta_db` | Ignored. |
@@ -226,9 +229,12 @@ The guest command is wrapped by the guest’s own `env`:
 
 **Resolution.** Walk the candidate one component at a time in guest space:
 
-- Map a guest path to a host path with the bind whose guest path is the longest component-wise prefix. If two binds have the same guest path, the later one wins. With no matching bind, use `rootfs`.
+- For lookup only, canonicalize `rootfs` and each bind host on the host filesystem, as `proot` does. The arguments passed to `proot` stay unchanged.
+- Resolve each bind guest path the way `proot` does, installing shorter guest paths before longer ones and using the binds already installed. Follow intermediate guest symlinks. Follow a symlink in the final component only when the bind host is not a directory. A missing component is kept as given. A bind whose guest path cannot be resolved is skipped.
+- Map a guest path to a host path with the bind whose resolved guest path is the longest component-wise prefix. If two binds have the same guest path, the later one wins. With no matching bind, use `rootfs`. A missing parent of a bind mount point counts as a directory.
 - Inspect each component with `symlink_metadata`.
 - On a symlink, read its target. An absolute target restarts at guest `/`. A relative target continues from the symlink’s directory.
+- If an absolute target names a `--link2symlink` backing file, `.l2s.<name>NNNN` or `.l2s.<name>NNNN.<count>`, and lies inside the canonical rootfs or a canonical bind host, map it back to the matching guest path before following it.
 - `.` stays put and `..` goes up one guest component, stopping at `/`.
 - After 40 symlinks, treat the candidate as absent.
 - The final node must be a regular file with the owner execute bit (`0o100`), which is what `proot` checks.
@@ -248,7 +254,8 @@ This handles Alpine’s `/usr/bin/env -> /bin/busybox` and Debian’s `/bin -> u
 | Repeated key | Passed in order. `env` keeps the last value. |
 | `argv[0]` without `/` | `env` searches the guest `PATH` from `RuntimeSpec.env`. If `PATH` is absent, the guest libc’s default search path applies. |
 | `argv[0]` with `/` | Used as given, relative to the guest cwd when not absolute. |
-| `argv[0]` starts with `-` | Allowed, because `--` precedes it. |
+| `argv[0]` starts with `-` | Allowed, because `--` precedes it, except for exactly `-`. |
+| `argv[0]` is `-` | Validation error. |
 | `argv[0]` contains `=` | Validation error. |
 | `argv[0]` identity | The guest receives `argv[0]` unchanged. |
 | Command not found | `env` exits 127 and `exec` returns `Ok(127)`. |
@@ -260,7 +267,7 @@ Graft adds no variables to `RuntimeSpec.env`. A shell inside the guest may set i
 
 Forward these six signals: `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, `SIGTERM`. Leave every other signal alone, including the job-control signals `SIGTSTP`, `SIGCONT`, `SIGTTIN`, and `SIGTTOU`, and `SIGWINCH`.
 
-**Target.** `proot` ignores most of these signals, so Graft sends them to the guest process. Find it by scanning `/proc/<pid>/stat` for processes whose parent pid is the `proot` pid. Parse the parent pid after the last `)` in `stat`. Send the signal with `kill` to each such child. Normally there is exactly one, and it keeps the same pid when `env` replaces itself with the guest command.
+**Target.** `proot` ignores most of these signals, so Graft sends them to the guest process. Find it by scanning `/proc/<pid>/stat` for processes whose parent pid is the `proot` pid. Parse the parent pid after the last `)` in `stat`. Keep only children whose `/proc/<pid>/exe` differs from `/proc/<proot>/exe`, and send the signal with `kill` to each of them. This skips `proot`’s startup probes and holds signals until the guest has been executed. Normally there is exactly one guest, and it keeps the same pid when `env` replaces itself with the guest command. Comparing executables was chosen over checking `TracerPid` so the host tests do not need `ptrace`.
 
 **Terminal Ctrl-C.** `proot` and the guest stay in Graft’s process group. When the user presses Ctrl-C, the kernel sends `SIGINT` to that whole group, so the guest already receives it. The handler reads `si_code` and drops any signal whose `si_code` is `SI_KERNEL`. Signals sent by another process with `kill` (`SI_USER`) or `tgkill` (`SI_TKILL`) are forwarded. Graft’s handler also keeps Ctrl-C from ending Graft before the guest exits.
 
@@ -271,7 +278,7 @@ Forward these six signals: `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, 
 **Mechanism.**
 
 - Add `libc = "0.2"` to `crates/backend-proot/Cargo.toml`. It is already locked at 0.2.192.
-- Put every `unsafe` block in a private `crates/backend-proot/src/sys.rs`. The rest of the crate calls safe functions from it.
+- Put every `unsafe` block of the library in a private `crates/backend-proot/src/sys.rs`. The rest of the library calls safe functions from it. The signal integration tests call `libc` directly.
 - Install handlers with `sigaction`, `SA_SIGINFO | SA_RESTART`, and an empty mask. Install them before spawning `proot`. `execve` resets caught handlers to default in `proot`, so the guest starts with default dispositions.
 - The handler only sets a bit in a static `AtomicU32` with `fetch_or`. It does not allocate, lock, or call `kill`.
 - The wait loop calls `Child::try_wait`. If `proot` is still running, it takes the pending bits with `swap(0)` and forwards them in ascending signal order. If no guest child exists yet, it puts the bits back. Then it sleeps 10 ms.
@@ -289,6 +296,7 @@ Forward these six signals: `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, 
 - Ctrl-\ sends `SIGQUIT` to `proot`, which kills every guest process and exits 255. Graft does not change that.
 - Repeated identical signals within one polling interval are forwarded once.
 - If `/proc` cannot be read, no signal is forwarded and `exec` still waits for `proot`.
+- If Graft is killed by `SIGKILL` or another signal it does not forward, `proot` and the guest keep running. Tying `proot`’s lifetime to Graft would need `pre_exec`.
 
 ### Exit status
 
@@ -325,7 +333,7 @@ Use `ExitStatus::code()` and `ExitStatusExt::signal()`. Older `proot` builds tha
 |-----------|------------------|
 | Empty argv or empty `argv[0]` | no command |
 | NUL in any field | the field name |
-| `argv[0]` contains `=` | the command |
+| `argv[0]` contains `=` or is `-` | the command |
 | Relative or missing rootfs | the rootfs path |
 | Relative cwd | the cwd |
 | Invalid bind | the bind path |
@@ -437,20 +445,21 @@ Host tests (`cargo test -p backend-proot`) must cover at least the following.
 1. **Argument order:** a spec with `fake_root = true` and two binds produces exactly the argument list in **Argument list**.
 2. **No fake root:** `fake_root = false` omits `-0` and changes nothing else.
 3. **meta_db ignored:** `None` and `Some` of a missing path produce the same command.
-4. **argv validation:** empty argv, empty `argv[0]`, NUL in an argument, and `argv[0]` of `a=b` fail.
+4. **argv validation:** empty argv, empty `argv[0]`, NUL in an argument, and `argv[0]` of `a=b` or `-` fail.
 5. **Path validation:** a missing rootfs, a rootfs that is a file, a relative rootfs, and a relative cwd fail.
-6. **Bind validation:** a relative or missing host, a relative guest, guest `/`, a `:` in either side, and a guest ending in `!` fail.
+6. **Bind validation:** a relative or missing host, a relative guest, guest `/` and other spellings of it such as `//`, `/.`, and `/..`, a `:` in either side, and a guest ending in `!` fail.
 7. **env validation:** an empty key, a key containing `=`, and NUL in a key or value fail.
 8. **env edge cases:** key `-K` with value `-v`, value `b=c`, and an empty value appear unchanged after `--`. An empty env puts `argv[0]` directly after `--`.
 9. **Guest env lookup:** `/usr/bin/env` is preferred. `/bin/env` is used when `/usr/bin/env` is absent. An absolute symlink `/usr/bin/env -> /bin/busybox` resolves, and so does a relative directory symlink `usr -> system/usr`. A symlink loop, a non-executable file, and a missing `env` fail.
-10. **Lookup through binds:** a bind of a host directory containing `env` at `/usr/bin` makes `/usr/bin/env` available.
+10. **Lookup through binds:** a bind of a host directory containing `env` at `/usr/bin` makes `/usr/bin/env` available. A bind host that is a symlink works the same way. A bind at `/usr/bin` when `/usr` is a symlink to `/u` lands at `/u/bin`, as in `proot`, so an empty bind there hides the rootfs `env`. A file bind onto a guest symlink replaces that symlink’s target.
+    **link2symlink chains:** an `env` binary replaced by a `.l2s` chain with absolute host targets still resolves.
 11. **proot location:** the override wins over `PREFIX`, and `PREFIX/bin/proot` wins over `PATH`. A missing `PREFIX/bin/proot` falls back to `PATH`. A bad override fails without fallback. No binary anywhere fails.
 12. **proot environment:** the command environment is exactly `PROOT_TMP_DIR`. With `no_seccomp = "1"` it also has `PROOT_NO_SECCOMP=1`. `"0"` leaves it out, and `"yes"` fails.
 13. **Temp directory:** `TMPDIR` wins over `$PREFIX/tmp`, and `$PREFIX/tmp` is used when `TMPDIR` is absent or missing. When neither exists, `/tmp` is used if the host has it, and otherwise `build_command` fails.
 14. **Fake proot receives the command:** the recorded arguments and `/proc/$$/environ` match `build_command`. No guest variable and no host variable appear in the fake `proot` environment.
 15. **Exit codes:** a fake `proot` that exits 0, 7, and 143 returns `Ok(0)`, `Ok(7)`, and `Ok(143)`.
 16. **Signal death of proot:** a fake `proot` that runs `kill -KILL $$` returns `Ok(137)`.
-17. **Forwarding:** for each of `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM`, sending the signal to the test child while the fake `proot` ignores it ends the fake guest, and `exec` returns `Ok(128 + signal)`.
+17. **Forwarding:** for each of `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM`, sending the signal to the test child while the fake `proot` ignores it ends the fake guest, and `exec` returns `Ok(128 + signal)`. A signal sent while the fake `proot` runs a probe child that shares its executable is held until the guest starts.
 18. **Kernel signals:** `should_forward(SI_KERNEL)` is false, and `should_forward(SI_USER)` and `should_forward(SI_TKILL)` are true.
 19. **Restoration:** `SigCgt` and `SigIgn` after `exec` equal their values before `exec`. While `exec` is running, `SigCgt` includes the six forwarded signals.
 20. **Ignored signals stay ignored:** with `SIGHUP` ignored before `exec`, the fake guest’s `/proc/<pid>/status` shows `SIGHUP` ignored, and `SIGHUP` is still ignored after `exec`.
