@@ -54,6 +54,20 @@ Absolute symlink **targets** may be stored. Guests need links such as `/bin/sh -
 
 Hard-link targets in the tar must name a file that already exists inside the root. A hard link to a path outside the root is rejected.
 
+### Hard links on Android
+
+A hard link is a second name for the same **inode**, the kernel object that holds a file's data location, owner, and mode. Both names see the same bytes, and `stat` reports the same inode number for each.
+
+Android's SELinux policy for untrusted apps refuses the `link()` system call, so Termux usually gets `EACCES` (Permission denied). Other hosts may refuse with `EPERM` (Operation not permitted). When `fs::hard_link` fails with either error, Graft writes an independent copy of the target file and gives it the target's mode. Other errors still fail extract.
+
+The copy has three precautions:
+
+- It opens the target with `O_NOFOLLOW`, so the open fails instead of following a symlink. The flag's numeric value differs between x86_64 and aarch64, so the code takes it from `libc`.
+- A file with mode `0o000` or `0o200` cannot be read even by its owner. Graft adds owner-read (`0o400`) just long enough to open it, then restores the original mode. The open file descriptor stays readable after that.
+- Opening a FIFO for reading blocks until a writer appears. Graft does not open a FIFO target; it creates a new FIFO with `mkfifo`.
+
+Graft does not use a symlink as the fallback. A symlink is a different kind of node and breaks when the original name is deleted or replaced.
+
 ### Whiteouts use the same containment rule
 
 `.wh.passwd` in directory `etc` removes `etc/passwd` inside the root only. The whiteout file itself is not left in the guest tree as a visible file. An opaque marker clears prior children of that directory only. Neither operation may follow a symlink out of the tree. If `etc` is a symlink to somewhere outside the root, applying a whiteout through it must fail the extract.
@@ -130,6 +144,39 @@ ls -l /tmp/graft-rootfs/bin/sh
 # The link target is the guest path /bin/busybox. Extract must not open the host file /bin/busybox to "verify" it.
 ```
 
+To see the difference between a hard link and the copy fallback, run this on a Linux host or in Termux:
+
+```bash
+d=$(mktemp -d)
+echo hello > "$d/a"
+chmod 750 "$d/a"
+if ln "$d/a" "$d/b" 2>/dev/null; then
+  echo "hard link created"
+else
+  echo "hard link refused, copying"
+  cp "$d/a" "$d/b"
+  chmod 750 "$d/b"
+fi
+ls -li "$d"
+echo changed >> "$d/a"
+echo "b now: $(cat "$d/b")"
+rm -rf "$d"
+```
+
+Expected: with a hard link, `a` and `b` show the same inode number and `b` also contains `changed`. With the copy, the inode numbers differ, both modes are `-rwxr-x---`, and `b` still holds only `hello`.
+
+This is the Rust check that decides whether to copy:
+
+```rust
+match fs::hard_link(&target, &dest) {
+    Ok(()) => {}
+    Err(err) if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {
+        // write an independent copy of `target` at `dest`
+    }
+    Err(err) => return Err(err.into()),
+}
+```
+
 ## Exercises
 
 ### 1. Whiteout order
@@ -162,6 +209,12 @@ Open `crates/oci-core/src/extract.rs` and `crates/oci-core/tests/extract.rs`. Th
 
 **Check.** The plan names whiteout order, opaque directories, symlink-escape extract, and hard-link escape. Digest mismatch belonged to pull. Config and env merge belong to the next lesson.
 
+### 6. Hard-link fallback
+
+A layer stores `bin/tool` with mode `0o200`, then a hard link `bin/tool2` pointing at `bin/tool`. On the phone, `link()` fails with `EACCES`. What does Graft do, what mode does each name have afterward, and what happens if `link()` had failed with `EXDEV` instead? Why would a symlink be a poor substitute?
+
+**Check.** Graft adds owner-read to `bin/tool`, opens it with `O_NOFOLLOW`, restores `0o200`, and copies the bytes into a new `bin/tool2`. Both names end with mode `0o200` and different inodes. `EXDEV` fails extract. A symlink would change the node type and would dangle if `bin/tool` were later removed.
+
 ## Phone note
 
-Host tests can prove containment and whiteout order with fixture tars. **Needs an Android phone** to confirm the unpacked tree can live on Termux private storage and that a later backend can execute a file from that tree. Do not unpack a rootfs onto `/sdcard`.
+Host tests can prove containment and whiteout order with fixture tars. **Needs an Android phone** to confirm the unpacked tree can live on Termux private storage and that a later backend can execute a file from that tree. Do not unpack a rootfs onto `/sdcard`. The hard-link tests probe whether hard links work, so `cargo test -p oci-core --test extract` passes on both a Linux host and Termux.
