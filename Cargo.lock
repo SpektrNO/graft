@@ -167,8 +167,10 @@ version = "0.1.0"
 dependencies = [
  "backend-proot",
  "backend-ptrace",
+ "flate2",
  "oci-core",
  "runtime-api",
+ "tar",
 ]
 
 [[package]]

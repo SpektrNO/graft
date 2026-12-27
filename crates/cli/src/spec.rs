@@ -4,7 +4,6 @@ use oci_core::PreparedContainer;
 use runtime_api::{BindMount, RuntimeSpec};
 
 /// Copy every runtime field of `container` into a [`RuntimeSpec`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn to_runtime_spec(container: PreparedContainer) -> RuntimeSpec {
     RuntimeSpec {
         rootfs: container.rootfs,
