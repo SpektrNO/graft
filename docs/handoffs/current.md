@@ -7,7 +7,7 @@
 
 The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `crates/oci-core/src/config.rs` is still a stub. `runtime-api` defines `BindMount`, `RuntimeSpec`, and `RuntimeBackend`, and nothing fills or runs a spec yet.
 
-Decisions already fixed by the plan, learn notes, or prior ADRs are in **Locked decisions**. Choices that need the user before implementation are in **Open decisions**. The behavior spec is written against the recommended defaults.
+All decisions for this feature are in **Locked decisions**. The user accepted the fallback DNS resolver and the container copy strategy on 2026-12-27, so no open decisions remain.
 
 ## GitHub tracking
 
@@ -73,12 +73,12 @@ Design sources:
 
 ## Locked decisions
 
-These follow from the design sources. Implement them as written.
+Items 1–11 follow from the design sources. The user accepted items 12 and 13 on 2026-12-27. Implement them as written.
 
 1. **argv precedence.** `entrypoint_argv` is image `Entrypoint` followed by the user’s trailing command when one is given, otherwise image `Entrypoint` followed by image `Cmd`. A user command replaces `Cmd` entirely and keeps `Entrypoint` in front.
 2. **env precedence.** The guest environment is image `Env`, then each `-e KEY=VALUE` in order. A later value for the same key replaces the earlier one. The host process environment is never inherited, which is how `LD_PRELOAD`, `LD_LIBRARY_PATH`, and Termux hook libraries stay out of the guest.
 3. **cwd precedence.** `-w` wins over image `WorkingDir`. When neither is set, cwd is `/`. cwd is always a guest path.
-4. **DNS source order.** Use `$PREFIX/etc/resolv.conf`, then `getprop net.dns1` and `net.dns2`, then a documented fallback. Also write a minimal `/etc/hosts`.
+4. **DNS source order.** Use `$PREFIX/etc/resolv.conf`, then `getprop net.dns1` and `net.dns2`, then the fallback in item 12. Also write a minimal `/etc/hosts`.
 5. **Default bind set.** `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random` if present, the Termux pts used for stdio, `/proc`, and a minimal `/sys`. No full `/dev` bind. User `-v` binds are added to this list.
 6. **Per-container writable copy.** Each container gets its own copy of the image tree under the private store (plan 4.2). `oci-core` creates that copy and writes the DNS files into it. `RuntimeSpec.rootfs` and `RuntimeSpec.meta_db` point at the container copy. The shared `images/sha256/<manifest-hex>/{rootfs,meta}` stays unchanged. This supersedes the ADR 002 Consequences sentence that suggested pointing `RuntimeSpec.rootfs` at the shared image rootfs.
 7. **Sidecar copy.** The container’s `meta` is an independent byte copy of the image sidecar in the same v1 format. It is never a hard link, because Phase 2 updates the sidecar at runtime.
@@ -86,6 +86,8 @@ These follow from the design sources. Implement them as written.
 9. **CLI surface.** Library-only. Overrides are Rust inputs. `graft` gains no flags in this feature; `cli-run` parses `-e`, `-w`, `-v`, and the trailing command.
 10. **`fake_root` default.** `true`, matching plan 4.4’s `proot -0` and the `apk add` exit criterion. The library input can turn it off.
 11. **`RuntimeSpec` shape.** `BindMount`, `RuntimeSpec`, and `RuntimeBackend` keep their current fields and signatures.
+12. **Fallback DNS resolver.** The default fallback is `1.1.1.1` and `8.8.8.8`, in that order. `RunOptions.fallback_dns` overrides it; otherwise the `GRAFT_DNS_FALLBACK` environment variable (comma-separated IP addresses) overrides it. The override replaces only the fallback, so the Termux and Android sources still come first. An environment variable matches the existing `GRAFT_STORE` pattern, since Graft has no config file. This answers plan Open decisions #3.
+13. **Container copy strategy.** Every file is an independent byte copy. Never hard-link a container file to the shared image. Guest writes therefore cannot reach the shared image, at the cost of one extra copy of the image on disk per container. Hard links that exist inside the image are preserved only between files of the same container copy.
 
 ## Behavior spec
 
@@ -171,7 +173,7 @@ Layout:
 - Require `ExtractResult.rootfs` to be a real directory and `ExtractResult.meta_db` to be a readable v1 sidecar. Otherwise fail before staging.
 - Return absolute paths for `rootfs`, `meta_db`, and the container directory.
 
-Copy rules (recommended independent copy; see Open decisions):
+Copy rules:
 
 | Source node | Container copy |
 |-------------|----------------|
@@ -187,7 +189,7 @@ Copy rules (recommended independent copy; see Open decisions):
 - If a source file or directory cannot be read by the current user, fail preparation with a container error naming that guest path.
 - Cleanup of a failed or removed container must restore owner read, write, and execute on directories before deleting them, and must not follow symlinks.
 
-**Why not hard-link cloning by default.** Plan 4.2 allows hard-link cloning after a probe. A hard link shares the inode, so any in-place guest write, truncate, or `chmod` in the container would also change the shared image and every later container made from it. Replacing only `resolv.conf` and `hosts` protects those two files and nothing else. An independent copy costs disk space and copy time and keeps the image pristine.
+**Why hard-link cloning is excluded.** Plan 4.2 allows hard-link cloning after a probe. A hard link shares the inode, so any in-place guest write, truncate, or `chmod` in the container would also change the shared image and every later container made from it. Replacing only `resolv.conf` and `hosts` protects those two files and nothing else. An independent copy costs disk space and copy time and keeps the image pristine.
 
 **ADR 002 tension.** ADR 002’s Consequences says `cli-run` can point `RuntimeSpec.rootfs` at `images/sha256/<manifest-hex>/rootfs` and `meta_db` at `.../meta`. That sentence described the extract outputs before a container copy existed. Plan 4.2 requires a writable copy per container, and this feature writes DNS files into the rootfs. The shared tree is therefore the source of the copy. The `docs` task records this in ADR 003 and amends that one sentence in ADR 002 to point there.
 
@@ -206,7 +208,7 @@ Nameserver selection uses the first source that yields at least one valid addres
 
 1. **Termux file.** If `PREFIX` is set and non-empty, read `$PREFIX/etc/resolv.conf`. Take `nameserver <ip>` lines. Keep `search`, `domain`, and `options` lines from that file. Drop comments and other lines. A missing or unreadable file, or one with no valid nameserver, falls through.
 2. **Android properties.** Read `net.dns1` and `net.dns2` with `getprop`. Prefer `/system/bin/getprop` when it exists, otherwise `getprop` on `PATH`. A missing binary, non-zero exit, or empty output counts as no value.
-3. **Fallback.** The fallback list from Open decisions #1.
+3. **Fallback.** Use `RunOptions.fallback_dns` if set, else `GRAFT_DNS_FALLBACK` if set, else `1.1.1.1` and `8.8.8.8`. An override that contains an invalid address, or yields no addresses, is a config error.
 
 Address rules:
 
@@ -360,7 +362,7 @@ Host tests (`cargo test -p oci-core` and `cargo test --workspace`) must cover at
 11. **Reload after restart:** `load_image_config` reads the config from the stored manifest alone. A missing config blob fails.
 12. **Termux DNS:** a fixture Termux `resolv.conf` with `nameserver 192.0.2.1` and `search example.test`, plus Android values, writes only `192.0.2.1` and the `search` line.
 13. **Android DNS:** with no Termux file and Android values `192.0.2.2`, `""`, the file contains only `nameserver 192.0.2.2`.
-14. **Fallback DNS:** with neither source, the file contains the fallback addresses in order. An explicit override replaces them. An invalid override fails.
+14. **Fallback DNS:** with neither source, the file contains `nameserver 1.1.1.1` then `nameserver 8.8.8.8`. `GRAFT_DNS_FALLBACK` replaces them, and `RunOptions.fallback_dns` wins over `GRAFT_DNS_FALLBACK`. An invalid override fails.
 15. **hosts:** `etc/hosts` in the copy has the two specified lines.
 16. **Symlinked resolv.conf:** an image whose `etc/resolv.conf` is an absolute symlink to a file outside the store produces a regular `etc/resolv.conf` in the copy, and the outside file is unchanged.
 17. **Escaping etc:** an image whose `etc` is an absolute symlink outside the store fails with `Containment`, writes nothing outside, and leaves no container or temp directory.
@@ -436,14 +438,7 @@ Current state (do not pretend stubs work):
 
 ## Open decisions
 
-These need a user choice before implementation. The behavior spec uses the recommended default.
-
-1. **Fallback DNS resolver.** Plan Open decisions #3 calls this a product choice.
-   - **Recommended:** `1.1.1.1` and `8.8.8.8`. Override with `RunOptions.fallback_dns`, else the `GRAFT_DNS_FALLBACK` environment variable (comma-separated IP addresses). The override replaces only the fallback; Termux and Android sources still come first. An environment variable matches the existing `GRAFT_STORE` pattern, since Graft has no config file.
-   - **Alternative:** no built-in public resolver. Preparation fails when no source is available unless the user sets an override. This avoids sending guest DNS to a third party by default, at the cost of a setup step on devices without Termux `resolv-conf`.
-2. **Container copy strategy.** Plan 4.2 permits hard-link cloning after a probe but does not require it.
-   - **Recommended:** independent byte copy of every file. Guest writes cannot reach the shared image. Costs one extra copy of the image on disk per container.
-   - **Alternative:** hard-link clone regular files after a probe in `<store>/tmp/`, falling back to copying. `resolv.conf`, `hosts`, and the sidecar are still replaced with new files. This saves space and time, but in-place guest writes and `chmod` on other files change the shared image. If chosen, acceptance test 20 covers only the replaced files and the sidecar.
+None. The fallback DNS resolver and the container copy strategy are locked as items 12 and 13 in **Locked decisions**.
 
 ---
 
@@ -476,4 +471,4 @@ These need a user choice before implementation. The behavior spec uses the recom
 - Each container gets its own `<store>/containers/<id>/{rootfs,meta}`. Write `resolv.conf` and `hosts` there with symlink-safe replacement, and leave the shared image tree untouched.
 - `oci-core` returns `PreparedContainer`; `graft` maps it onto the unchanged `RuntimeSpec` with `fake_root` defaulting to `true`. No new CLI flags.
 - `oci` #26 and `cli` #29 implement; `runtime` #27 and `backend` #28 are no-ops; `verify` #30 runs the host acceptance tests; `docs` #31 adds ADR 003 and corrects ADR 002’s rootfs sentence.
-- Confirm the fallback DNS resolver and the container copy strategy in **Open decisions** before `oci` starts.
+- Use `1.1.1.1` and `8.8.8.8` as the overridable fallback DNS, and copy every container file independently. No open decisions remain.
