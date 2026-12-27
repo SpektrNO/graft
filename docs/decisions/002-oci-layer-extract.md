@@ -39,6 +39,6 @@
 
 ## Consequences
 
-`cli-run` can point `RuntimeSpec.rootfs` at `images/sha256/<manifest-hex>/rootfs` and `meta_db` at `.../meta`. Phase 2 fake-root must read sidecar v1 as specified above. Runtime bind matching and guest `ELOOP` policy stay later `vfs_policy` work.
+`images/sha256/<manifest-hex>/{rootfs,meta}` is the shared source for each container’s own copy, and `RuntimeSpec.rootfs` and `meta_db` point at that copy (see [003-oci-runtime-spec.md](003-oci-runtime-spec.md)). Phase 2 fake-root must read sidecar v1 as specified above. Runtime bind matching and guest `ELOOP` policy stay later `vfs_policy` work.
 
 Graft remains a compatibility shim. Contained extract stops a tar from writing beside the rootfs during unpack. It does not isolate a running guest.

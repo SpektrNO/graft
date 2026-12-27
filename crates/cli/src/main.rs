@@ -1,11 +1,13 @@
 //! Graft CLI stub. The OCI runner is not implemented.
 
+mod spec;
+
 use std::env;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let mut i= 0;
+    let mut i = 0;
     let mut backend = "proot";
     while i < args.len() {
         match args[i].as_str() {

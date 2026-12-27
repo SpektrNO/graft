@@ -1,6 +1,6 @@
 # Learning Graft
 
-These notes teach the Rust, Linux, and operating-system ideas behind Graft. Graft is a userspace OCI runner for unrooted Android (Termux, aarch64). `oci-core` can pull `linux/arm64` images into a blob store and unpack gzip or zstd layers. Run and the native backend are still stubs.
+These notes teach the Rust, Linux, and operating-system ideas behind Graft. Graft is a userspace OCI runner for unrooted Android (Termux, aarch64). `oci-core` can pull `linux/arm64` images into a blob store, unpack gzip or zstd layers, and prepare a per-container copy with merged image config. Run and the native backend are still stubs.
 
 Use the documents in the order below. Each one explains one feature in plain language, shows a short example you can run, and ends with exercises and a check.
 
@@ -50,7 +50,7 @@ Start with the workspace, then Phase 1 (pull and run with `proot`), then Phase 2
 
 | Crate | Role | Status on `main` |
 | --- | --- | --- |
-| `oci-core` | Registry, store, extract, image config, `vfs_policy` | Pull, store, and extract-time path policy are implemented; image config remains a stub |
+| `oci-core` | Registry, store, extract, image config, `vfs_policy` | Pull, store, extract-time path policy, image config merge, and container preparation are implemented |
 | `runtime-api` | `RuntimeSpec`, `BindMount`, `RuntimeBackend` | Types and trait are present; nothing executes them |
 | `backend-proot` | Phase 1 backend | `exec` returns a stub error |
 | `backend-ptrace` | Phase 2 backend | `exec` returns a stub error; `sys`, `mem`, `scratch`, `elf`, `tracer`, `seccomp`, `procfs`, and `syscalls` are empty modules |

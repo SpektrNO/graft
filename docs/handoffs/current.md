@@ -1,11 +1,11 @@
 # Handoff: Merge image config into a runtime spec with guest DNS files and default binds
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-27  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** complete
 
-The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `crates/oci-core/src/config.rs` is still a stub. `runtime-api` defines `BindMount`, `RuntimeSpec`, and `RuntimeBackend`, and nothing fills or runs a spec yet.
+The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `crates/oci-core/src/config.rs` and `container.rs` now merge image config and prepare containers. `runtime-api` defines `BindMount`, `RuntimeSpec`, and `RuntimeBackend`, and no backend runs a spec yet.
 
 All decisions for this feature are in **Locked decisions**. The user accepted the fallback DNS resolver and the container copy strategy on 2026-12-27, so no open decisions remain.
 
@@ -15,7 +15,7 @@ All decisions for this feature are in **Locked decisions**. The user accepted th
 |-------|-------|
 | Feature id | `oci-runtime-spec` |
 | Parent issue | #24 — https://github.com/SpektrNO/graft/issues/24 |
-| Open tasks | `spec` (#25, remains open), `oci` (#26), `runtime` (#27), `backend` (#28), `cli` (#29), `verify` (#30), `docs` (#31) |
+| Open tasks | Implementation complete. `spec` (#25), `oci` (#26), `runtime` (#27), `backend` (#28), `cli` (#29), `verify` (#30), and `docs` (#31) remain open because this environment’s GitHub token cannot write to issues (`Resource not accessible by integration`). Close #25–#31 when a writer token is available. Parent #24 stays open until the PR merges. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -444,24 +444,29 @@ None. The fallback DNS resolver and the container copy strategy are locked as it
 
 ## Implementation result
 
-*(Developer agent fills this section.)*
-
 ### Changes
 
--
+- `oci_core::config` loads the image config through the stored manifest’s `config.digest` and merges argv, env, and cwd with `RunOptions`. `parse_bind` checks `host:guest` syntax.
+- `oci_core::container` implements `prepare_container`, `remove_container`, and `HostContext`. Each call stages an independent copy under `<store>/tmp/`, writes `etc/resolv.conf` and `etc/hosts`, creates a missing cwd, updates the sidecar, and renames the result to `<store>/containers/<id>/`.
+- `Store` gained `containers_dir()` and `container_dir(id)`. `Error` gained `Config` and `Container`. The sidecar writer is crate-visible, and `vfs_policy` has a crate-private helper that finds the missing components of an absent directory with the same symlink rules.
+- `crates/cli/src/spec.rs` maps `PreparedContainer` onto `RuntimeSpec`. `main` behavior is unchanged. `runtime-api` and both backends were not changed.
+- README, ADR 003, the ADR 002 Consequences sentence, and `docs/learn/image-config-and-runtime-spec.md` describe the feature.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] How tested: `cargo fmt --all -- --check`; `cargo test -p oci-core` (67 passed, 30 of them in `tests/config.rs`); `cargo build --workspace`; `cargo test --workspace` (68 passed); `cargo tree -p oci-core` and `cargo tree -p runtime-api` show no dependency between them; `cargo run -p graft -- --help` and `cargo run -p graft -- run alpine:latest sh` behave as before; `cargo clippy --workspace --all-targets` reports only pre-existing warnings. Acceptance criteria 1–27 and 29 are host tests in `tests/config.rs`, 28 is the `graft` unit test, and 30 is the workspace build, test, and CLI run.
+- [x] What remains manual: reading a real `$PREFIX/etc/resolv.conf`, `getprop net.dns1`/`net.dns2`, and the stdio pts on a phone during the Phase 1 device exit.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None in behavior. Clarifications: the selected fallback DNS override is validated even when Termux or Android supplies nameservers; stdio pts binds skip the presence check because `device_root` does not apply to them; directory modes are applied after the whole tree is copied so internal hard links can be recreated.
+- `cargo fmt` also corrected a pre-existing missing space in `crates/cli/src/main.rs`.
 
 ### Follow-ups
 
--
+- `proot-backend` runs the resulting `RuntimeSpec` and must pass exactly `env` to the guest.
+- `cli-run` parses flags into `RunOptions`, calls `prepare_container` and `to_runtime_spec`, and removes containers.
+- Close task issues #25–#31 with a writer token.
 
 ---
 

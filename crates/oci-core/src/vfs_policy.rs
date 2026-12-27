@@ -108,6 +108,53 @@ pub fn resolve_dir(
     }
 }
 
+/// Split a directory path that [`resolve_dir`] reported absent into the
+/// resolved components of its deepest existing ancestor and the components
+/// still missing below it. Uses the same symlink rules as [`resolve_dir`].
+pub(crate) fn missing_dir_components(
+    root: &Path,
+    components: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    ensure_root_dir(root)?;
+    let original = guest_path(components);
+    let mut pending: VecDeque<String> = components.iter().cloned().collect();
+    let mut current: Vec<String> = Vec::new();
+    let mut follows = 0usize;
+
+    while let Some(part) = pending.pop_front() {
+        current.push(part);
+        let path = host_path(root, &current);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut missing: Vec<String> = current.pop().into_iter().collect();
+                missing.extend(pending);
+                return Ok((current, missing));
+            }
+            Err(e) => return Err(e.into()),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                follows += 1;
+                if follows > MAX_SYMLINK_FOLLOWS {
+                    return Err(Error::containment(
+                        original,
+                        "too many symlink follows while resolving parents",
+                    ));
+                }
+                let target = fs::read_link(&path)?;
+                current.pop();
+                prepend_relative_target(&original, &mut current, &target, &mut pending)?;
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(Error::containment(
+                    original,
+                    "parent path is not a directory",
+                ))
+            }
+        }
+    }
+    Ok((current, Vec::new()))
+}
+
 fn ensure_root_dir(root: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(root).map_err(|e| {
         Error::containment(root.display().to_string(), format!("destination root: {e}"))

@@ -27,7 +27,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 |----|---------|--------|------|
 | `oci-registry-pull` | Pull OCI / Docker Hub images for `linux/arm64`, including bearer challenge and digest check | ✅ | `docs/decisions/001-oci-registry-pull.md` |
 | `oci-layer-extract` | Unpack gzip and zstd layers with contained paths, whiteouts, and sidecar metadata | ✅ | `docs/decisions/002-oci-layer-extract.md` |
-| `oci-runtime-spec` | Merge image config with CLI flags; write guest `resolv.conf` and `hosts`; default binds | ⬜ | `README.md` |
+| `oci-runtime-spec` | Merge image config with CLI flags; write guest `resolv.conf` and `hosts`; default binds | ✅ | `docs/decisions/003-oci-runtime-spec.md` |
 | `proot-backend` | Run a prepared rootfs with Termux `proot` (`-0`, `-r`, `-w`, binds) and a cleaned environment | ⬜ | `README.md` |
 | `cli-run` | `graft run` entrypoint: pull if needed, prepare rootfs, exec via the selected backend | ⬜ | `README.md` |
 
@@ -73,7 +73,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | **P2b** | `ptrace-loader-exec` → `ptrace-vfs` → `ptrace-fake-root` → `ptrace-threads` → `ptrace-unix-sockets` | Native backend after the probe slice |
 | **Ops** | `ops-android-build` with P1; `ops-device-matrix` with `ptrace-device-probe` | Phone builds and recorded probe output |
 
-**Next to implement:** `oci-runtime-spec`.
+**Next to implement:** `proot-backend`.
 
 ---
 
