@@ -15,7 +15,7 @@ Agents load the parent issue + ordered sub-tasks via `./scripts/load-feature-iss
 
 Shipped features: [feature-completed.md](./feature-completed.md) (updated when a feature finishes the pipeline).
 
-This scaffold does not implement the runner. Rows below are the planned slices from the Graft design: Phase 1 pull and run on Termux `proot`, then Phase 2 native ptrace. Spec text for now is [README.md](../README.md) until a feature handoff exists.
+Rows below are the slices from the Graft design: Phase 1 pull and run on Termux `proot`, then Phase 2 native ptrace. Spec text for now is [README.md](../README.md) until a feature handoff exists.
 
 Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Compose, no CNI, aarch64 / `linux/arm64` only, not a security sandbox.
 
@@ -29,7 +29,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | `oci-layer-extract` | Unpack gzip and zstd layers with contained paths, whiteouts, and sidecar metadata | ✅ | `docs/decisions/002-oci-layer-extract.md` |
 | `oci-runtime-spec` | Merge image config with CLI flags; write guest `resolv.conf` and `hosts`; default binds | ✅ | `docs/decisions/003-oci-runtime-spec.md` |
 | `proot-backend` | Run a prepared rootfs with Termux `proot` (`-0`, `-r`, `-w`, binds) and a cleaned environment | ✅ | `docs/decisions/004-proot-backend.md` |
-| `cli-run` | `graft run` entrypoint: pull if needed, prepare rootfs, exec via the selected backend | ⬜ | `README.md` |
+| `cli-run` | `graft run` entrypoint: pull if needed, prepare rootfs, exec via the selected backend | ✅ | `docs/decisions/005-cli-run.md` |
 
 **Phase 1 exit:** pull `alpine:latest` for `linux/arm64`, run `sh`, `apk add`, resolve a name, complete a TLS fetch, and read back a file from a `-v` bind, on an unrooted device.
 
@@ -73,7 +73,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | **P2b** | `ptrace-loader-exec` → `ptrace-vfs` → `ptrace-fake-root` → `ptrace-threads` → `ptrace-unix-sockets` | Native backend after the probe slice |
 | **Ops** | `ops-android-build` with P1; `ops-device-matrix` with `ptrace-device-probe` | Phone builds and recorded probe output |
 
-**Next to implement:** `cli-run`.
+**Next to implement:** `ptrace-device-probe`, after the Phase 1 exit passes on a device.
 
 ---
 

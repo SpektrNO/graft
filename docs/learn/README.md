@@ -1,6 +1,6 @@
 # Learning Graft
 
-These notes teach the Rust, Linux, and operating-system ideas behind Graft. Graft is a userspace OCI runner for unrooted Android (Termux, aarch64). `oci-core` can pull `linux/arm64` images into a blob store, unpack gzip or zstd layers, and prepare a per-container copy with merged image config. `backend-proot` can run that container with Termux `proot`. `graft run` and the native backend are still stubs.
+These notes teach the Rust, Linux, and operating-system ideas behind Graft. Graft is a userspace OCI runner for unrooted Android (Termux, aarch64). `oci-core` can pull `linux/arm64` images into a blob store, unpack gzip or zstd layers, and prepare a per-container copy with merged image config. `backend-proot` can run that container with Termux `proot`. `graft run` connects those steps into one command. The native backend is still a stub.
 
 Use the documents in the order below. Each one explains one feature in plain language, shows a short example you can run, and ends with exercises and a check.
 
@@ -46,15 +46,15 @@ Start with the workspace, then Phase 1 (pull and run with `proot`), then Phase 2
 16. [Graft CLI and runtime backend](graft-cli-and-runtime-backend.md) — argument parsing, `RuntimeBackend`, and exit status.
 17. [Android host and device probe](android-host-and-device-probe.md) — bionic, Termux, page size, and `selftest --probe`.
 
-## What the scaffold already contains
+## What the workspace contains
 
 | Crate | Role | Status on `main` |
 | --- | --- | --- |
 | `oci-core` | Registry, store, extract, image config, `vfs_policy` | Pull, store, extract-time path policy, image config merge, and container preparation are implemented |
 | `runtime-api` | `RuntimeSpec`, `BindMount`, `RuntimeBackend` | Types and trait are present; `backend-proot` executes them |
-| `backend-proot` | Phase 1 backend | `exec` runs a `RuntimeSpec` with Termux `proot`; the CLI does not call it yet |
+| `backend-proot` | Phase 1 backend | `exec` runs a `RuntimeSpec` with Termux `proot`; `graft run` calls it |
 | `backend-ptrace` | Phase 2 backend | `exec` returns a stub error; `sys`, `mem`, `scratch`, `elf`, `tracer`, `seccomp`, `procfs`, and `syscalls` are empty modules |
-| `graft` (`crates/cli`) | Command-line entry | Prints that the runner is not implemented |
+| `graft` (`crates/cli`) | Command-line entry | `graft run` pulls if needed, prepares a container, runs it with `proot`, and returns the guest’s status |
 
 Backlog ids in the repository (`oci-registry-pull`, `ptrace-device-probe`, and the rest) match these lessons. Planned work is listed in [../feature-backlog.md](../feature-backlog.md).
 
@@ -62,4 +62,4 @@ Backlog ids in the repository (`oci-registry-pull`, `ptrace-device-probe`, and t
 
 A Linux shell, `python3`, and `rustc` / `cargo` are enough for the host examples. Optional: `curl`, `sha256sum`, `tar`, `readelf`, `strace`, and a C compiler.
 
-Do not install Graft features from these notes. They are for learning the ideas the stubs will eventually implement.
+Do not install Graft features from these notes. They are for learning the ideas behind Graft’s features.

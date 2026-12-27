@@ -8,7 +8,7 @@ The behavior of `proot` was checked against the Termux `proot` fork. `proot` han
 
 ## Decision
 
-- **API.** `ProotBackend::exec` implements the unchanged `RuntimeBackend` trait. `ProotBackend::default()` reads `PREFIX`, `PATH`, `TMPDIR`, and `GRAFT_PROOT_NO_SECCOMP` on each call. Tests pass a `ProotHost` with `ProotBackend::with_host`. The `graft` CLI does not call the backend yet; `cli-run` will.
+- **API.** `ProotBackend::exec` implements the unchanged `RuntimeBackend` trait. `ProotBackend::default()` reads `PREFIX`, `PATH`, `TMPDIR`, and `GRAFT_PROOT_NO_SECCOMP` on each call. Tests pass a `ProotHost` with `ProotBackend::with_host`. This slice did not wire the `graft` CLI. `cli-run` later did; see [ADR 005](005-cli-run.md).
 - **Invocation.** `proot --kill-on-exit --link2symlink [-0] -r <rootfs> -w <cwd> (-b <host>:<guest>)* <env> -i -- (KEY=VALUE)* <argv...>`. `-0` is present only when `fake_root` is true. `--kill-on-exit` makes `exec` return when the main guest command ends and report that command’s status. `--link2symlink` lets the guest create hard links on Android. `meta_db` is ignored because `proot` has no sidecar support.
 - **Validation.** Empty argv, NUL bytes, an `argv[0]` containing `=` or equal to `-`, relative or missing host paths, a relative cwd, invalid env keys, and bind paths that contain `:` are errors. A bind guest may not normalize to `/` or end in `!`. Paths are passed through unchanged.
 - **Finding `proot`.** `$PREFIX/bin/proot`, then the first executable `proot` on `PATH`. `ProotHost.proot_override` exists for tests.
@@ -44,4 +44,4 @@ Signal forwarding has limits. A `kill` aimed at Graft’s whole process group re
 
 If Graft is killed by `SIGKILL` or by a fatal signal it does not forward, `proot` and the guest keep running. Killing `proot` itself does end the guest through `PTRACE_O_EXITKILL`. Tying `proot`’s lifetime to Graft would need `pre_exec`, which this backend does not use.
 
-`cli-run` will call `ProotBackend::default().exec(&spec)` and exit with the returned status. Graft remains a compatibility shim. `proot` translates paths and does not isolate the guest.
+`graft run` calls `ProotBackend::default().exec(&spec)` and exits with the returned status ([ADR 005](005-cli-run.md)). Graft remains a compatibility shim. `proot` translates paths and does not isolate the guest.

@@ -6,7 +6,7 @@
 
 ## Decision
 
-- Preparation is a library API in `oci-core`: `oci_core::prepare_container(store, &extract_result, &run_options, &host_context)`. It reloads `config.digest` from the stored manifest blob, so it works after a restart and never contacts the registry. The `graft` CLI gains no flags; `cli-run` will parse `-e`, `-w`, `-v`, and the trailing command into `RunOptions`.
+- Preparation is a library API in `oci-core`: `oci_core::prepare_container(store, &extract_result, &run_options, &host_context)`. It reloads `config.digest` from the stored manifest blob, so it works after a restart and never contacts the registry. This slice added no CLI flags. `cli-run` later added `-e`, `-w`, `-v`, and the trailing command, which fill `RunOptions`; see [ADR 005](005-cli-run.md).
 - **argv.** Image `Entrypoint` followed by the user command when one is given, otherwise image `Entrypoint` followed by image `Cmd`. An empty user command counts as none. Arguments are kept verbatim and `argv[0]` is not resolved through `PATH`.
 - **env.** Image `Env`, then user `KEY=VALUE` overrides in order. A repeated key keeps its first position and takes the latest value. Missing `PATH` and `HOME` get defaults. The host environment is never inherited; values the image or user set explicitly, including `LD_LIBRARY_PATH`, are kept.
 - **cwd.** The override wins over image `WorkingDir`, else `/`. It is a lexically normalized absolute guest path. A missing cwd directory is created in the container copy unless it lies under a bind.
@@ -30,9 +30,9 @@
 
 ## Consequences
 
-Each container costs one extra copy of the image on disk and the time to copy it. `cli-run` decides when to prepare and remove containers, for example with `--rm`.
+Each container costs one extra copy of the image on disk and the time to copy it. `graft run` prepares one container per run and always removes it afterward ([ADR 005](005-cli-run.md)).
 
-`proot-backend` consumes the resulting `RuntimeSpec` and must pass exactly `env` to the guest without adding the host environment back. If the guest should see the host `TERM`, `cli-run` passes it as an override.
+`proot-backend` consumes the resulting `RuntimeSpec` and must pass exactly `env` to the guest without adding the host environment back. `graft run` passes the host `TERM` as an override ([ADR 005](005-cli-run.md)).
 
 An image whose `etc` is an absolute symlink fails preparation with a containment error, consistent with ADR 002. A cwd reached through an absolute or escaping symlink is passed through for the backend to resolve.
 

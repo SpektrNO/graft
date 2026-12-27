@@ -63,6 +63,64 @@ pub fn pull(reference: &str, options: &PullOptions) -> Result<PullResult> {
     client.pull(&store)
 }
 
+/// Pull one image reference and record which manifest it resolved to.
+///
+/// A failed pull leaves any earlier mapping unchanged.
+pub fn pull_and_record(reference: &str, options: &PullOptions) -> Result<PullResult> {
+    let pulled = pull(reference, options)?;
+    let image = ImageRef::parse(reference)?;
+    let store = Store::open(&options.store_root)?;
+    store.write_ref(&ref_key(&image), &pulled.manifest_digest)?;
+    Ok(pulled)
+}
+
+/// Look up the image last recorded for `reference` without network access.
+///
+/// Returns `None` unless the mapping and every blob it names are stored.
+pub fn cached_image(store: &Store, reference: &str) -> Result<Option<PullResult>> {
+    let image = ImageRef::parse(reference)?;
+    Ok(read_recorded(store, &ref_key(&image)))
+}
+
+fn ref_key(image: &ImageRef) -> Digest {
+    let text = format!(
+        "{}\n{}\n{}",
+        image.registry, image.repository, image.reference
+    );
+    Digest::hash_bytes(text.as_bytes())
+}
+
+fn read_recorded(store: &Store, key: &Digest) -> Option<PullResult> {
+    let mapping = std::fs::read_to_string(store.ref_path(key)).ok()?;
+    let manifest_digest = Digest::parse(mapping.trim()).ok()?;
+    let body = std::fs::read(store.blob_path(&manifest_digest)).ok()?;
+    let manifest: ImageManifest = serde_json::from_slice(&body).ok()?;
+    if manifest.layers.is_empty() {
+        return None;
+    }
+    let config_digest = Digest::parse(&manifest.config.digest).ok()?;
+    if !store.contains(&config_digest) {
+        return None;
+    }
+    let mut layers = Vec::with_capacity(manifest.layers.len());
+    for layer in manifest.layers {
+        let digest = Digest::parse(&layer.digest).ok()?;
+        if !store.contains(&digest) {
+            return None;
+        }
+        layers.push(LayerDescriptor {
+            digest,
+            media_type: layer.media_type,
+            size: layer.size,
+        });
+    }
+    Some(PullResult {
+        manifest_digest,
+        config_digest,
+        layers,
+    })
+}
+
 struct RegistryClient {
     image: ImageRef,
     base_url: String,

@@ -10,10 +10,10 @@ On `main`:
 
 - `crates/oci-core/src/config.rs` loads the stored image config and merges it with run overrides.
 - `crates/oci-core/src/container.rs` copies the image into a per-container directory, writes the guest DNS files, and builds the bind list.
-- `crates/cli/src/spec.rs` maps the result onto `runtime_api::RuntimeSpec`. The `graft` binary does not call it yet.
+- `crates/cli/src/spec.rs` maps the result onto `runtime_api::RuntimeSpec`. `graft run` calls it before starting the backend.
 - `crates/runtime-api/src/lib.rs` defines `BindMount`, `RuntimeSpec`, and `RuntimeBackend`. `backend-proot` runs a spec.
 
-Plan sections: 3 (the struct), 4.3 (runtime spec), and 2 (guest DNS and default binds). Backlog ids: `oci-runtime-spec`, and later `cli-run` / `cli-backend-select`. Locked choices: [docs/decisions/003-oci-runtime-spec.md](../decisions/003-oci-runtime-spec.md).
+Plan sections: 3 (the struct), 4.3 (runtime spec), and 2 (guest DNS and default binds). Backlog ids: `oci-runtime-spec`, `cli-run`, and later `cli-backend-select`. Locked choices: [docs/decisions/003-oci-runtime-spec.md](../decisions/003-oci-runtime-spec.md).
 
 ## Where it lives
 
@@ -24,7 +24,7 @@ Plan sections: 3 (the struct), 4.3 (runtime spec), and 2 (guest DNS and default 
 | Spec types | `runtime-api` (types present) |
 | Mapping | `graft`, `to_runtime_spec` in `crates/cli/src/spec.rs` |
 | Plan | Sections 2, 3, and 4.3 |
-| Status | Implemented as a library API. CLI flags and execution come later. |
+| Status | Implemented. `graft run` parses `-e`, `-w`, `-v`, and the trailing command and runs the prepared container with `proot`. |
 | Host tests | `crates/oci-core/tests/config.rs` and the unit test in `crates/cli/src/spec.rs` |
 
 ## Concepts
@@ -83,7 +83,7 @@ pub struct RuntimeSpec {
 
 `oci-core` returns its own `PreparedContainer` with the same fields plus `id`, `dir`, and `manifest_digest`. The CLI copies them across in `to_runtime_spec`. That keeps `oci-core` and `runtime-api` independent of each other.
 
-The scaffold trait returns `Result<i32, String>`. The plan’s sketch uses `anyhow::Result<i32>`. The CLI is the place for `anyhow`; libraries use `thiserror`. The trait’s job is the same either way: run this spec, return the guest exit code.
+The trait returns `Result<i32, String>`. The plan’s sketch uses `anyhow::Result<i32>`. The CLI is the place for `anyhow`; libraries use `thiserror`. The trait’s job is the same either way: run this spec, return the guest exit code.
 
 ### One copy per container
 

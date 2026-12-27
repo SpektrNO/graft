@@ -6,7 +6,7 @@
 
 ## Decision
 
-- Extract is a library API in `oci-core`: `oci_core::extract(store, manifest_digest, layers)`. Callers may reload `layers[]` from the stored manifest blob with `layers_from_manifest`. The `graft` CLI stays a scaffold; there is no `graft extract`.
+- Extract is a library API in `oci-core`: `oci_core::extract(store, manifest_digest, layers)`. Callers may reload `layers[]` from the stored manifest blob with `layers_from_manifest`. This slice left the `graft` CLI a scaffold. `graft run` now calls `extract` ([ADR 005](005-cli-run.md)); there is no `graft extract`.
 - One unpacked tree per resolved **manifest** digest:
   ```text
   <store>/images/sha256/<manifest-hex>/

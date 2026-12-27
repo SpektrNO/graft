@@ -6,7 +6,7 @@ Graft is one Git repository and several Rust crates. The CLI is the only binary.
 
 A **workspace** is Cargo’s way to build those crates together. One `Cargo.lock` pins every dependency. `cargo test --workspace` checks every member.
 
-On `main`, the workspace exists and the crates are stubs. The boundary rule is already written down: `oci-core` stays free of ptrace so a Linux host can unit-test pull, extract, and path policy. Anything that talks to a traced process belongs in `backend-ptrace` and is tested on the phone.
+On `main`, the Phase 1 crates and `graft run` are implemented, and `backend-ptrace` is still a stub. The boundary rule is already written down: `oci-core` stays free of ptrace so a Linux host can unit-test pull, extract, and path policy. Anything that talks to a traced process belongs in `backend-ptrace` and is tested on the phone.
 
 ## Where it lives
 
@@ -15,7 +15,7 @@ On `main`, the workspace exists and the crates are stubs. The boundary rule is a
 | Design plan | Section 3, Workspace; Section 5, Crates |
 | Repository | root `Cargo.toml`, `crates/oci-core`, `crates/runtime-api`, `crates/backend-proot`, `crates/backend-ptrace`, `crates/cli` |
 | Backlog | The whole feature list is implemented inside these crates |
-| Status | Scaffold. Libraries compile. `graft` prints that the runner is not implemented. |
+| Status | `oci-core`, `runtime-api`, `backend-proot`, and `graft run` are implemented. `backend-ptrace` is a stub. |
 
 ## Concepts
 
@@ -48,7 +48,7 @@ graft (cli)
   └── backend-ptrace → runtime-api
 ```
 
-`oci-core` does not depend on a backend. A backend does not depend on the CLI. `oci-core` does not depend on `runtime-api` in the scaffold; the CLI is what joins “unpacked image” to “a spec the backend can run.”
+`oci-core` does not depend on a backend. A backend does not depend on the CLI. `oci-core` does not depend on `runtime-api`; the CLI is what joins “unpacked image” to “a spec the backend can run.”
 
 ### Workspace inheritance
 
@@ -68,8 +68,8 @@ cargo tree -p backend-ptrace
 What you should see:
 
 - The five package names: `backend-proot`, `backend-ptrace`, `graft`, `oci-core`, `runtime-api`.
-- `--help` succeeds and says the binary is a scaffold.
-- Any other invocation of `graft` exits with status 1.
+- `--help` succeeds and prints the `graft run` usage.
+- An unknown invocation of `graft` exits with status 125.
 - `backend-ptrace` depends on `runtime-api` and on nothing else inside the workspace.
 
 A tiny workspace of your own, separate from Graft:
@@ -117,11 +117,11 @@ Open `crates/oci-core/src/lib.rs` and `crates/backend-ptrace/src/lib.rs` on `mai
 
 **Check.** `oci-core` declares `config`, `extract`, `registry`, `store`, and `vfs_policy`. `backend-ptrace` declares `elf`, `mem`, `procfs`, `scratch`, `seccomp`, `sys`, `syscalls`, and `tracer`. Only `sys` is the intended unsafe module.
 
-### 3. Prove the CLI does not run a container yet
+### 3. See where backend selection happens
 
-Run `cargo run -p graft -- run alpine`. Record the exit status with `echo $?`.
+Run `cargo run -p graft -- --backend native run alpine`. Record the exit status with `echo $?`. Which crate rejects this request?
 
-**Check.** The process prints that the runner is not implemented and `$?` is `1`. `--help` is the success path and exits `0`.
+**Check.** The process prints `graft: the native backend is not available yet` and a usage hint on stderr, and `$?` is `125`. `crates/cli` rejects the request while parsing arguments, before it looks for `proot` or opens the store, so the result is the same on a host and on a phone. `--help` is the success path and exits `0`.
 
 ### 4. Add a host-only unit test to the practice workspace
 
@@ -135,6 +135,6 @@ Suppose someone adds `oci-core` as a dependency of `backend-ptrace` and calls `e
 
 **Check.** A reasonable answer: extract tests would no longer be separable from the ptrace crate, or a host `cargo test -p oci-core` would stop being the place that proves layer unpacking. The plan keeps extract in `oci-core` and has the CLI prepare the rootfs before any backend runs.
 
-## What “done” will look like later
+## As more features land
 
-When features land, the boundaries stay the same. `oci-core` grows real registry, store, extract, config, and path-policy code. Backends implement `RuntimeBackend`. The CLI grows `graft run`. Until then, treat every module comment that says “Stub” as the current behavior.
+The boundaries stay the same as features land. `oci-core` holds the registry, store, extract, config, and path-policy code. Backends implement `RuntimeBackend`. The CLI provides `graft run`. Treat every module comment that still says “Stub” as the current behavior of that module.

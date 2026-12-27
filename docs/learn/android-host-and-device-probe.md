@@ -6,7 +6,7 @@ Graft’s supported host is not a generic Linux desktop. It is an unrooted aarch
 
 Before the native backend is trusted, a **device probe** records what this phone actually allows: tracing a child, reading registers, cancelling a syscall, reading tracee memory, reading the child’s `/proc`, and observing `SIGSYS`.
 
-This lesson ties together plan Sections 1, 2, and 7, Decision 1, and Phase 2 milestone 1. Backlog ids: `ptrace-device-probe`, `ops-android-build`, `ops-device-matrix`. On `main`, none of the probe or the Android cross build is implemented. The host `cargo build --workspace` only builds the stubs for the desktop target.
+This lesson ties together plan Sections 1, 2, and 7, Decision 1, and Phase 2 milestone 1. Backlog ids: `ptrace-device-probe`, `ops-android-build`, `ops-device-matrix`. On `main`, none of the probe or the Android cross build is implemented. On a desktop, `cargo build --workspace` builds for that desktop’s target.
 
 ## Where it lives
 
@@ -15,7 +15,7 @@ This lesson ties together plan Sections 1, 2, and 7, Decision 1, and Phase 2 mil
 | Plan | Decisions 1 and 7; Section 2 Target environment; Phase 2 milestone 1 |
 | Probe code | Future `selftest --probe` in the CLI / `backend-ptrace` |
 | Build | Future `aarch64-linux-android` binary, PIE, 16 KB max page size |
-| Status | Not implemented. Scaffold builds on the host only. |
+| Status | Not implemented. |
 
 ## Concepts
 
@@ -85,7 +85,7 @@ strace -e trace=none true && echo "ptrace of a child worked"
 
 Expected on this kind of host: an architecture name, page size `4096` or `16384`, and `strace` success if ptrace of children is allowed.
 
-Build the current scaffold:
+Build the workspace:
 
 ```bash
 # in a Graft checkout
@@ -93,7 +93,7 @@ cargo build --workspace
 cargo run -p graft -- --help
 ```
 
-That build is the host stub build. It is not an Android binary.
+On a desktop, that build produces a binary for the desktop’s target. It is not an Android binary.
 
 ### Needs an Android phone
 
@@ -139,11 +139,11 @@ Android mounts `/proc` with `hidepid=2`. Can the Graft tracer read `/proc/<child
 
 **Check.** Yes. Same-UID processes remain visible, and the tracer is the parent. Other apps’ `/proc` entries are not assumed readable.
 
-### 5. Scaffold status
+### 5. Current status
 
 Does `main` contain `selftest --probe` or an `aarch64-linux-android` release build?
 
-**Check.** No. `graft --help` says the binary is a scaffold. `ops-android-build` and `ptrace-device-probe` are backlog items, not shipped features.
+**Check.** No. `graft --help` lists only the `run` command. `ops-android-build` and `ptrace-device-probe` are backlog items, not shipped features.
 
 ## Scope
 

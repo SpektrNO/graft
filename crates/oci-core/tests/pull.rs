@@ -609,3 +609,174 @@ fn default_store_honors_graft_store_env() {
     assert_eq!(got, path);
     std::env::remove_var("GRAFT_STORE");
 }
+
+const APP: &str = "example.com/test/app:latest";
+
+struct TempRoot(PathBuf);
+
+impl TempRoot {
+    fn new() -> Self {
+        let root = std::path::absolute(temp_store()).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+
+    fn options(&self, server: &FakeRegistry) -> PullOptions {
+        PullOptions {
+            store_root: self.0.clone(),
+            registry_base_url: Some(server.base_url.clone()),
+        }
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn plain_registry(graph: ImageGraph) -> FakeRegistry {
+    FakeRegistry::start(ServerConfig {
+        graph,
+        require_auth: false,
+        redirect_blobs: false,
+        fail_blob_gets: false,
+        blob_override: None,
+    })
+}
+
+fn app_graph() -> ImageGraph {
+    sample_graph(
+        "application/vnd.oci.image.layer.v1.tar+gzip",
+        Some("v8"),
+        true,
+    )
+}
+
+fn mapping_path(store: &oci_core::Store, key: &str) -> PathBuf {
+    store
+        .refs_dir()
+        .join(Digest::hash_bytes(key.as_bytes()).hex())
+}
+
+#[test]
+fn recorded_pull_is_found_again() {
+    let server = plain_registry(app_graph());
+    let root = TempRoot::new();
+    let store = oci_core::Store::open(&root.0).unwrap();
+    assert_eq!(store.refs_dir(), root.0.join("refs/sha256"));
+
+    pull(&server, &root.0).unwrap();
+    assert!(!store.refs_dir().exists());
+    assert_eq!(oci_core::cached_image(&store, APP).unwrap(), None);
+
+    let pulled = oci_core::pull_and_record(APP, &root.options(&server)).unwrap();
+    let mapping = mapping_path(&store, "example.com\ntest/app\nlatest");
+    assert_eq!(
+        std::fs::read_to_string(&mapping).unwrap(),
+        format!("{}\n", pulled.manifest_digest)
+    );
+    assert!(std::fs::read_dir(store.tmp_dir()).unwrap().next().is_none());
+    for spelling in [APP, "example.com/test/app"] {
+        assert_eq!(
+            oci_core::cached_image(&store, spelling).unwrap(),
+            Some(pulled.clone())
+        );
+    }
+    assert_eq!(
+        oci_core::cached_image(&store, "example.com/test/app:other").unwrap(),
+        None
+    );
+    assert!(oci_core::cached_image(&store, "https://example.com/app").is_err());
+}
+
+#[test]
+fn docker_hub_spellings_share_a_mapping() {
+    let server = plain_registry(app_graph());
+    let root = TempRoot::new();
+    let pulled = pull(&server, &root.0).unwrap();
+    let store = oci_core::Store::open(&root.0).unwrap();
+    std::fs::create_dir_all(store.refs_dir()).unwrap();
+    std::fs::write(
+        mapping_path(&store, "registry-1.docker.io\nlibrary/alpine\nlatest"),
+        format!("{}\n", pulled.manifest_digest),
+    )
+    .unwrap();
+    for spelling in ["alpine", "alpine:latest", "docker.io/library/alpine:latest"] {
+        assert_eq!(
+            oci_core::cached_image(&store, spelling).unwrap(),
+            Some(pulled.clone())
+        );
+    }
+}
+
+#[test]
+fn incomplete_records_are_misses() {
+    let server = plain_registry(app_graph());
+    let root = TempRoot::new();
+    let pulled = oci_core::pull_and_record(APP, &root.options(&server)).unwrap();
+    let store = oci_core::Store::open(&root.0).unwrap();
+    let mapping = mapping_path(&store, "example.com\ntest/app\nlatest");
+    let cached = || oci_core::cached_image(&store, APP).unwrap();
+
+    for content in [&b"not a digest\n"[..], b"", b"\xff\xfe"] {
+        std::fs::write(&mapping, content).unwrap();
+        assert_eq!(cached(), None);
+    }
+    std::fs::remove_file(&mapping).unwrap();
+    assert_eq!(cached(), None);
+
+    let empty = br#"{"config":{"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"layers":[]}"#;
+    let empty_digest = Digest::hash_bytes(empty);
+    store.ingest_bytes(&empty_digest, empty).unwrap();
+    for manifest in [&empty_digest, &pulled.config_digest] {
+        std::fs::write(&mapping, format!("{manifest}\n")).unwrap();
+        assert_eq!(cached(), None);
+    }
+
+    std::fs::write(&mapping, format!("{}\n", pulled.manifest_digest)).unwrap();
+    for blob in [
+        &pulled.manifest_digest,
+        &pulled.config_digest,
+        &pulled.layers[0].digest,
+    ] {
+        std::fs::remove_file(store.blob_path(blob)).unwrap();
+        assert_eq!(cached(), None);
+        oci_core::pull_and_record(APP, &root.options(&server)).unwrap();
+        assert_eq!(cached(), Some(pulled.clone()));
+    }
+}
+
+#[test]
+fn failed_pull_keeps_the_earlier_mapping() {
+    let server = plain_registry(app_graph());
+    let root = TempRoot::new();
+    let pulled = oci_core::pull_and_record(APP, &root.options(&server)).unwrap();
+    let store = oci_core::Store::open(&root.0).unwrap();
+
+    let broken = plain_registry(sample_graph(
+        "application/vnd.oci.image.layer.v1.tar+gzip",
+        None,
+        false,
+    ));
+    assert!(oci_core::pull_and_record(APP, &root.options(&broken)).is_err());
+    assert_eq!(
+        oci_core::cached_image(&store, APP).unwrap(),
+        Some(pulled.clone())
+    );
+
+    let mut graph = app_graph();
+    let old = pulled.manifest_digest.as_str();
+    let mut manifest = graph.manifests.remove(&old).unwrap();
+    manifest.push(b'\n');
+    let new = Digest::hash_bytes(&manifest);
+    graph.manifests.insert(new.as_str(), manifest);
+    graph.index = String::from_utf8(graph.index)
+        .unwrap()
+        .replace(&old, &new.as_str())
+        .into_bytes();
+    let updated = plain_registry(graph);
+    let again = oci_core::pull_and_record(APP, &root.options(&updated)).unwrap();
+    assert_eq!(again.manifest_digest, new);
+    assert_eq!(oci_core::cached_image(&store, APP).unwrap(), Some(again));
+}

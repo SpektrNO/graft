@@ -19,7 +19,7 @@ Unpacking must stay inside the destination root. A layer is untrusted input. The
 | --- | --- |
 | Crate | `oci-core`, module `extract` |
 | Plan | Section 4.2 Extract and merge |
-| Status | Implemented in `oci-core` (library-only) |
+| Status | Implemented in `oci-core`. `graft run` calls it; there is no separate `graft extract` command. |
 | Host tests | Yes. Extract must not depend on ptrace. |
 
 ## Concepts

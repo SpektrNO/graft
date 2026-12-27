@@ -1,11 +1,11 @@
 # Handoff: `graft run` entrypoint that pulls, prepares, and runs an image
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-27  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** complete
 
-The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `oci-core` can pull, extract, and prepare a container, `backend-proot` can run a `RuntimeSpec`, and `crates/cli/src/spec.rs` maps one onto the other. `crates/cli/src/main.rs` is still a scaffold.
+The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `oci-core` can pull, extract, and prepare a container, `backend-proot` can run a `RuntimeSpec`, and `crates/cli/src/spec.rs` maps one onto the other. `graft run` now connects these pieces.
 
 All decisions for this feature are in **Locked decisions**. No open decisions remain.
 
@@ -15,7 +15,7 @@ All decisions for this feature are in **Locked decisions**. No open decisions re
 |-------|-------|
 | Feature id | `cli-run` |
 | Parent issue | #40 — https://github.com/SpektrNO/graft/issues/40 |
-| Open tasks | `spec` (#41), `oci` (#42), `runtime` (#43), `backend` (#44), `cli` (#45), `verify` (#46), `docs` (#47) |
+| Open tasks | Implementation complete. `spec` (#41), `oci` (#42), `runtime` (#43, skipped as a no-op), `backend` (#44), `cli` (#45), `verify` (#46), and `docs` (#47) remain open because this environment’s GitHub token cannot write to issues. Close #41–#47 when a writer token is available. Parent #40 stays open until the PR merges. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -427,24 +427,28 @@ None. Every choice for this feature is in **Locked decisions** and **Behavior sp
 
 ## Implementation result
 
-*(Developer agent fills this section.)*
-
 ### Changes
 
--
+- `oci-core` adds `cached_image`, `pull_and_record`, and `Store::refs_dir()`. The mapping lives at `<store>/refs/sha256/<key>` and is written through `<store>/tmp/` and a rename. `crates/oci-core/tests/pull.rs` covers hits, shared spellings, misses, and failed pulls.
+- `runtime-api` is unchanged. The `runtime` task (#43) was skipped.
+- `backend-proot` adds `ProotBackend::check_host()`, which reuses the existing `proot` lookup and environment checks and starts no process. `tests/backend.rs` covers it.
+- `graft` replaces the scaffold with `src/main.rs`, `src/args.rs`, and `src/run.rs`, and uses `to_runtime_spec`. `tests/run.rs` starts the built binary. `tests/common/mod.rs` holds the shared fixture image, fake registry, and fake `proot`. `tests/device_run.rs` adds the ignored `phase1_exit` test. `tar` and `flate2` are new dev-dependencies only.
+- README, ADR 005, the rewritten `docs/learn/graft-cli-and-runtime-backend.md`, and refreshed status lines in the older lessons, ADRs 001–004, and `docs/feature-backlog.md` describe the feature.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] How tested: on rustc 1.101, `cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo test --workspace --locked` (143 passed, 2 ignored device tests), and `cargo check --workspace --all-targets --target aarch64-linux-android` with the Android NDK compiler. `cargo tree -p oci-core` shows no `runtime-api` or backend dependency, and `graft` has no new runtime dependency. The lesson’s host examples were run.
+- [x] What remains manual: `cargo test -p graft --test device_run -- --ignored --nocapture` on an aarch64 Termux phone. Phase 2 waits for that run to pass.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None in the locked behavior. Clarifications: `RunRequest` keeps raw `-v` values until validation, so a malformed bind is reported with the `oci_core::Error` message. A bind guest error from `merge_config` is relabeled from “working directory” to “bind guest”. `RunContext.store_root` holds a `Result`, so a missing store root is reported after validation and `check_host`. Other descriptions of the old CLI scaffold in lessons, ADRs 001–004, and the backlog were updated.
 
 ### Follow-ups
 
--
+- Run the `device_run` test on a phone before starting Phase 2.
+- `cli-backend-select` makes `--backend native` available.
+- Close task issues #41–#47 with a writer token.
 
 ---
 
