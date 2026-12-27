@@ -84,7 +84,7 @@ fn alpine_sh_and_echo() {
         command: Some(strings(&[
             "sh",
             "-c",
-            "echo graft-device-ok > /graft-out/echo.txt && id -u > /graft-out/uid.txt && cat /proc/$$/environ > /graft-out/env.bin && exit 0",
+            "echo graft-device-ok > /graft-out/echo.txt && id -u > /graft-out/uid.txt && exit 0",
         ])),
         env: strings(&["GRAFT_DEVICE_TEST=1"]),
         binds: vec![Bind {
@@ -122,13 +122,22 @@ fn alpine_sh_and_echo() {
         "graft-device-ok\n"
     );
     assert_eq!(fs::read_to_string(out.join("uid.txt")).unwrap(), "0\n");
-    let env = fs::read_to_string(out.join("env.bin")).unwrap();
-    let seen: Vec<&str> = env.split('\0').filter(|entry| !entry.is_empty()).collect();
-    let expected: Vec<String> = spec
+    // `awk` reports the environment it was started with. `/proc/<pid>/environ`
+    // is unavailable on some Android devices.
+    spec.entrypoint_argv = strings(&[
+        "awk",
+        r#"BEGIN { for (k in ENVIRON) print k "=" ENVIRON[k] > "/graft-out/env.txt" }"#,
+    ]);
+    assert_eq!(backend.exec(&spec), Ok(0));
+    let env = fs::read_to_string(out.join("env.txt")).unwrap();
+    let mut seen: Vec<&str> = env.lines().collect();
+    seen.sort_unstable();
+    let mut expected: Vec<String> = spec
         .env
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
+    expected.sort_unstable();
     assert_eq!(seen, expected);
 
     spec.entrypoint_argv = strings(&["sh", "-c", "exit 7"]);
