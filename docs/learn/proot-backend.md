@@ -72,6 +72,12 @@ The temp directory is the first existing absolute directory among `$TMPDIR`, `$P
 
 A program reads its environment from the `envp` list that `execve` handed it. In Rust, `std::env::vars_os()` walks that list. `/proc/<pid>/environ` is a separate view of the memory where the kernel placed those strings. Some Android devices do not let an app read that file, so Graft’s tests ask the started program for its own environment instead. A shell adds variables such as `PWD` before it starts a child, so the tests use a program that reports exactly what it received.
 
+### What termux-exec adds
+
+Termux loads the `termux-exec` library into its processes with `LD_PRELOAD`. That library replaces the C library’s `execve` function. On Android 10 and later, when the app is not allowed to execute files in its own data directory, `termux-exec` starts the program through `/system/bin/linker64` and adds `TERMUX_EXEC__PROC_SELF_EXE` to the new process’s environment. This happens inside the `execve` call, after Graft has built the environment, so `proot` can receive that variable too.
+
+`proot` passes its environment on, and the guest’s `env -i` then discards it. The guest still sees only `RuntimeSpec.env`. The host tests ignore this one injected variable and reject any other extra one.
+
 ### Finding env inside the rootfs
 
 Alpine’s `/usr/bin/env` is a symlink to `/bin/busybox`. If Graft simply called `fs::metadata(rootfs.join("usr/bin/env"))`, the host kernel would follow that absolute target to the host’s `/bin/busybox`.
@@ -213,6 +219,14 @@ env -i -- PATH=/usr/bin:/bin no-such-command; echo "status=$?"
 ```
 
 Expected: only `PATH=/usr/bin:/bin` and `-K=-v`, then `status=127` for the missing command.
+
+A variable that `termux-exec` adds to `proot` is dropped the same way:
+
+```bash
+TERMUX_EXEC__PROC_SELF_EXE=/data/proot env -i -- HOME=/root /usr/bin/env
+```
+
+Expected: only `HOME=/root`.
 
 Compare a hard link with a symlink:
 
@@ -410,6 +424,12 @@ Read `crates/cli/tests/device_proot.rs` and explain why the test records the gue
 You want to know exactly which variables a child process received. Why is `sh -c 'env'` a poor probe, and what does `crates/backend-proot/tests/backend.rs` do instead?
 
 **Check.** The shell adds variables such as `PWD` before starting `env`. The test runs its own binary as the fake `proot` and records the `envp` list that binary received from `execve`. `records_environment_when_proc_environ_is_unavailable` shows that this works even when `/proc/self/environ` cannot be read.
+
+### 12. A variable Graft did not set
+
+On a phone, the fake `proot` receives `PROOT_TMP_DIR` and `TERMUX_EXEC__PROC_SELF_EXE`. Where did the second variable come from, and does the guest see it?
+
+**Check.** `termux-exec`, loaded into Graft through `LD_PRELOAD`, adds it while intercepting `execve`. `proot` keeps it, and the guest’s `env -i` removes it, so the guest does not see it. See `ignores_only_the_termux_exec_variable` in `crates/backend-proot/tests/backend.rs`.
 
 ## What comes next
 

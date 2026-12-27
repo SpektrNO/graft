@@ -83,6 +83,31 @@ fn recorder(f: &Fixture, name: &str, no_seccomp: Option<&str>) -> ProotBackend {
     f.backend(path, no_seccomp)
 }
 
+/// Added by `termux-exec` inside the `execve` call when it starts a program
+/// through Android's system linker.
+const TERMUX_EXEC_VAR: &str = "TERMUX_EXEC__PROC_SELF_EXE=";
+
+/// Check that the NUL-separated `recorded` environment is exactly `expected`,
+/// apart from the variable `termux-exec` may inject.
+fn check_proot_env(recorded: &str, expected: &[&str]) -> Result<(), String> {
+    let mut seen: Vec<&str> = recorded
+        .split_terminator('\0')
+        .filter(|entry| !entry.starts_with(TERMUX_EXEC_VAR))
+        .collect();
+    seen.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    if seen == expected {
+        Ok(())
+    } else {
+        Err(format!("proot environment {seen:?}, expected {expected:?}"))
+    }
+}
+
+fn recorded_env(f: &Fixture) -> String {
+    fs::read_to_string(f.path("env")).unwrap()
+}
+
 #[test]
 fn fake_proot_receives_arguments_and_minimal_environment() {
     let _lock = script_lock();
@@ -123,8 +148,8 @@ fn fake_proot_receives_arguments_and_minimal_environment() {
         ]
     );
 
-    let env = fs::read_to_string(f.path("env")).unwrap();
-    assert_eq!(env, format!("PROOT_TMP_DIR={}\0", f.base.display()));
+    let tmp = format!("PROOT_TMP_DIR={}", f.base.display());
+    check_proot_env(&recorded_env(&f), &[&tmp]).unwrap();
 }
 
 #[test]
@@ -135,11 +160,37 @@ fn fake_proot_receives_no_seccomp_when_requested() {
 
     assert_eq!(backend.exec(&f.spec), Ok(0));
 
-    let env = fs::read_to_string(f.path("env")).unwrap();
-    let mut seen: Vec<&str> = env.split_terminator('\0').collect();
-    seen.sort_unstable();
     let tmp = format!("PROOT_TMP_DIR={}", f.base.display());
-    assert_eq!(seen, ["PROOT_NO_SECCOMP=1", tmp.as_str()]);
+    check_proot_env(&recorded_env(&f), &[&tmp, "PROOT_NO_SECCOMP=1"]).unwrap();
+}
+
+#[test]
+fn ignores_only_the_termux_exec_variable() {
+    let _lock = script_lock();
+    let f = Fixture::new();
+    let backend = recorder(&f, RECORDER, None);
+    assert_eq!(backend.exec(&f.spec), Ok(0));
+
+    let tmp = format!("PROOT_TMP_DIR={}", f.base.display());
+    let injected = format!(
+        "{}{TERMUX_EXEC_VAR}{}\0",
+        recorded_env(&f),
+        f.path(RECORDER).display()
+    );
+    check_proot_env(&injected, &[&tmp]).unwrap();
+
+    for extra in [
+        "GUEST_ONLY=1",
+        "LD_PRELOAD=libtermux-exec.so",
+        "TERMUX_EXEC__OTHER=1",
+        "TERMUX_EXEC__PROC_SELF_EXE_X=1",
+    ] {
+        let leaked = format!("{injected}{extra}\0");
+        assert!(
+            check_proot_env(&leaked, &[&tmp]).is_err(),
+            "{extra} was accepted"
+        );
+    }
 }
 
 #[test]
@@ -150,8 +201,8 @@ fn records_environment_when_proc_environ_is_unavailable() {
 
     assert_eq!(backend.exec(&f.spec), Ok(0));
 
-    let env = fs::read_to_string(f.path("env")).unwrap();
-    assert_eq!(env, format!("PROOT_TMP_DIR={}\0", f.base.display()));
+    let tmp = format!("PROOT_TMP_DIR={}", f.base.display());
+    check_proot_env(&recorded_env(&f), &[&tmp]).unwrap();
 }
 
 #[test]
