@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
 use std::thread;
 use std::time::Duration;
@@ -52,7 +53,7 @@ pub(crate) fn wait_forwarding(child: &mut Child) -> io::Result<ExitStatus> {
 /// Children of `proot` that have executed another program. `proot`'s startup
 /// probes, and the guest before its `execvp`, still run `proot`'s executable.
 fn guests_of(proot: u32) -> Vec<u32> {
-    let exe = |pid: u32| fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let exe = |pid: u32| executable(&Path::new("/proc").join(pid.to_string()));
     let Some(own) = exe(proot) else {
         return Vec::new();
     };
@@ -60,6 +61,18 @@ fn guests_of(proot: u32) -> Vec<u32> {
         .into_iter()
         .filter(|&pid| exe(pid).is_some_and(|child| child != own))
         .collect()
+}
+
+/// The executable of the process described by `proc_dir`. After the main
+/// thread exits, only the remaining threads still expose it.
+fn executable(proc_dir: &Path) -> Option<PathBuf> {
+    if let Ok(exe) = fs::read_link(proc_dir.join("exe")) {
+        return Some(exe);
+    }
+    fs::read_dir(proc_dir.join("task"))
+        .ok()?
+        .flatten()
+        .find_map(|task| fs::read_link(task.path().join("exe")).ok())
 }
 
 fn children_of(parent: u32) -> Vec<u32> {
@@ -92,6 +105,21 @@ mod tests {
         assert!(!should_forward(libc::SI_KERNEL));
         assert!(should_forward(libc::SI_USER));
         assert!(should_forward(libc::SI_TKILL));
+    }
+
+    #[test]
+    fn executable_falls_back_to_a_live_thread() {
+        let f = crate::test_support::Fixture::new();
+        let proc_dir = f.base.join("proc");
+        fs::create_dir_all(proc_dir.join("task/10")).unwrap();
+        fs::create_dir_all(proc_dir.join("task/11")).unwrap();
+        assert_eq!(executable(&proc_dir), None);
+
+        std::os::unix::fs::symlink("/guest", proc_dir.join("task/11/exe")).unwrap();
+        assert_eq!(executable(&proc_dir), Some(PathBuf::from("/guest")));
+
+        std::os::unix::fs::symlink("/main", proc_dir.join("exe")).unwrap();
+        assert_eq!(executable(&proc_dir), Some(PathBuf::from("/main")));
     }
 
     #[test]

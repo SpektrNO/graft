@@ -100,7 +100,7 @@ struct Run {
 impl Run {
     fn start() -> Self {
         let fixture = Fixture::new();
-        let sleep = tool("sleep");
+        let sleep = own_sleep(&fixture);
         let backend = fixture.fake_proot(&format!(
             "trap ':' HUP INT QUIT USR1 USR2 TERM\n\
              echo $$ > {ready}\n\
@@ -133,6 +133,18 @@ impl Run {
         wait_until("exec to return", || self.handle.is_finished().then_some(()));
         self.handle.join().unwrap()
     }
+}
+
+/// A private copy of `sleep`, so the fake guest's executable differs from the
+/// fake `proot`'s even when `sh` and `sleep` are one multi-call binary.
+fn own_sleep(fixture: &Fixture) -> PathBuf {
+    own_copy(fixture, &tool("sleep"), "sleep")
+}
+
+fn own_copy(fixture: &Fixture, source: &Path, name: &str) -> PathBuf {
+    let copy = fixture.path(name);
+    fs::copy(source, &copy).unwrap();
+    copy
 }
 
 fn children_of(parent: u32) -> Vec<u32> {
@@ -229,7 +241,7 @@ fn holds_signals_past_startup_probes() {
              exit $?",
             probe = quote(&fixture.path("probe")),
             fifo = quote(&fifo),
-            sleep = quote(&tool("sleep")),
+            sleep = quote(&own_sleep(&fixture)),
         ));
         let spec = fixture.spec.clone();
         let handle = thread::spawn(move || backend.exec(&spec));
@@ -240,6 +252,60 @@ fn holds_signals_past_startup_probes() {
         assert!(!handle.is_finished(), "the signal ended the startup probe");
         fs::write(&fifo, b"go\n").unwrap();
 
+        wait_until("exec to return", || handle.is_finished().then_some(()));
+        assert_eq!(handle.join().unwrap(), Ok(128 + libc::SIGTERM));
+    });
+}
+
+#[test]
+fn forwards_when_proot_and_guest_share_a_binary() {
+    const ROLE: &str = "GRAFT_TEST_ROLE";
+    const GUEST: &str = "GRAFT_TEST_GUEST";
+    const NAME: &str = "forwards_when_proot_and_guest_share_a_binary";
+    match std::env::var(ROLE).as_deref() {
+        Ok("guest") => {
+            thread::sleep(DEADLINE);
+            std::process::exit(0);
+        }
+        Ok("proot") => {
+            let status = Command::new(std::env::var_os(GUEST).unwrap())
+                .args(["--exact", NAME])
+                .env(ROLE, "guest")
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            let code = status
+                .code()
+                .or_else(|| std::os::unix::process::ExitStatusExt::signal(&status).map(|s| 128 + s))
+                .unwrap();
+            std::process::exit(code);
+        }
+        _ => {}
+    }
+
+    isolated(NAME, || {
+        let fixture = Fixture::new();
+        let exe = std::env::current_exe().unwrap();
+        let guest = own_copy(&fixture, &exe, "guest");
+        let backend = fixture.fake_proot(&format!(
+            "echo $$ > {ready}\n\
+             {ROLE}=proot {GUEST}={guest} exec {exe} --exact {NAME} > /dev/null",
+            ready = quote(&fixture.path("ready")),
+            guest = quote(&guest),
+            exe = quote(&exe),
+        ));
+        let spec = fixture.spec.clone();
+        let handle = thread::spawn(move || backend.exec(&spec));
+
+        let guest_exe = fs::canonicalize(&guest).unwrap();
+        wait_until("the fake guest", || {
+            let text = fs::read_to_string(fixture.path("ready")).ok()?;
+            let proot: u32 = text.strip_suffix('\n')?.parse().ok()?;
+            children_of(proot).into_iter().find(|pid| {
+                fs::read_link(format!("/proc/{pid}/exe")).ok().as_ref() == Some(&guest_exe)
+            })
+        });
+        signal_self(libc::SIGTERM);
         wait_until("exec to return", || handle.is_finished().then_some(()));
         assert_eq!(handle.join().unwrap(), Ok(128 + libc::SIGTERM));
     });

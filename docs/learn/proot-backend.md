@@ -104,7 +104,7 @@ A signal is an asynchronous notification from the kernel. Each signal has a disp
 
 Graft forwards `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM`. It sends them to the direct child of `proot`, because `proot` ignores most of them. The child is found by reading `/proc/<pid>/stat`, whose format is `pid (comm) state ppid ...`. The `comm` field may contain spaces and parentheses, so parsing starts after the last `)`.
 
-`proot` forks short-lived probe children before it starts the guest. Those probes still run `proot`’s executable, so Graft compares `/proc/<pid>/exe` and only signals a child that has executed another program.
+`proot` forks short-lived probe children before it starts the guest. Those probes still run `proot`’s executable, so Graft compares `/proc/<pid>/exe` and only signals a child that has executed another program. When a process’s main thread has exited, that link is gone, so Graft reads it from a remaining thread under `/proc/<pid>/task`.
 
 When you press Ctrl-C, the terminal driver sends `SIGINT` to every process in the foreground process group. Graft, `proot`, and the guest share that group, so the guest already got the signal. `SA_SIGINFO` gives the handler a `siginfo_t`, and `si_code` says where the signal came from:
 
