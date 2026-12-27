@@ -70,7 +70,7 @@ So Graft splits them:
 
 The temp directory is the first existing absolute directory among `$TMPDIR`, `$PREFIX/tmp`, and `/tmp`. Android has no `/tmp`, and Termux normally sets `TMPDIR` to `$PREFIX/tmp`.
 
-`/proc/<pid>/environ` shows the environment a process was started with, as NUL-separated entries. A shell may set `PWD` later, but that file keeps the original list.
+A program reads its environment from the `envp` list that `execve` handed it. In Rust, `std::env::vars_os()` walks that list. `/proc/<pid>/environ` is a separate view of the memory where the kernel placed those strings. Some Android devices do not let an app read that file, so Graft’s tests ask the started program for its own environment instead. A shell adds variables such as `PWD` before it starts a child, so the tests use a program that reports exactly what it received.
 
 ### Finding env inside the rootfs
 
@@ -172,8 +172,16 @@ use std::thread::sleep;
 use std::time::Duration;
 
 fn main() {
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "tr '\\0' '\\n' < /proc/$$/environ; sleep 0.1; exit 7"])
+    if std::env::args().nth(1).as_deref() == Some("child") {
+        for (key, value) in std::env::vars_os() {
+            println!("{}={}", key.to_string_lossy(), value.to_string_lossy());
+        }
+        sleep(Duration::from_millis(100));
+        std::process::exit(7);
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .arg("child")
         .env_clear()
         .env("PROOT_TMP_DIR", "/tmp")
         .env("PATH", "/usr/bin:/bin")
@@ -200,7 +208,7 @@ Expected: only `PATH` and `PROOT_TMP_DIR` are printed, then `code=Some(7) signal
 Separate two environments with `env -i --`:
 
 ```bash
-PROOT_TMP_DIR=/tmp env -i -- PATH=/usr/bin:/bin -K=-v sh -c 'tr "\0" "\n" < /proc/$$/environ; exit 0'
+PROOT_TMP_DIR=/tmp env -i -- PATH=/usr/bin:/bin -K=-v /usr/bin/env
 env -i -- PATH=/usr/bin:/bin no-such-command; echo "status=$?"
 ```
 
@@ -393,9 +401,15 @@ pkg install proot
 cargo test -p graft --test device_proot -- --ignored --nocapture
 ```
 
-Read `crates/cli/tests/device_proot.rs` and explain why the test reads `/proc/$$/environ` from inside the guest.
+Read `crates/cli/tests/device_proot.rs` and explain why the test records the guest environment with `awk`.
 
-**Check.** The run reports `1 passed`. The test pulls `alpine:latest` into a private store, prepares a container, and checks that the guest wrote `graft-device-ok`, saw uid `0`, started with exactly the spec’s environment, and that a second run returned `7`. `/proc/$$/environ` is the environment the shell received from `execve`, before the shell added variables of its own.
+**Check.** The run reports `1 passed`. The test pulls `alpine:latest` into a private store, prepares a container, and checks that the guest wrote `graft-device-ok`, saw uid `0`, started with exactly the spec’s environment, and that a later run returned `7`. `awk`’s `ENVIRON` holds the environment `awk` received from `execve`. A shell would add variables of its own, and `/proc/<pid>/environ` cannot be read on some Android devices.
+
+### 11. Observe a child’s environment
+
+You want to know exactly which variables a child process received. Why is `sh -c 'env'` a poor probe, and what does `crates/backend-proot/tests/backend.rs` do instead?
+
+**Check.** The shell adds variables such as `PWD` before starting `env`. The test runs its own binary as the fake `proot` and records the `envp` list that binary received from `execve`. `records_environment_when_proc_environ_is_unavailable` shows that this works even when `/proc/self/environ` cannot be read.
 
 ## What comes next
 

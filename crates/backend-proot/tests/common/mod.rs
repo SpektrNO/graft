@@ -59,9 +59,14 @@ impl Fixture {
         let script = self.path("proot");
         let sh = tool("sh");
         write_executable(&script, &format!("#!{}\n{body}\n", sh.display()));
+        self.backend(script, None)
+    }
+
+    pub fn backend(&self, proot: PathBuf, no_seccomp: Option<&str>) -> ProotBackend {
         ProotBackend::with_host(ProotHost {
-            proot_override: Some(script),
+            proot_override: Some(proot),
             tmpdir: Some(self.base.clone()),
+            no_seccomp: no_seccomp.map(Into::into),
             ..ProotHost::default()
         })
     }
@@ -92,6 +97,7 @@ pub fn tool(name: &str) -> PathBuf {
 }
 
 /// Quote a path for use inside a shell script.
+#[allow(dead_code)]
 pub fn quote(path: &Path) -> String {
     format!("'{}'", path.to_str().unwrap().replace('\'', r"'\''"))
 }

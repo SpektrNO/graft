@@ -18,7 +18,7 @@ The behavior of `proot` was checked against the Termux `proot` fork. `proot` han
 - **Signal mechanism.** A handler sets a bit in an `AtomicU32`. The wait loop polls `Child::try_wait` every 10 ms and forwards pending bits. A process-wide mutex serializes `exec`.
 - **Unsafe code.** Every `unsafe` block in the `backend-proot` library lives in the private `crates/backend-proot/src/sys.rs` and uses the existing `libc` dependency. The signal integration tests in `tests/signals.rs` also call `libc` directly. This is an exception to the plan’s note that `backend-ptrace/src/sys/` is the only unsafe module. That note still governs ptrace. `oci-core` already uses `libc` for `mkfifo` and `getuid`.
 - **Exit status.** `proot`’s exit code is returned as is. If the `proot` process itself dies from a signal, the status is `128 + signal`. Termux `proot` already reports a guest signal death that way.
-- **Tests.** Host tests run `exec` against a fake `proot` shell script, and signal tests run in a re-executed child process. `crates/cli/tests/device_proot.rs` is an ignored test that runs Alpine on a phone.
+- **Tests.** Host tests run `exec` against a fake `proot`, and signal tests run in a re-executed child process. The fake `proot` that checks the environment is the test binary itself, which records the `envp` it received, because `/proc/<pid>/environ` cannot be read on some Android devices. `crates/cli/tests/device_proot.rs` is an ignored test that runs Alpine on a phone.
 
 ## Alternatives considered
 
