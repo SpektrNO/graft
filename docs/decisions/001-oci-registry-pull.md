@@ -8,7 +8,7 @@ Those questions were answered on 2026-12-25 so the library could land without gu
 
 ## Decision
 
-- Pull is a library API in `oci-core`: `oci_core::pull(reference, &PullOptions)`. The `graft` CLI stays a scaffold; `cli-run` owns pull-if-needed later.
+- Pull is a library API in `oci-core`: `oci_core::pull(reference, &PullOptions)`. This slice left the `graft` CLI a scaffold. `cli-run` later added pull-if-needed; see [ADR 005](005-cli-run.md).
 - Default store root is `~/.local/share/graft`, overridden by `GRAFT_STORE`. Callers may still pass an explicit path. `/sdcard` is not a store root.
 - Image references follow Docker-style grammar, including Hub shorthand (`alpine` → `registry-1.docker.io/library/alpine:latest`) and `name@sha256:…` pins.
 - Authentication is anonymous bearer only.
@@ -26,6 +26,6 @@ Those questions were answered on 2026-12-25 so the library could land without gu
 
 ## Consequences
 
-Extract reads `blobs/sha256/<hex>` from the same store. A later CLI must call `default_store_root()` or pass a path. Device pulls still need a phone for Termux DNS and CA files; host tests do not contact Docker Hub.
+Extract reads `blobs/sha256/<hex>` from the same store. Callers use `default_store_root()` or pass a path. `graft run` uses `default_store_root()` ([ADR 005](005-cli-run.md)). Device pulls still need a phone for Termux DNS and CA files; host tests do not contact Docker Hub.
 
 Graft remains a compatibility shim. Matching a digest checks downloaded bytes; it is not isolation.

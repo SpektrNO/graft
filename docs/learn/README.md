@@ -46,7 +46,7 @@ Start with the workspace, then Phase 1 (pull and run with `proot`), then Phase 2
 16. [Graft CLI and runtime backend](graft-cli-and-runtime-backend.md) — argument parsing, `RuntimeBackend`, and exit status.
 17. [Android host and device probe](android-host-and-device-probe.md) — bionic, Termux, page size, and `selftest --probe`.
 
-## What the scaffold already contains
+## What the workspace contains
 
 | Crate | Role | Status on `main` |
 | --- | --- | --- |
@@ -62,4 +62,4 @@ Backlog ids in the repository (`oci-registry-pull`, `ptrace-device-probe`, and t
 
 A Linux shell, `python3`, and `rustc` / `cargo` are enough for the host examples. Optional: `curl`, `sha256sum`, `tar`, `readelf`, `strace`, and a C compiler.
 
-Do not install Graft features from these notes. They are for learning the ideas the stubs will eventually implement.
+Do not install Graft features from these notes. They are for learning the ideas behind Graft’s features.

@@ -433,7 +433,7 @@ None. Every choice for this feature is in **Locked decisions** and **Behavior sp
 - `runtime-api` is unchanged. The `runtime` task (#43) was skipped.
 - `backend-proot` adds `ProotBackend::check_host()`, which reuses the existing `proot` lookup and environment checks and starts no process. `tests/backend.rs` covers it.
 - `graft` replaces the scaffold with `src/main.rs`, `src/args.rs`, and `src/run.rs`, and uses `to_runtime_spec`. `tests/run.rs` starts the built binary. `tests/common/mod.rs` holds the shared fixture image, fake registry, and fake `proot`. `tests/device_run.rs` adds the ignored `phase1_exit` test. `tar` and `flate2` are new dev-dependencies only.
-- README, ADR 005, the rewritten `docs/learn/graft-cli-and-runtime-backend.md`, and status lines in `docs/learn/README.md`, `proot-backend.md`, `cargo-workspace-and-crate-boundaries.md`, and `android-host-and-device-probe.md` describe the feature.
+- README, ADR 005, the rewritten `docs/learn/graft-cli-and-runtime-backend.md`, and refreshed status lines in the older lessons, ADRs 001–004, and `docs/feature-backlog.md` describe the feature.
 
 ### Verification
 
@@ -442,7 +442,7 @@ None. Every choice for this feature is in **Locked decisions** and **Behavior sp
 
 ### Deviations from spec
 
-- None in the locked behavior. Clarifications: `RunRequest` keeps raw `-v` values until validation, so a malformed bind is reported with the `oci_core::Error` message. A bind guest error from `merge_config` is relabeled from “working directory” to “bind guest”. `RunContext.store_root` holds a `Result`, so a missing store root is reported after validation and `check_host`. Two further lesson status lines that described the scaffold were updated.
+- None in the locked behavior. Clarifications: `RunRequest` keeps raw `-v` values until validation, so a malformed bind is reported with the `oci_core::Error` message. A bind guest error from `merge_config` is relabeled from “working directory” to “bind guest”. `RunContext.store_root` holds a `Result`, so a missing store root is reported after validation and `check_host`. Other descriptions of the old CLI scaffold in lessons, ADRs 001–004, and the backlog were updated.
 
 ### Follow-ups
 

@@ -168,7 +168,7 @@ The guest calls `chown("/etc/hostname", 0, 0)`. The real syscall returns `EPERM`
 
 In Graft `main`, which `RuntimeSpec` fields carry fake root and the sidecar path? Are those fields populated by a working CLI today?
 
-**Check.** `fake_root` and `meta_db`. The CLI is a stub and does not build a spec or start a backend. The fields exist on the type only.
+**Check.** `fake_root` and `meta_db`. Yes. `graft run` fills both through `to_runtime_spec` and starts `ProotBackend`. `fake_root` is `true`, which makes `proot` use `-0`, and `meta_db` names the container’s sidecar. The `proot` backend ignores `meta_db`.
 
 ## Phone note
 

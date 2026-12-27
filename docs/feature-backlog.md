@@ -15,7 +15,7 @@ Agents load the parent issue + ordered sub-tasks via `./scripts/load-feature-iss
 
 Shipped features: [feature-completed.md](./feature-completed.md) (updated when a feature finishes the pipeline).
 
-This scaffold does not implement the runner. Rows below are the planned slices from the Graft design: Phase 1 pull and run on Termux `proot`, then Phase 2 native ptrace. Spec text for now is [README.md](../README.md) until a feature handoff exists.
+Rows below are the slices from the Graft design: Phase 1 pull and run on Termux `proot`, then Phase 2 native ptrace. Spec text for now is [README.md](../README.md) until a feature handoff exists.
 
 Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Compose, no CNI, aarch64 / `linux/arm64` only, not a security sandbox.
 
