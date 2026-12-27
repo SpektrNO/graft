@@ -11,3 +11,4 @@ path = "src/lib.rs"
 
 [dependencies]
 runtime-api = { path = "../runtime-api" }
+libc = "0.2"

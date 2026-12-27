@@ -1,0 +1,343 @@
+mod common;
+
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use common::{quote, script_lock, tool, Fixture};
+use runtime_api::RuntimeBackend;
+
+const CHILD: &str = "GRAFT_TEST_SIGNAL_CHILD";
+const DEADLINE: Duration = Duration::from_secs(10);
+const FORWARDED: [i32; 6] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGUSR1,
+    libc::SIGUSR2,
+    libc::SIGTERM,
+];
+
+/// Run `body` inside a re-executed copy of this test with default dispositions.
+fn isolated(name: &str, body: impl FnOnce()) {
+    if std::env::var(CHILD).as_deref() == Ok("1") {
+        for signal in FORWARDED {
+            set_disposition(signal, libc::SIG_DFL);
+        }
+        body();
+        return;
+    }
+
+    let _lock = script_lock();
+    let f = Fixture::new();
+    let out = f.path("stdout");
+    let err = f.path("stderr");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, "1")
+        .process_group(0)
+        .stdout(Stdio::from(fs::File::create(&out).unwrap()))
+        .stderr(Stdio::from(fs::File::create(&err).unwrap()))
+        .spawn()
+        .unwrap();
+    let group = -(child.id() as i32);
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed() > DEADLINE {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    if !status.is_some_and(|s| s.success()) {
+        // SAFETY: kill has no memory-safety preconditions.
+        unsafe { libc::kill(group, libc::SIGKILL) };
+        let _ = child.wait();
+    }
+
+    let stdout = fs::read_to_string(&out).unwrap_or_default();
+    let stderr = fs::read_to_string(&err).unwrap_or_default();
+    let report = format!("child {status:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(status.is_some_and(|s| s.success()), "{report}");
+    assert!(stdout.contains("1 passed"), "{report}");
+}
+
+fn set_disposition(signal: i32, disposition: libc::sighandler_t) {
+    // SAFETY: only SIG_DFL and SIG_IGN are passed by these tests.
+    unsafe { libc::signal(signal, disposition) };
+}
+
+fn signal_self(signal: i32) {
+    // SAFETY: kill has no memory-safety preconditions.
+    assert_eq!(unsafe { libc::kill(std::process::id() as i32, signal) }, 0);
+}
+
+fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(value) = probe() {
+            return value;
+        }
+        assert!(start.elapsed() < DEADLINE, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A fake `proot` that ignores the forwarded signals and runs `sleep` as its guest.
+struct Run {
+    fixture: Fixture,
+    sleep: PathBuf,
+    handle: JoinHandle<Result<i32, String>>,
+}
+
+impl Run {
+    fn start() -> Self {
+        let fixture = Fixture::new();
+        let sleep = own_sleep(&fixture);
+        let backend = fixture.fake_proot(&format!(
+            "trap ':' HUP INT QUIT USR1 USR2 TERM\n\
+             echo $$ > {ready}\n\
+             {sleep} 10\n\
+             exit $?",
+            ready = quote(&fixture.path("ready")),
+            sleep = quote(&sleep),
+        ));
+        let spec = fixture.spec.clone();
+        let handle = thread::spawn(move || backend.exec(&spec));
+        Self {
+            fixture,
+            sleep,
+            handle,
+        }
+    }
+
+    fn guest(&self) -> u32 {
+        let ready = self.fixture.path("ready");
+        wait_until("the fake guest", || {
+            let text = fs::read_to_string(&ready).ok()?;
+            let proot: u32 = text.strip_suffix('\n')?.parse().ok()?;
+            children_of(proot)
+                .into_iter()
+                .find(|&pid| is_sleep(pid, &self.sleep))
+        })
+    }
+
+    fn finish(self) -> Result<i32, String> {
+        wait_until("exec to return", || self.handle.is_finished().then_some(()));
+        self.handle.join().unwrap()
+    }
+}
+
+/// A private copy of `sleep`, so the fake guest's executable differs from the
+/// fake `proot`'s even when `sh` and `sleep` are one multi-call binary.
+fn own_sleep(fixture: &Fixture) -> PathBuf {
+    own_copy(fixture, &tool("sleep"), "sleep")
+}
+
+fn own_copy(fixture: &Fixture, source: &Path, name: &str) -> PathBuf {
+    let copy = fixture.path(name);
+    fs::copy(source, &copy).unwrap();
+    copy
+}
+
+fn children_of(parent: u32) -> Vec<u32> {
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read(entry.path().join("stat")).ok()?;
+            let stat = String::from_utf8_lossy(&stat);
+            let rest = &stat[stat.rfind(')')? + 1..];
+            let ppid: u32 = rest.split_whitespace().nth(1)?.parse().ok()?;
+            (ppid == parent).then_some(pid)
+        })
+        .collect()
+}
+
+/// Whether `pid` has exec'd `sleep`. Multi-call binaries may report another `comm`.
+fn is_sleep(pid: u32, sleep: &Path) -> bool {
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+    if comm.trim_end() == "sleep" {
+        return true;
+    }
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let args: Vec<&[u8]> = cmdline
+        .split(|&b| b == 0)
+        .filter(|a| !a.is_empty())
+        .collect();
+    let Some(argv0) = args.first() else {
+        return false;
+    };
+    let argv0 = Path::new(OsStr::from_bytes(argv0));
+    if argv0.file_name() == Some(OsStr::new("sleep")) {
+        return true;
+    }
+    // A multi-call binary invoked under its own name, or a wrapper script.
+    args.last() == Some(&&b"10"[..])
+        && (args
+            .iter()
+            .any(|a| Path::new(OsStr::from_bytes(a)) == sleep)
+            || fs::read_link(format!("/proc/{pid}/exe")).ok() == fs::canonicalize(sleep).ok())
+}
+
+fn signal_mask(pid: &str, field: &str) -> u64 {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+        .unwrap();
+    u64::from_str_radix(line.trim(), 16).unwrap()
+}
+
+fn bit(signal: i32) -> u64 {
+    1 << (signal - 1)
+}
+
+fn dispositions() -> (u64, u64) {
+    (signal_mask("self", "SigCgt"), signal_mask("self", "SigIgn"))
+}
+
+#[test]
+fn forwards_each_signal_to_the_guest() {
+    isolated("forwards_each_signal_to_the_guest", || {
+        for signal in FORWARDED {
+            let run = Run::start();
+            run.guest();
+            signal_self(signal);
+            assert_eq!(run.finish(), Ok(128 + signal), "signal {signal}");
+        }
+    });
+}
+
+#[test]
+fn holds_signals_past_startup_probes() {
+    isolated("holds_signals_past_startup_probes", || {
+        let fixture = Fixture::new();
+        let fifo = fixture.path("fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        // The subshell stands in for proot's startup probe: it shares the
+        // executable of the fake proot and has default dispositions.
+        let backend = fixture.fake_proot(&format!(
+            "trap ':' HUP INT QUIT USR1 USR2 TERM\n\
+             (\n\
+             trap - HUP INT QUIT USR1 USR2 TERM\n\
+             echo ready > {probe}\n\
+             read line < {fifo}\n\
+             exit 0\n\
+             )\n\
+             [ $? -eq 0 ] || exit 99\n\
+             {sleep} 10\n\
+             exit $?",
+            probe = quote(&fixture.path("probe")),
+            fifo = quote(&fifo),
+            sleep = quote(&own_sleep(&fixture)),
+        ));
+        let spec = fixture.spec.clone();
+        let handle = thread::spawn(move || backend.exec(&spec));
+
+        wait_until("the probe", || fixture.path("probe").exists().then_some(()));
+        signal_self(libc::SIGTERM);
+        thread::sleep(Duration::from_millis(200));
+        assert!(!handle.is_finished(), "the signal ended the startup probe");
+        fs::write(&fifo, b"go\n").unwrap();
+
+        wait_until("exec to return", || handle.is_finished().then_some(()));
+        assert_eq!(handle.join().unwrap(), Ok(128 + libc::SIGTERM));
+    });
+}
+
+#[test]
+fn forwards_when_proot_and_guest_share_a_binary() {
+    const ROLE: &str = "GRAFT_TEST_ROLE";
+    const GUEST: &str = "GRAFT_TEST_GUEST";
+    const NAME: &str = "forwards_when_proot_and_guest_share_a_binary";
+    match std::env::var(ROLE).as_deref() {
+        Ok("guest") => {
+            thread::sleep(DEADLINE);
+            std::process::exit(0);
+        }
+        Ok("proot") => {
+            let status = Command::new(std::env::var_os(GUEST).unwrap())
+                .args(["--exact", NAME])
+                .env(ROLE, "guest")
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            let code = status
+                .code()
+                .or_else(|| std::os::unix::process::ExitStatusExt::signal(&status).map(|s| 128 + s))
+                .unwrap();
+            std::process::exit(code);
+        }
+        _ => {}
+    }
+
+    isolated(NAME, || {
+        let fixture = Fixture::new();
+        let exe = std::env::current_exe().unwrap();
+        let guest = own_copy(&fixture, &exe, "guest");
+        let backend = fixture.fake_proot(&format!(
+            "echo $$ > {ready}\n\
+             {ROLE}=proot {GUEST}={guest} exec {exe} --exact {NAME} > /dev/null",
+            ready = quote(&fixture.path("ready")),
+            guest = quote(&guest),
+            exe = quote(&exe),
+        ));
+        let spec = fixture.spec.clone();
+        let handle = thread::spawn(move || backend.exec(&spec));
+
+        let guest_exe = fs::canonicalize(&guest).unwrap();
+        wait_until("the fake guest", || {
+            let text = fs::read_to_string(fixture.path("ready")).ok()?;
+            let proot: u32 = text.strip_suffix('\n')?.parse().ok()?;
+            children_of(proot).into_iter().find(|pid| {
+                fs::read_link(format!("/proc/{pid}/exe")).ok().as_ref() == Some(&guest_exe)
+            })
+        });
+        signal_self(libc::SIGTERM);
+        wait_until("exec to return", || handle.is_finished().then_some(()));
+        assert_eq!(handle.join().unwrap(), Ok(128 + libc::SIGTERM));
+    });
+}
+
+#[test]
+fn restores_previous_dispositions() {
+    isolated("restores_previous_dispositions", || {
+        let before = dispositions();
+        let run = Run::start();
+        run.guest();
+        let caught = signal_mask("self", "SigCgt");
+        for signal in FORWARDED {
+            assert_ne!(caught & bit(signal), 0, "signal {signal} is not caught");
+        }
+        signal_self(libc::SIGTERM);
+        assert_eq!(run.finish(), Ok(128 + libc::SIGTERM));
+        assert_eq!(dispositions(), before);
+    });
+}
+
+#[test]
+fn ignored_signals_stay_ignored() {
+    isolated("ignored_signals_stay_ignored", || {
+        set_disposition(libc::SIGHUP, libc::SIG_IGN);
+        let run = Run::start();
+        let guest = run.guest();
+        let hup = bit(libc::SIGHUP);
+        assert_ne!(signal_mask(&guest.to_string(), "SigIgn") & hup, 0);
+        assert_eq!(signal_mask("self", "SigCgt") & hup, 0);
+        signal_self(libc::SIGTERM);
+        assert_eq!(run.finish(), Ok(128 + libc::SIGTERM));
+        assert_ne!(signal_mask("self", "SigIgn") & hup, 0);
+    });
+}
