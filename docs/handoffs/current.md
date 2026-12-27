@@ -381,8 +381,18 @@ Fixtures:
 Signal test isolation:
 
 - Each signal test re-executes `std::env::current_exe()` with `--exact <name> --nocapture` and `GRAFT_TEST_SIGNAL_CHILD=1`, following `host_environment_does_not_leak` in `crates/oci-core/tests/config.rs`. Start that child with `process_group(0)`. The parent asserts success and `1 passed`.
-- Inside the child, run `exec` on a spawned thread. Wait for the fake script’s ready file, then send the signal to the child’s own pid with `libc::kill`.
-- The fake `proot` for forwarding starts `sleep 10 &` first, then runs `trap '' HUP INT QUIT USR1 USR2 TERM`, then creates the ready file, then `wait`s for `sleep` and exits with its status. Starting `sleep` before the trap keeps `sleep` from inheriting the ignore.
+- Inside the child, first reset all six forwarded signals to `SIG_DFL` with `libc::signal`, in case the test runner inherited an ignored signal. The ignored-signal test then sets `SIGHUP` to `SIG_IGN` itself.
+- Run `exec` on a spawned thread. The fake script records its pid in a ready file. Wait until that file holds a pid and that pid has a child whose `/proc/<pid>/comm` is `sleep`, then send the signal to the test child’s own pid with `libc::kill`.
+- The fake `proot` for forwarding installs a no-op trap and then runs `sleep` in the foreground:
+
+  ```sh
+  trap ':' HUP INT QUIT USR1 USR2 TERM
+  echo $$ > <ready-file>
+  <absolute-sleep> 10
+  exit $?
+  ```
+
+  The trap keeps the shell alive when it receives one of these signals, and `execve` resets caught signals to default in `sleep`. Do not start `sleep` with `&`: a non-interactive shell starts background jobs with `SIGINT` and `SIGQUIT` ignored.
 - Every wait in a test has a 10 second deadline.
 - Check dispositions by reading `SigCgt` and `SigIgn` from `/proc/self/status`.
 
