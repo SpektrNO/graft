@@ -7,7 +7,7 @@
 
 The parent issue currently points Spec at `README.md`. The `ptrace-device-probe` row in [docs/feature-backlog.md](../feature-backlog.md) is newer than the issue title and is authoritative: "`selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` order after the entry stop and on a `-1` cancel". The implementable contract is this handoff, plus the design sources named below. `crates/backend-ptrace` is a stub today, and `graft` has no `selftest` command.
 
-**Open decisions remain.** Every choice in **Open decisions** is waiting for the user. The behavior, crate contract, and acceptance criteria below describe the recommended option for each one. Do not start implementation until the user has accepted or changed those decisions and this handoff has been updated to record them as locked.
+All decisions for this feature are in **Locked decisions**. No open decisions remain.
 
 ## GitHub tracking
 
@@ -19,7 +19,7 @@ The parent issue currently points Spec at `README.md`. The `ptrace-device-probe`
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
-There is no `audit` task. `spec` is #49 and stays open until the open decisions are locked. This environment’s GitHub token cannot write to issues (`Resource not accessible by integration`), so labels and closes could not be applied. The parent issue #48 stays open until implementation lands.
+There is no `audit` task. `spec` is #49. The spec work is complete, but #49 remains open: this environment’s GitHub token cannot write to issues (`Resource not accessible by integration`), so neither the `status/in-progress` label nor the close could be applied. Mark #49 done when a writer token is available. The parent issue #48 stays open until implementation lands.
 
 ## Intent
 
@@ -81,153 +81,24 @@ These points were settled by earlier features. `ptrace-device-probe` builds on t
 8. Earlier features passed `verify` on host tests and recorded phone checks as manual.
 9. The Phase 1 exit is checked by the ignored `crates/cli/tests/device_run.rs`. No passing run of it is recorded in the repository.
 
-## Open decisions
+## Locked decisions
 
-Each item changes behavior the user can observe, the scope of this feature, or a contract later features depend on. The recommended option is the one the rest of this handoff describes.
+The user accepted D1–D14 on 2026-12-28. Implement them as written.
 
-### D1. Phase 1 exit gate
-
-The backlog says Phase 2 starts only after the Phase 1 exit passes on a device, and ADR 005 says Phase 2 waits for `device_run` to pass.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Implementation of this feature starts only after `cargo test -p graft --test device_run -- --ignored --nocapture` has passed on a phone and that result is recorded when the decisions are locked. |
-| B | Allow this probe to be implemented now, because it only measures the device. Keep the gate for `ptrace-path-slice`. |
-| C | Drop the gate. |
-
-Recommendation: **A**. It keeps the gate the backlog and ADR 005 already set. B is the alternative if the user wants device measurements sooner.
-
-### D2. Command surface
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | `graft selftest --probe` inside the existing binary. Bare `graft selftest` is a usage error that says only `--probe` is available until `cli-selftest` exists. |
-| B | `graft selftest --probe`, and bare `graft selftest` also runs the probe for now. |
-| C | A separate `graft-probe` binary. |
-
-Recommendation: **A**. The plan ships one binary, and leaving bare `selftest` unused keeps its meaning free for `cli-selftest`.
-
-### D3. Checks beyond the backlog list
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | The backlog checks plus device identity, `PTRACE_GET_SYSCALL_INFO`, `/proc/<child>/fd/<n>`, `process_vm_writev`, and the `PTRACE_PEEKDATA`/`POKEDATA` fallback. |
-| B | Only the backlog checks, with child `/proc` limited to `cwd`. |
-| C | A plus a remote `mmap` injection check for scratch memory. |
-
-Recommendation: **A**. These are the fields Decision 7 says to record and the memory paths Section 5.1 says to probe. Remote `mmap` injection belongs to `ptrace-path-slice`.
-
-### D4. Syscalls tried for `SIGSYS`
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | A fixed list of 20 syscalls from Decision 6, starting with `set_robust_list` and `rseq`, each called with harmless arguments. Each is reported as trapped or allowed. |
-| B | Only `set_robust_list` and `rseq`. |
-| C | A sweep of every aarch64 syscall number. |
-
-Recommendation: **A**. Section 2 says the probe records what the current device traps, and a fixed list covers the calls whose Android availability varies. A full sweep would run unknown calls with unknown effects.
-
-### D5. When no syscall is trapped
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Report the `SIGSYS` order as `not_observed` and do not fail the probe. |
-| B | Fail the probe on Android when no listed syscall is trapped. |
-| C | Install a Graft seccomp filter in the child so that `SIGSYS` is always observed. |
-
-Recommendation: **A**. The probe reports what the device does, and an aarch64 Linux host without Android’s filter legitimately traps nothing. C would mix Graft’s own filter into the device measurement.
-
-### D6. 16 KB guest `execve` check
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Record the page size only. Leave the guest `execve` check to `ops-device-matrix`. |
-| B | Add an optional flag that takes a guest loader or a static guest binary and reports whether `execve` of it returns `ENOEXEC`. |
-| C | Pull `alpine:latest` and try to execute its loader. |
-
-Recommendation: **A**. The probe then needs no image, store, or network.
-
-### D7. The traced child and how it reports
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | A forked copy of Graft that runs only raw syscalls and never returns to normal code. After each call under test, the child issues `getpid` with the observed return value in `x0`, and the tracer reads that value at the `getpid` entry stop. |
-| B | The same forked child, reporting through a pipe. |
-| C | Re-execute `graft` with an internal command, or ship a separate helper binary. |
-
-Recommendation: **A**. A forked child needs no `execve` and shares known addresses with the tracer. Reading the report from registers keeps the cancel proof independent of memory access and adds no descriptor.
-
-### D8. Cancelled syscall and proof
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Cancel `dup3` onto an unused descriptor and synthesize `-ENOENT`. The child must observe `-ENOENT`, and a following `close` of that descriptor must return `-EBADF`. An uncancelled `dup3` beforehand shows the control case. |
-| B | Cancel `umask` and check that the child’s umask is unchanged. |
-| C | Cancel `write` to a pipe and check that the pipe stays empty. |
-
-Recommendation: **A**. `dup3` is allowed on Android, its effect is visible through another syscall, and it touches no file. `-ENOENT` differs from the original argument, from a real success, and from `-ENOSYS`.
-
-### D9. Hosts and host test coverage
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | The probe runs on aarch64 Linux and aarch64 Android. Other architectures refuse with 125. Host tests drive the probe logic through a scripted tracee on every architecture, run the real probe on aarch64 hosts, and `verify` type-checks the aarch64 code. |
-| B | A, plus real tests of the architecture-neutral ptrace, memory, and procfs wrappers on x86_64 Linux. |
-| C | A test-only x86_64 port of the whole probe. |
-| D | Run the probe only on aarch64 Android. |
-
-Recommendation: **A**. It keeps one register and syscall implementation and still tests the sequencing on the x86_64 development machine. B is the alternative if the user wants unsafe wrappers executed on x86_64.
-
-### D10. Output format
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Stable `key=value` lines on stdout, one fact per line, with a format version. |
-| B | An aligned human-readable table. |
-| C | A plus a `--json` flag. |
-
-Recommendation: **A**. The lines are readable on a phone and easy to save and compare for `ops-device-matrix`.
-
-### D11. Failures and exit status
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Exit 0 when every required check passes and 1 when any required check fails. Required: tracing, regsets, syscall stops, cancel, at least one memory read path and one write path, child `cwd` and `fd`, and a consistent `SIGSYS` order. Informational: identity, `GET_SYSCALL_INFO`, which memory path works, which syscalls are trapped, and whether a `-1` cancel raises `SIGSYS`. Usage, unsupported host, and setup errors exit 125. |
-| B | A, but child `/proc` failures are informational. |
-| C | Exit 0 whenever the probe finished, and leave the judgment to the reader. |
-| D | A, but use 125 for failed checks. |
-
-Recommendation: **A**. A distinct status lets a script tell an unsupported device from a broken invocation. Section 6 says a denied child `/proc` should stop `native` from starting; B follows the fallback in Decision 4 instead.
-
-### D12. Crate placement
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | The probe lives in `backend-ptrace` and returns a report. `cli` parses the command and prints it. `oci-core` and `runtime-api` are unchanged, and tasks #50 and #51 are no-ops. |
-| B | Add a probe method to `RuntimeBackend` in `runtime-api`. |
-| C | Put the probe in `crates/cli`. |
-
-Recommendation: **A**. The probe does not run a `RuntimeSpec`, and ptrace belongs in `backend-ptrace`. `cli-selftest` and `cli-backend-select` can call the same library function later.
-
-### D13. Reuse of the probe’s system wrappers
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Write the wrappers in `sys/`, `mem.rs`, and `procfs.rs` as the start of the reusable tracer core, limited to what the probe needs. Keep the probe script in a new `probe` module. |
-| B | Keep all of it probe-only inside `probe`, and write the tracer core later. |
-| C | Also build the general tracer loop, per-TID state, and `SIGSYS` table now. |
-
-Recommendation: **A**. `ptrace-path-slice` can reuse code that has already run on a phone, without building the tracer ahead of its slice.
-
-### D14. Whether a phone run gates completion
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | `verify` passes on the host tests and the aarch64 type-check. The phone run is recorded as remaining manual work, and `ptrace-path-slice` does not start until one phone’s probe output has been recorded. `ops-device-matrix` collects the 4 KB and 16 KB results. |
-| B | This feature is not done until the device test has passed on a phone. |
-| C | Fold `ops-device-matrix` into this feature and require both devices. |
-
-Recommendation: **A**. It follows earlier features and still enforces the plan’s rule that the probe runs on the phone before the VFS is written.
+- **D1. Phase 1 exit gate.** Implement this probe now. The Phase 1 `device_run` gate does not apply to this feature. It now applies to `ptrace-path-slice`, which starts only after `cargo test -p graft --test device_run -- --ignored --nocapture` has passed on a phone.
+- **D2. Command surface.** `graft selftest --probe` lives inside the existing binary. Bare `graft selftest` is a usage error that says only `--probe` is available until `cli-selftest` exists.
+- **D3. Checks beyond the backlog list.** The backlog checks plus device identity, `PTRACE_GET_SYSCALL_INFO`, `/proc/<child>/fd/<n>`, `process_vm_writev`, and the `PTRACE_PEEKDATA`/`POKEDATA` fallback. Remote `mmap` injection stays with `ptrace-path-slice`.
+- **D4. Syscalls tried for `SIGSYS`.** A fixed list of 20 syscalls from Decision 6, starting with `set_robust_list` and `rseq`, each called with harmless arguments and reported as trapped or allowed.
+- **D5. When no syscall is trapped.** Report the `SIGSYS` order as `not_observed` and do not fail the probe.
+- **D6. 16 KB guest `execve` check.** Record the page size only. The guest `execve` check is left to `ops-device-matrix`.
+- **D7. The traced child and how it reports.** A forked copy of Graft runs only raw syscalls and never returns to normal code. After each call under test, the child issues `getpid` with the observed return value in `x0`, and the tracer reads that value at the `getpid` entry stop.
+- **D8. Cancelled syscall and proof.** Cancel `dup3` onto an unused descriptor and synthesize `-ENOENT`. The child must observe `-ENOENT`, and a following `close` of that descriptor must return `-EBADF`. An uncancelled `dup3` beforehand shows the control case.
+- **D9. Hosts and host test coverage.** The probe runs on aarch64 Linux and aarch64 Android. Other hosts exit 125. Host tests drive the probe logic through a scripted tracee on every architecture, run the architecture-neutral wrappers for real on x86_64 Linux and aarch64, and run the real probe on aarch64 hosts. `verify` type-checks the aarch64 code.
+- **D10. Output format.** Stable `key=value` lines on stdout, one fact per line, with a format version.
+- **D11. Failures and exit status.** Exit 0 when every required check passes and 1 when any required check fails. Required: tracing, regsets, syscall stops, cancel, at least one memory read path and one write path, child `cwd` and `fd`, and a consistent `SIGSYS` order. Informational: identity, `GET_SYSCALL_INFO`, which memory path works, which syscalls are trapped, and whether a `-1` cancel raises `SIGSYS`. Usage, unsupported host, and setup errors exit 125.
+- **D12. Crate placement.** The probe lives in `backend-ptrace` and returns a report. `cli` parses the command and prints it. `oci-core` and `runtime-api` are unchanged, and tasks #50 and #51 are no-ops.
+- **D13. Reuse of the probe’s system wrappers.** The wrappers in `sys/`, `mem.rs`, and `procfs.rs` are the start of the reusable tracer core, limited to what the probe needs. The probe script stays in a new `probe` module.
+- **D14. Completion.** `verify` passes on the host tests and the aarch64 type-check. The phone run is recorded as remaining manual work, and `ptrace-path-slice` does not start until one phone’s probe output has been recorded. `ops-device-matrix` collects the 4 KB and 16 KB results.
 
 ## Behavior spec
 
@@ -256,6 +127,7 @@ graft selftest --probe
 - The probe runs when the binary is built for `target_arch = "aarch64"` and `target_os` is `linux` or `android` (D9).
 - On any other target, `graft selftest --probe` prints `graft: selftest --probe needs an aarch64 Linux or Android host` on stderr and exits 125. It starts no child and prints nothing on stdout.
 - On aarch64 Linux without Android’s seccomp filter, the same checks run. The `SIGSYS` candidates are normally reported as allowed and the order as `not_observed` (D5).
+- On x86_64 Linux the architecture-neutral wrappers are compiled and tested, but `probe::run` still returns `UnsupportedHost` (D9).
 
 ### Kernel facts
 
@@ -396,6 +268,8 @@ The writes happen at the initial stop, and their results are filled in once scri
 `PTRACE_PEEKDATA` uses the raw `ptrace` syscall, which stores the word through `data`, so a word of all ones is not mistaken for an error.
 
 `process_vm_readv` and `process_vm_writev` run in the tracer itself. AOSP allows both. In case a device traps them, the tracer installs a temporary `SIGSYS` handler around those two calls, with `SIGSYS` unblocked, that sets `x0` to `-ENOSYS` and records the trap, then restores the previous handler and mask. The result is reported as `sigsys`.
+
+The guard is architecture-specific and exists only on aarch64. The aarch64 probe installs it around its `process_vm_*` calls. The `process_vm_*` wrappers and `mem.rs` do not install it themselves, so the x86_64 tests call them directly without a guard.
 
 #### 5. Child `/proc`
 
@@ -601,6 +475,19 @@ Internal layout (D13):
 
 The probe logic is compiled on every target so that scripted tests run on x86_64. Only the `sys` implementation of the tracee is limited to aarch64. `probe` drives the tracee through a crate-private trait with operations for waiting, reading and writing registers, setting the syscall number, reading siginfo and syscall info, memory access, procfs, and resuming. Production uses the `sys` implementation. Tests use a scripted one.
 
+Architecture split (D9):
+
+| Code | Compiled on |
+|------|-------------|
+| Architecture-neutral `sys/` wrappers: fork and the handshake with `PTRACE_TRACEME`, bounded wait, `PTRACE_SETOPTIONS`, resume, kill and reap, `PTRACE_GETSIGINFO`, `process_vm_readv` and `process_vm_writev`, `PTRACE_PEEKDATA` and `PTRACE_POKEDATA`, `uname`, and page size | aarch64 Linux, aarch64 Android, and x86_64 Linux |
+| `mem.rs` and `procfs.rs` | aarch64 Linux, aarch64 Android, and x86_64 Linux |
+| The raw aarch64 child script, regset reads and writes, `NT_ARM_SYSTEM_CALL`, `PTRACE_GET_SYSCALL_INFO`, the temporary `SIGSYS` guard, and the real tracee used by `probe::run` | aarch64 Linux and aarch64 Android |
+
+- The shared handshake is one implementation. It issues its syscalls through a small raw syscall primitive for each architecture: `svc #0` on aarch64 and `syscall` on x86_64. The x86_64 primitive is used only by the handshake and the test child. It follows the same `asm!` rules, with `rax` as the in-out operand and `rcx` and `r11` clobbered.
+- The fork wrapper takes the body the child runs after the handshake. On aarch64 the probe passes its script. Tests pass a test-only body.
+- `PTRACE_PEEKDATA` and `PTRACE_POKEDATA` use the host’s `ptrace` syscall number.
+- In a non-test x86_64 build the neutral wrappers have no caller. Allow `dead_code` for them on that target only.
+
 `tracer`, `seccomp`, `syscalls`, `scratch`, and `elf` stay stubs. `PtraceBackend::exec` keeps returning its stub error.
 
 `crates/backend-ptrace/Cargo.toml` adds `libc = "0.2"`, which is already in `Cargo.lock`. The crate root denies `unsafe_code` outside `sys`.
@@ -633,13 +520,25 @@ On every host:
 - Layout tests for the UAPI structures: `user_pt_regs` is 272 bytes, `ptrace_syscall_info` fields are at the offsets above, and the `SIGSYS` fields are decoded from a hand-built 128-byte siginfo.
 - `crates/cli/tests/selftest.rs` runs the built binary. On a non-aarch64 host it expects 125 and the unsupported-host message. On aarch64 it expects a complete report whose `probe.result` agrees with the exit status.
 
+On x86_64 Linux and on aarch64, real tests in `backend-ptrace` exercise the architecture-neutral wrappers against a child forked with the shared handshake. The test-only child body makes one `getpid` call and then `exit_group(0)`, or blocks forever for the timeout test.
+
+- The handshake stops the child with `SIGSTOP`, and `PTRACE_SETOPTIONS` with `TRACESYSGOOD | EXITKILL` succeeds.
+- `PTRACE_GETSIGINFO` at that stop reports `SIGSTOP`.
+- Resuming with `PTRACE_SYSCALL` produces syscall stops reported as `SIGTRAP | 0x80`, and the child then exits 0.
+- `process_vm_readv` and `PTRACE_PEEKDATA`, through `mem.rs`, read a known pattern from the child. A word of all ones reads back correctly through `PTRACE_PEEKDATA`.
+- `process_vm_writev` and `PTRACE_POKEDATA`, through `mem.rs`, write a value that reads back from the child and leaves the parent’s copy unchanged. These calls run without the `SIGSYS` guard.
+- `procfs::cwd` returns `/` and `procfs::fd_path` returns `/dev/null` for the child’s known descriptor.
+- A bounded wait on a blocked child times out at its deadline.
+- Killing and reaping a stopped child leaves no child behind, and dropping the guard does the same.
+- `uname` returns a nonempty release, and the page size is a power of two of at least 4096.
+
 On aarch64 hosts only, `#[cfg(target_arch = "aarch64")]` tests in `backend-ptrace` run the real probe:
 
 - A normal run passes `traceme`, `regsets`, `syscall_stops`, `memory_read`, `memory_write`, `proc_cwd`, `proc_fd`, and `cancel`.
 - A test-only option makes the child call `prctl(PR_SET_NO_NEW_PRIVS, 1)` and then install a seccomp filter before `PTRACE_TRACEME` that traps `set_robust_list` and `-1` with `SECCOMP_RET_TRAP`. The test expects `sigsys.set_robust_list=trapped`, `sigsys_order=pass`, and `cancel=pass`. `cancel_sigsys` may be `raised` or `not_raised` depending on the kernel.
 - A test-only option makes the child hang, and a shortened deadline produces a `timeout` failure with no child left behind.
 
-The test-only options are compiled only under `#[cfg(test)]`. Real-probe tests assume the host allows tracing a child.
+The test-only options and the test child body are compiled only under `#[cfg(test)]`. The real wrapper and probe tests assume the host allows tracing a child.
 
 Because the development machine is x86_64, `verify` also type-checks the aarch64 code:
 
@@ -686,14 +585,15 @@ Host tests must cover at least the following.
 10. **Timeout and cleanup:** a tracee that never stops produces `timeout`, and the child is killed and reaped.
 11. **Output:** rendered output starts with `probe.version=1`, ends with `probe.result`, and has one `key=value` pair per line.
 12. **Exit status:** a passing report exits 0, a report with a failed check exits 1, and a setup error exits 125.
-13. **Boundaries:** `oci-core`, `runtime-api`, and `backend-proot` are unchanged. `unsafe` in `backend-ptrace` appears only in `src/sys/`. `PtraceBackend::exec` still returns its stub error.
-14. **Workspace:** `cargo fmt --all -- --check`, `cargo build --workspace`, and `cargo test --workspace` succeed, and the two aarch64 `cargo check` commands succeed. The device tests are reported as ignored.
+13. **Neutral wrappers:** the real wrapper tests are built for both x86_64 Linux and aarch64 and pass on the host running `verify`, covering the handshake, options, siginfo, resume, both memory paths, procfs, bounded wait, kill and reap, `uname`, and page size.
+14. **Boundaries:** `oci-core`, `runtime-api`, and `backend-proot` are unchanged. `unsafe` in `backend-ptrace` appears only in `src/sys/`. `PtraceBackend::exec` still returns its stub error.
+15. **Workspace:** `cargo fmt --all -- --check`, `cargo build --workspace`, and `cargo test --workspace` succeed, and the two aarch64 `cargo check` commands succeed. The device tests are reported as ignored.
 
 Manual device acceptance: on a phone, `cargo test -p graft --test device_probe -- --ignored --nocapture` reports `1 passed`, and its output is saved.
 
 ## How this fits the roadmap
 
-`ptrace-device-probe` is the first Phase 2 feature. `ptrace-path-slice` reuses its `sys`, `mem`, and `procfs` code and starts after one phone result is recorded (D14). `ptrace-sigsys` uses the recorded order and cancel behavior. `ops-device-matrix` collects this output for a 4 KB phone and a 16 KB device. `cli-selftest` later fills in bare `graft selftest` and can include this report. `cli-backend-select` can use `probe::run` as the startup check that Section 6 describes.
+`ptrace-device-probe` is the first Phase 2 feature and is implemented now, ahead of the Phase 1 device run (D1). `ptrace-path-slice` reuses its `sys`, `mem`, and `procfs` code. It starts only after both gates are met: `device_run` has passed on a phone (D1), and one phone’s probe output has been recorded (D14). `ptrace-sigsys` uses the recorded order and cancel behavior. `ops-device-matrix` collects this output for a 4 KB phone and a 16 KB device. `cli-selftest` later fills in bare `graft selftest` and can include this report. `cli-backend-select` can use `probe::run` as the startup check that Section 6 describes.
 
 ## Layer ownership
 
@@ -704,7 +604,7 @@ Manual device acceptance: on a phone, `cargo test -p graft --test device_probe -
 | `backend` | #52 | **Implement** `sys/`, `mem.rs`, `procfs.rs`, and `probe.rs` in `crates/backend-ptrace`, with their tests. |
 | `cli` | #53 | **Implement** the parser change, `crates/cli/src/selftest.rs`, `crates/cli/tests/selftest.rs`, and `crates/cli/tests/device_probe.rs`. |
 | `verify` | #54 | **Run** workspace format, build, and test, the aarch64 type-checks, and the acceptance list. Record the phone run as manual (D14). |
-| `docs` | #55 | **Update** README, add `docs/decisions/009-ptrace-device-probe.md` and `docs/learn/ptrace-device-probe.md`, and refresh stale status lines in existing lessons. Do not describe Graft as a sandbox. |
+| `docs` | #55 | **Update** README, add `docs/decisions/009-ptrace-device-probe.md` and `docs/learn/ptrace-device-probe.md`, refresh stale status lines in existing lessons, and record the `ptrace-path-slice` gates in `docs/feature-backlog.md`. Do not describe Graft as a sandbox. |
 
 ## Teaching (spec-level)
 
@@ -735,14 +635,15 @@ Include host examples that run with `sh`, `python3`, `cc`, or `rustc`, and one p
 The `docs` task also:
 
 - Adds `docs/decisions/009-ptrace-device-probe.md` with context, decision, alternatives considered, and consequences.
+- Updates `docs/feature-backlog.md` so the Phase 2 gate and the **Next to implement** line say that `ptrace-path-slice` starts only after the Phase 1 `device_run` test has passed on a phone (D1) and one phone’s probe output has been recorded (D14). Adds a short note to `docs/decisions/005-cli-run.md` pointing to ADR 009 for that change.
 - Adds the lesson to `docs/learn/README.md` and updates its `backend-ptrace` and `graft` status rows.
 - Updates stale status lines and stub-reading exercises in `docs/learn/android-host-and-device-probe.md`, `docs/learn/aarch64-ptrace-tracer.md`, `docs/learn/syscall-cancel-and-sigsys.md`, `docs/learn/cargo-workspace-and-crate-boundaries.md`, `docs/learn/fd-and-cwd-tracking.md`, `docs/learn/scratch-memory.md`, and `docs/learn/graft-cli-and-runtime-backend.md`.
 
 ## Touchpoints
 
 - Likely edits: `crates/backend-ptrace/Cargo.toml`, `Cargo.lock`, `crates/backend-ptrace/src/lib.rs`, `src/sys/mod.rs` and new files under `src/sys/`, `src/mem.rs`, `src/procfs.rs`, new `src/probe.rs`, `crates/cli/src/args.rs`, `crates/cli/src/main.rs`, new `crates/cli/src/selftest.rs`, new `crates/cli/tests/selftest.rs`, and new `crates/cli/tests/device_probe.rs`.
-- Docs edits: `README.md` (status, the probe command, host and device test commands), new `docs/decisions/009-ptrace-device-probe.md`, new `docs/learn/ptrace-device-probe.md`, and the lessons listed under **Teaching**.
-- Host tests vs device tests: sequencing, classification, rendering, and parsing run on any host. The real probe runs on aarch64 hosts. Android’s own seccomp behavior is observed on a phone.
+- Docs edits: `README.md` (status, the probe command, host and device test commands), new `docs/decisions/009-ptrace-device-probe.md`, new `docs/learn/ptrace-device-probe.md`, `docs/feature-backlog.md`, `docs/decisions/005-cli-run.md`, and the lessons listed under **Teaching**.
+- Host tests vs device tests: sequencing, classification, rendering, and parsing run on any host. The architecture-neutral wrappers run for real on x86_64 Linux and aarch64. The real probe runs on aarch64 hosts. Android’s own seccomp behavior is observed on a phone.
 - Must not contradict [README.md](../../README.md) workspace boundaries (`oci-core` stays free of ptrace).
 
 Current state (do not pretend stubs work):
@@ -753,7 +654,10 @@ Current state (do not pretend stubs work):
 
 ## Risks
 
-- The aarch64 ptrace code is type-checked but not executed on the x86_64 development machine (D9).
+- The x86_64 development machine executes the architecture-neutral wrappers, but the aarch64 child script, regset access, `PTRACE_GET_SYSCALL_INFO`, and the `SIGSYS` guard are only type-checked there (D9).
+- The x86_64 raw syscall primitive is extra code that exists only for testing.
+- The real wrapper tests fail on a host that denies ptrace of a child, and the unguarded `process_vm_*` tests would end the test process if a host trapped those calls with `SIGSYS`.
+- This feature can finish before the Phase 1 device run has passed. `ptrace-path-slice` remains gated on that run (D1).
 - A debug build can insert calls into the child script, for example panic paths. The script must avoid them, and the tracer fails on any unexpected syscall.
 - Running `graft selftest --probe` under `strace` or another tracer makes `PTRACE_TRACEME` fail.
 - A container or hardened host may apply a seccomp policy other than Android’s. The probe reports what it sees.
@@ -772,6 +676,10 @@ Current state (do not pretend stubs work):
 - Cross-compiled release builds (`ops-android-build`)
 - Seccomp acceleration
 - Marking `ptrace-device-probe` implemented or ✅ in the backlog during spec
+
+## Open decisions
+
+None. Every choice for this feature is in **Locked decisions** and **Behavior spec**.
 
 ---
 
@@ -804,4 +712,4 @@ Current state (do not pretend stubs work):
 - The report covers tracing, regsets, `GET_SYSCALL_INFO`, a `dup3` cancel, memory access, child `/proc`, and `SIGSYS` for 20 syscalls.
 - A trapped call is expected as entry stop, exit stop, then `SIGSYS`. A `SIGSYS` after a `-1` cancel is swallowed and `x0` is restored.
 - The probe and the first reusable wrappers live in `backend-ptrace`. `oci-core` and `runtime-api` are unchanged, and `cli` only parses and prints.
-- D1–D14 are open. Implementation waits until the user locks them.
+- D1–D14 are locked, and no open decisions remain. The probe is implemented now, and `ptrace-path-slice` waits for a passing `device_run` and one recorded phone probe result.
