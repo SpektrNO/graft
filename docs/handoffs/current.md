@@ -84,15 +84,15 @@ These points were settled by earlier features. `cli-detach` builds on them.
 
 ## Locked decisions
 
-The user accepted D1–D19 on 2026-12-28. Implement them as written.
+The user accepted D1–D19 on 2026-12-28, and later that day set D7 to a 10 MiB rotating log. Implement them as written.
 
 - **D1. Command names.** `graft run -d` or `--detach` starts a detached container. `graft ps`, `graft logs ID`, and `graft stop ID` manage it. `-d` reuses every existing `graft run` flag.
 - **D2. Container identifier.** Each detached container gets a new 12-character lowercase hexadecimal id. Commands require the full id. There are no container names.
 - **D3. Start command return.** `graft run -d` returns after pull, extract, and preparation have finished and `proot` has been spawned. Setup errors appear on the terminal and exit 125. Success prints the id on stdout and exits 0. A guest that exits immediately after starting is still a successful start, and its status is kept in the record (D8).
 - **D4. Control channel.** A state file under the store holds status, and signals to the supervisor request a stop. There is no control socket.
 - **D5. Liveness check.** The supervisor holds an exclusive `flock` on a lock file in its record for its whole life. A free lock means the supervisor is gone. The start time is also recorded so that `graft stop` can confirm which process it signals.
-- **D6. Log format.** One file. Guest stdout and stderr are connected directly to it and written as raw bytes in the order the guest writes them. `graft tui` does not mark stderr lines for a detached container.
-- **D7. Log size.** No limit. The log grows until the container ends. The README warns that a chatty server can fill phone storage.
+- **D6. Log format.** One interleaved log. Guest stdout and stderr share one pipe, and their raw bytes are stored in the order the guest writes them. `graft tui` does not mark stderr lines for a detached container.
+- **D7. Log size.** The log is capped at 10 MiB. The supervisor copies output from the pipe into the log. When the log reaches 10 MiB, the supervisor rotates it and keeps the most recent 5 MiB, so the retained log holds between 5 and 10 MiB of the latest output.
 - **D8. Records after a container ends.** Remove the container directory at once. Keep the state file and log with the exit status until `graft rm ID` removes them.
 - **D9. `graft ps`.** Show running detached containers. `graft ps -a` also shows finished records.
 - **D10. `graft logs`.** `graft logs ID` writes the whole log to stdout. `-f` keeps following until the container ends or the user interrupts.
@@ -139,12 +139,14 @@ graft tui [--attach ID]
 ```text
 <store>/detached/<id>/state.json
 <store>/detached/<id>/log
+<store>/detached/<id>/log.<generation>
 <store>/detached/<id>/lock
 <store>/detached/.cleanup
 ```
 
 - `<store>/detached/` is created on the first detached start with mode `0700`. Each `<id>/` is `0700`, and its files are `0600`.
 - Records live outside `<store>/containers/`, so the log survives removal of the container directory.
+- `log` is a relative symlink to the current `log.<generation>` file. Only one generation is kept.
 - `lock` is an empty file that the supervisor holds with an exclusive `flock` (D5). The descriptor is close-on-exec, so `proot` does not inherit it.
 - `.cleanup` is a lock file that serializes removal of records.
 
@@ -183,7 +185,7 @@ The command the user typed is the launcher. The supervisor is the same `graft` b
 8. The supervisor prepares the container from the given manifest digest with no host `TERM` and no host terminal bind. It never contacts a registry.
 9. The supervisor checks that the launcher is still connected. If the launcher has gone, it removes the container and the staging directory and exits.
 10. The supervisor starts the backend. Once `proot` is spawned, it writes `state.json` with `status: running`, renames the staging directory to `<store>/detached/<id>/`, and reports readiness to the launcher.
-11. The supervisor points its own stdin at `/dev/null` and its own stdout and stderr at `log`.
+11. The supervisor points its own stdin, stdout, and stderr at `/dev/null`. Its own messages go through the log writer, so they count toward the cap.
 12. The launcher prints `<id>` on stdout and exits 0 (D3).
 
 Startup channel:
@@ -215,10 +217,33 @@ A failure before readiness removes the staging directory and any prepared contai
 
 ### Log file
 
-- `log` is opened with `O_APPEND`. `proot`’s stdout and stderr are both connected to it, and its stdin is `/dev/null` (D6).
-- Bytes are stored unchanged. The file has no size limit (D7).
-- The file is never renamed or truncated while the record exists, so a reader can keep one open descriptor and remember its offset.
+- `proot`’s stdout and stderr are both connected to the write end of one pipe, and its stdin is `/dev/null` (D6).
+- A reader thread in the supervisor copies bytes from that pipe into the log, unchanged and in the order read. After `proot` exits, the thread drains what is left for up to 1 second, as `exec_captured` does.
+- The log starts as `log.0`, and `log` points to it. Generations count up by one.
+- The writer appends to the current generation and never truncates or rewrites it.
 - A program that buffers stdout when it is not writing to a terminal may show output late.
+
+Rotation (D7):
+
+1. When the current generation reaches exactly 10 MiB, the writer creates `log.<next>` with mode `0600` and copies the last 5 MiB of the current generation into it.
+2. It creates a temporary symlink to `log.<next>` and renames that symlink over `log`, so `log` always names a complete generation.
+3. It unlinks the previous generation. Readers that still have it open can finish reading it.
+4. The rest of the chunk is appended to the new generation.
+
+The retained log is therefore never larger than 10 MiB. During rotation the record briefly holds up to 15 MiB. The cut is at a byte offset and may fall inside a line.
+
+The writer serializes appends and rotation with one mutex. When the record is renamed out of staging, the writer’s directory path is updated under that mutex. If writing or rotating fails, for example on a full disk, the writer drops the affected bytes and keeps draining the pipe, so the guest does not block.
+
+### Following the log
+
+`detach::LogTail` is shared by `graft logs -f` and `graft tui --attach`. It holds an open descriptor for one generation, that generation’s number, and its offset.
+
+1. To open, read the target of `log`, accept only a name of the form `log.<digits>`, and open that file. If the file vanished because of a rotation, retry.
+2. On each poll, read the bytes available on the held descriptor.
+3. Once the held descriptor is at its end, check the target of `log`. If it is the same generation, wait for the next poll.
+4. If the target is the next generation, read the held descriptor to its end once more, because the writer finishes a generation before publishing the next. Then open the next generation and continue at offset 5 MiB, skipping the bytes already read. Output is neither lost nor repeated. If that generation has already been replaced, treat it as step 5.
+5. If the target is two or more generations ahead, the reader fell behind. Finish the held descriptor, report a gap, and continue at offset 0 of the current generation.
+6. If `log` is gone because the record was removed, finish the held descriptor and stop.
 
 ### List
 
@@ -236,9 +261,10 @@ ID            PID    STATUS    UPTIME  IMAGE
 
 ### Logs
 
-`graft logs ID` runs stale cleanup and copies the whole of `log` unchanged to stdout (D10).
+`graft logs ID` runs stale cleanup and copies the whole retained log unchanged to stdout (D10). After a rotation, that is the most recent 5 to 10 MiB.
 
-- `-f` then polls every 100 ms for new bytes. It ends after the supervisor’s lock is free and the remaining bytes have been copied. Ctrl-C ends only `graft logs`.
+- `-f` then polls `LogTail` every 100 ms for new bytes and follows rotations as described in **Following the log**. A gap prints `graft: warning: some log output was dropped` on stderr, and stdout continues with the current generation.
+- `-f` ends after the supervisor’s lock is free and the remaining bytes, including any final rotation, have been copied. Ctrl-C ends only `graft logs`.
 - `-f` on a finished record copies the log and returns.
 - The reader keeps the descriptor open, so a concurrent `graft rm` does not cut off bytes already written.
 - A closed stdout, as with `| head`, ends the command with status 0.
@@ -289,11 +315,13 @@ Liveness is probed with a non-blocking shared `flock`, so two readers do not mis
 
 - It requires a terminal, like plain `graft tui`. It runs stale cleanup and resolves the id before entering the alternate screen, so an unknown id is an ordinary 125 error.
 - The screen shows the status, the id and image, Stop and Quit buttons, the log, and key hints. The image and credential fields and Pull again are absent.
-- On open, it reads at most the last 1 MiB of `log`, dropping the first partial line when it started mid-file. It then reads new bytes on each 50 ms tick, up to 64 KiB per tick.
+- On open, it reads at most the last 1 MiB of the current generation, dropping the first partial line when it started mid-file. It then reads new bytes from `LogTail` on each 50 ms tick, up to 64 KiB per tick.
+- Rotation is followed as described in **Following the log**. The viewer moves to the next generation only after it has consumed the held one, even when that takes several ticks. The same `LineSplitter` continues across a rotation, so a line split by it stays whole.
+- On a gap, the viewer flushes its pending partial line, shows `graft: some log output was dropped`, and continues with the current generation. Lines already on screen stay.
 - Bytes pass through the existing `LineSplitter` and `Log`, so sanitizing, wrapping, scrolling, and the 2000-line limit are unchanged. All lines are shown without the `ERR` mark (D6).
 - Stop sends one stop request to the supervisor. A second Stop sends another, which kills the guest.
 - Quit, and `SIGHUP`, `SIGINT`, or `SIGTERM` sent to the viewer, close the viewer and leave the container running. Ctrl-C acts as Stop, as it does in plain `graft tui`.
-- When the supervisor’s lock is free, the viewer reads the remaining bytes, flushes a trailing partial line, and shows `graft: exited with status <n>`, the recorded error, or `graft: container <id> is gone` if the record was removed. The state becomes Exited.
+- When the supervisor’s lock is free, the viewer reads the remaining bytes, including any final rotation, flushes a trailing partial line, and shows `graft: exited with status <n>`, the recorded error, or `graft: container <id> is gone` if the record was removed. The state becomes Exited.
 - Attaching to a finished record shows its log and exit status.
 - The viewer reads only the state file, the lock, and the log. It does not depend on which backend the supervisor runs.
 
@@ -315,13 +343,13 @@ Liveness is probed with a non-blocking shared `flock`, so two readers do not mis
 
 `cli-detach` needs these changes in `backend-proot`. `exec` and `exec_captured` keep their behavior.
 
-1. **Detached execution.** A new `ProotBackend::exec_detached` builds the same `proot` command, connects stdin to `/dev/null` and stdout and stderr to the log file, and starts `proot` in its own process group.
+1. **Detached execution.** A new `ProotBackend::exec_detached` builds the same `proot` command, connects stdin to `/dev/null` and stdout and stderr to one shared pipe, and starts `proot` in its own process group. One reader thread passes the pipe’s bytes to an output callback while the backend waits. The backend does not know about the log file or rotation.
 2. **Spawn notification.** `exec_detached` calls back with `proot`’s process id right after spawning it, so the supervisor can record it and report readiness. The existing `Capture.started` hook runs before the spawn and cannot report a spawn failure.
 3. **Supervisor signals.** A new `SupervisorSignals` guard installs handlers for `SIGTERM`, `SIGINT`, `SIGHUP`, and `SIGQUIT` even when they were ignored, counts them, and installs a handler that discards `SIGUSR1` and `SIGUSR2`. Handlers are used throughout because `exec` resets a handler to the default, while `SIG_IGN` would be inherited by the guest. `ShutdownSignals` keeps its current behavior for `graft tui`.
 4. **Stop handling.** The detached wait loop turns each counted signal into a stop request and reuses the existing `SIGTERM`-then-kill logic. A signal received before the spawn prevents the spawn and returns `128 + SIGTERM`.
 5. **Parent-death signal.** `exec_detached` sets `PR_SET_PDEATHSIG` to `SIGKILL` in the child before `exec`, then checks that the parent is still the supervisor. This is the first use of `pre_exec` in `backend-proot`, and the closure lives in `sys.rs` and calls only async-signal-safe functions (D12).
 
-`backend-ptrace` is unchanged. When the native backend exists, its detached entry point should accept the same log file, signal source, and spawn callback, and run its tracer loop on the supervisor’s main thread.
+`backend-ptrace` is unchanged. When the native backend exists, its detached entry point should accept the same output callback, signal source, and spawn callback, and run its tracer loop on the supervisor’s main thread.
 
 ## Crate contract
 
@@ -332,7 +360,7 @@ Exact internal names may vary. The public entry points below must exist.
 | Field / API | Type | Source | Notes |
 |-------------|------|--------|-------|
 | `ProotBackend::exec_detached(&spec, &DetachedRun)` | `Result<i32, String>` | supervisor | Holds `EXEC_LOCK` like the other entry points. |
-| `DetachedRun.log` | `&File` | supervisor | Opened for appending. Cloned for stdout and stderr. |
+| `DetachedRun.output` | `&(dyn Fn(&[u8]) + Sync)` | supervisor | Receives the combined stdout and stderr bytes in order. The supervisor passes them to the log writer. |
 | `DetachedRun.signals` | `&SupervisorSignals` | supervisor | Source of stop requests. |
 | `DetachedRun.spawned` | `&dyn Fn(u32) -> Result<(), String>` | supervisor | Called once with `proot`’s process id. An error kills `proot`’s process group and is returned. |
 | `DetachedRun.grace` | `Duration` | supervisor | 10 seconds in production. Tests may shorten it. |
@@ -358,7 +386,8 @@ Exact internal names may vary. The public entry points below must exist.
 | `detach::supervise` | supervisor sequence | internal command | Owns the container from preparation to removal. |
 | `detach::run_backend` | the one call to `ProotBackend::exec_detached` | supervisor | The only place the supervisor names a backend (D18). |
 | `detach::records` | read, list, sweep, remove | `<store>/detached` | Shared by the commands and the viewer. |
-| `detach::LogTail` | open descriptor and offset | `log` | Shared by `graft logs -f` and the viewer. |
+| `detach::LogWriter` | append and rotate | output callback | Enforces the 10 MiB cap. The cap is a parameter so tests can use a smaller one. |
+| `detach::LogTail` | open descriptor, generation, and offset | `log` | Shared by `graft logs -f` and the viewer. Reports bytes and gaps. |
 | `detach::request_stop` | one `SIGTERM` to a verified supervisor | `state.json` | Shared by `graft stop` and the viewer. |
 | `sys` | private module | `libc` | The only `unsafe` code in the `graft` binary: `setsid`, `flock`, `kill`, and `dup2`. |
 
@@ -380,7 +409,7 @@ Suggested layout: `src/detach/mod.rs`, `src/detach/record.rs`, `src/detach/super
 Host tests run on Linux and on Termux without `proot` or network access.
 
 - Parser tests in `crates/cli/src/args.rs`.
-- Record, liveness, and tail tests in `crates/cli/src/detach/`.
+- Record, liveness, log writer, and tail tests in `crates/cli/src/detach/`. Rotation tests use a small cap.
 - Viewer tests in `crates/cli/src/tui/tests.rs`, driving the viewer state without a terminal.
 - `crates/cli/tests/detach.rs`, which starts the built binary through `env!("CARGO_BIN_EXE_graft")` with the fixture, fake registry, and fake `proot` from `crates/cli/tests/common/mod.rs`.
 - `backend-proot` tests for `exec_detached` and `SupervisorSignals` in `tests/backend.rs` and `tests/signals.rs`.
@@ -435,18 +464,19 @@ Host tests must cover at least the following.
 5. **Abandoned start:** if the startup channel closes before readiness, the supervisor leaves no record and no container.
 6. **Credentials:** `GRAFT_REGISTRY_*` values are absent from the supervisor’s environment, `state.json`, and `log`.
 7. **Guest setup:** the fake `proot` receives the `-e`, `-w`, and `-v` values and the command, no host `TERM`, and an empty stdin.
-8. **Log:** stdout and stderr from the fake `proot` both appear in `log` and in `graft logs`. `graft logs -f` prints later output and returns after the container ends.
-9. **List:** `graft ps` shows running records only, `graft ps -a` also shows finished ones with their exit status, and `graft ps` on a missing store creates nothing.
-10. **Exit:** a fake `proot` that exits 7 leaves an `exited` record with `exit_code` 7 and no container directory.
-11. **Stop:** `graft stop` delivers `SIGTERM` to the guest and returns after cleanup. A guest that ignores `SIGTERM` is killed after the grace period. Stopping a finished record exits 125.
-12. **Signals:** a supervisor started with `SIGTERM` ignored still stops on `graft stop`.
-13. **Remove:** `graft rm` deletes a finished record and refuses a running one.
-14. **Stale cleanup:** after `SIGKILL` of the supervisor, the fake `proot` ends, and the next `graft ps` removes the record and container directory and prints the warning. A malformed record is removed. An unrelated directory under `<store>/containers/` is kept.
-15. **PID reuse:** a record whose `supervisor_pid` names a live process with a different start time is never signaled.
-16. **Several containers:** two detached containers run at once and stop independently.
-17. **Viewer:** `graft tui --attach` shows existing and new log lines, Quit leaves the container running, Stop ends it, and the exit status is shown. An unknown id exits 125 before the screen opens. Plain `graft tui` tests pass unchanged.
-18. **Boundaries:** `cargo tree -p oci-core` shows no `runtime-api` or backend dependency. `runtime-api` and `backend-ptrace` are unchanged.
-19. **Workspace:** `cargo fmt --all -- --check`, `cargo build --workspace`, and `cargo test --workspace` succeed. The device tests are reported as ignored.
+8. **Log:** stdout and stderr from the fake `proot` both appear in `log` and in `graft logs`. `graft logs -f` prints later output and returns after the container ends. A fake `proot` that alternates writes to stdout and stderr produces that same order in the log.
+9. **Rotation:** writing past the cap leaves one generation no larger than the cap, holding the most recent bytes. `LogTail` across one rotation returns every byte once and in order. Across two or more rotations it reports a gap and continues with the current generation. The viewer keeps a line that spans a rotation intact and shows the gap message.
+10. **List:** `graft ps` shows running records only, `graft ps -a` also shows finished ones with their exit status, and `graft ps` on a missing store creates nothing.
+11. **Exit:** a fake `proot` that exits 7 leaves an `exited` record with `exit_code` 7 and no container directory.
+12. **Stop:** `graft stop` delivers `SIGTERM` to the guest and returns after cleanup. A guest that ignores `SIGTERM` is killed after the grace period. Stopping a finished record exits 125.
+13. **Signals:** a supervisor started with `SIGTERM` ignored still stops on `graft stop`.
+14. **Remove:** `graft rm` deletes a finished record and refuses a running one.
+15. **Stale cleanup:** after `SIGKILL` of the supervisor, the fake `proot` ends, and the next `graft ps` removes the record and container directory and prints the warning. A malformed record is removed. An unrelated directory under `<store>/containers/` is kept.
+16. **PID reuse:** a record whose `supervisor_pid` names a live process with a different start time is never signaled.
+17. **Several containers:** two detached containers run at once and stop independently.
+18. **Viewer:** `graft tui --attach` shows existing and new log lines, Quit leaves the container running, Stop ends it, and the exit status is shown. An unknown id exits 125 before the screen opens. Plain `graft tui` tests pass unchanged.
+19. **Boundaries:** `cargo tree -p oci-core` shows no `runtime-api` or backend dependency. `runtime-api` and `backend-ptrace` are unchanged.
+20. **Workspace:** `cargo fmt --all -- --check`, `cargo build --workspace`, and `cargo test --workspace` succeed. The device tests are reported as ignored.
 
 Manual device acceptance: on a phone, `cargo test -p graft --test device_detach -- --ignored --nocapture` reports `1 passed`, and the manual phone checks are recorded.
 
@@ -469,10 +499,11 @@ The `docs` task adds `docs/learn/cli-detach.md` in the existing lesson format: w
 
 - **Sessions and process groups.** What `setsid` changes, why closing a terminal sends `SIGHUP`, and why the supervisor needs its own session.
 - **Re-executing a program.** Why Graft starts its own binary again instead of forking a Rust process, and how a socket pair reports startup success.
-- **File descriptors and redirection.** Connecting stdout and stderr to one append-only file, and why an inherited descriptor can keep a pipe open.
+- **File descriptors and redirection.** Connecting stdout and stderr to one pipe, and why an inherited descriptor can keep a pipe open.
+- **Log rotation.** Capping a log by replacing it with a new generation that keeps the newest bytes.
 - **Liveness.** `flock` as a lock the kernel releases on exit, process id reuse, and start times in `/proc/<pid>/stat`.
 - **Stopping a process tree.** `SIGTERM`, a grace period, `SIGKILL` to a process group, and `PR_SET_PDEATHSIG`.
-- **Tailing a file.** Remembering an offset and polling for new bytes.
+- **Tailing a file.** Remembering an offset, polling for new bytes, and continuing across a rotation.
 - **Android background limits.** Doze, battery optimization, wake locks, and the phantom process limit.
 
 Include host examples that run with `sh`, `python3`, or `rustc`, and one phone exercise that starts a detached server and checks it after the screen has been off.
@@ -480,7 +511,7 @@ Include host examples that run with `sh`, `python3`, or `rustc`, and one phone e
 ## Touchpoints
 
 - Likely edits: `crates/cli/Cargo.toml`, `Cargo.lock`, `crates/cli/src/main.rs`, `crates/cli/src/args.rs`, `crates/cli/src/run.rs`, new `crates/cli/src/detach/` and `crates/cli/src/sys.rs`, `crates/cli/src/tui/`, new `crates/cli/tests/detach.rs` and `crates/cli/tests/device_detach.rs`, `crates/cli/tests/common/mod.rs`, `crates/backend-proot/src/lib.rs`, `capture.rs`, `signals.rs`, `sys.rs` and their tests, and `crates/oci-core/src/container.rs`, `store.rs`, and `lib.rs`.
-- Docs edits: `README.md` (status, detached commands, host and device test commands, phone checks, the log size warning from D7, and the wake lock advice from D17), new `docs/decisions/008-cli-detach.md`, new `docs/learn/cli-detach.md`, `docs/learn/README.md`, and short notes in `docs/decisions/004-proot-backend.md` and `docs/decisions/007-graft-tui.md` pointing to ADR 008.
+- Docs edits: `README.md` (status, detached commands, host and device test commands, phone checks, the 10 MiB log cap from D7, and the wake lock advice from D17), new `docs/decisions/008-cli-detach.md`, new `docs/learn/cli-detach.md`, `docs/learn/README.md`, and short notes in `docs/decisions/004-proot-backend.md` and `docs/decisions/007-graft-tui.md` pointing to ADR 008.
 - Host tests vs device tests: the lifecycle, records, cleanup, and viewer run on the host with a fake `proot`. A real server, Doze, and the phantom process limit are checked on a phone.
 - Must not contradict [README.md](../../README.md) workspace boundaries (`oci-core` stays free of ptrace).
 
@@ -494,7 +525,7 @@ Current state (do not pretend stubs work):
 ## Risks
 
 - The detached wait loop reuses the existing 10 ms polling, which wakes the supervisor 100 times a second for as long as a container runs. This costs battery on a phone. A blocking wait can replace it later without changing the commands.
-- An unlimited log can fill storage (D7).
+- Output older than the retained 5 to 10 MiB is discarded (D7). Each finished record can still hold up to 10 MiB.
 - Finished records accumulate until `graft rm` (D8).
 - The guest runs as the same user and can read or change `<store>/detached/`. The records are bookkeeping, not protection.
 - `PR_SET_PDEATHSIG` and `flock` on Android storage should be confirmed by the device test.
@@ -506,7 +537,7 @@ Current state (do not pretend stubs work):
 - Login or `exec` into a running container (D16)
 - Tracking foreground `graft run` or plain `graft tui` containers
 - Changing what plain `graft tui` does
-- Port publishing, health checks, and log rotation
+- Port publishing, health checks, and a configurable log size
 - Managing `termux-wake-lock` or Android battery settings (D17)
 - Native backend selection (`cli-backend-select`) and `graft selftest`
 - Marking `cli-detach` implemented or ✅ in the backlog during spec
@@ -543,7 +574,7 @@ None. Every choice for this feature is in **Locked decisions** and **Behavior sp
 ## Handoff summary
 
 - `graft run -d` starts a per-container supervisor in its own session and returns a 12-character id once `proot` is spawned. `graft ps`, `logs`, `stop`, and `rm` manage it.
-- Each record is `<store>/detached/<id>/` with `state.json`, a raw combined `log`, and a `flock`-held `lock`. A free lock on a running record marks it stale.
-- `backend-proot` gains `exec_detached` and `SupervisorSignals`, with file-backed output, a spawn callback, and a parent-death signal. `oci-core` gains removal by id. `runtime-api` is unchanged.
+- Each record is `<store>/detached/<id>/` with `state.json`, a raw combined `log` capped at 10 MiB by rotation, and a `flock`-held `lock`. A free lock on a running record marks it stale.
+- `backend-proot` gains `exec_detached` and `SupervisorSignals`, with one shared output pipe, a spawn callback, and a parent-death signal. `oci-core` gains removal by id. `runtime-api` is unchanged.
 - `graft tui --attach ID` tails the log and leaves the container running on quit.
 - D1–D19 are locked, and no open decisions remain.
