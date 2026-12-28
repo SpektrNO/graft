@@ -19,7 +19,7 @@ On `main`:
 - `crates/oci-core/src/registry.rs` adds `cached_image` and `pull_and_record`.
 - `crates/backend-proot/src/lib.rs` adds `ProotBackend::check_host`.
 
-Backlog id: `cli-run`. Locked choices: [docs/decisions/005-cli-run.md](../decisions/005-cli-run.md). `cli-backend-select` will later make `--backend native` a real choice, and `cli-selftest` covers host checks and the device probe.
+Backlog id: `cli-run`. Locked choices: [docs/decisions/005-cli-run.md](../decisions/005-cli-run.md). `cli-backend-select` will later make `--backend native` a real choice, `graft selftest --probe` runs the device probe ([The device probe](ptrace-device-probe.md)), and `cli-selftest` will later add the full selftest.
 
 ## Where it lives
 
@@ -28,7 +28,7 @@ Backlog id: `cli-run`. Locked choices: [docs/decisions/005-cli-run.md](../decisi
 | Binary | `crates/cli`, package name `graft` |
 | Contract | `crates/runtime-api` |
 | Plan | Decision 5 and Sections 2, 3, and 4 |
-| Status | Implemented with the `proot` backend. The native backend is still a stub. |
+| Status | Implemented with the `proot` backend. The native backend’s `exec` is still a stub; `graft selftest --probe` runs its device probe. |
 | Host tests | Unit tests in `crates/cli/src/` and `crates/cli/tests/run.rs` |
 | Device test | `crates/cli/tests/device_run.rs` |
 | Runs on | **Needs an Android phone** with Termux `proot` for a real guest. The host tests use a fake registry and a fake `proot`. |
@@ -93,7 +93,7 @@ shell ──► graft ──► proot ──► guest
 
 In a foreground run, `ProotBackend` starts `proot` without redirecting stdio, so the guest reads and writes the user’s terminal directly. That is why `-i` and `-t` are unnecessary. Graft allocates no pseudo-terminal of its own.
 
-Because stdout is the guest’s output, Graft writes its own messages to stderr. A pipeline such as `graft run alpine cat /etc/os-release | grep VERSION` then sees only guest output. In a foreground run, help is the one thing Graft prints on stdout. The detached commands print ids, the container list, and logs there.
+Because stdout is the guest’s output, Graft writes its own messages to stderr. A pipeline such as `graft run alpine cat /etc/os-release | grep VERSION` then sees only guest output. In a foreground run, help is the one thing Graft prints on stdout. The detached commands print ids, the container list, and logs there, and `graft selftest --probe` prints its report there.
 
 The guest environment is separate from the host environment. The one host variable Graft forwards is `TERM`, which tells programs what the terminal supports. It is inserted before the user’s `-e` values, so `-e TERM=dumb` wins.
 

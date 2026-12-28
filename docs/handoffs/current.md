@@ -1,9 +1,9 @@
 # Handoff: Device probe for the native ptrace backend
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-28  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** implementation complete
 
 The parent issue currently points Spec at `README.md`. The `ptrace-device-probe` row in [docs/feature-backlog.md](../feature-backlog.md) is newer than the issue title and is authoritative: "`selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` order after the entry stop and on a `-1` cancel". The implementable contract is this handoff, plus the design sources named below. `crates/backend-ptrace` is a stub today, and `graft` has no `selftest` command.
 
@@ -19,7 +19,7 @@ All decisions for this feature are in **Locked decisions**. No open decisions re
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
-There is no `audit` task. `spec` is #49. The spec work is complete, but #49 remains open: this environment’s GitHub token cannot write to issues (`Resource not accessible by integration`), so neither the `status/in-progress` label nor the close could be applied. Mark #49 done when a writer token is available. The parent issue #48 stays open until implementation lands.
+There is no `audit` task. The work for `spec` (#49), `backend` (#52), `cli` (#53), `verify` (#54), and `docs` (#55) is complete, and `oci` (#50) and `runtime` (#51) are skipped no-ops (D12). #49–#55 remain open because this environment’s GitHub token cannot write to issues (`Resource not accessible by integration`). Mark #49–#55 done when a writer token is available. The parent issue #48 stays open until the implementation PR merges.
 
 ## Intent
 
@@ -685,24 +685,39 @@ None. Every choice for this feature is in **Locked decisions** and **Behavior sp
 
 ## Implementation result
 
-*(Developer agent fills this section.)*
-
 ### Changes
 
--
+- `crates/backend-ptrace/src/sys/`: UAPI layouts (`uapi.rs`), architecture-neutral ptrace, wait, memory, and host wrappers (`neutral.rs`), the raw syscall primitives, fork, handshake, and `Child` drop guard (`child.rs`), and the aarch64 regsets, syscall info, `SIGSYS` guard, child script, and real tracee (`aarch64.rs`).
+- `crates/backend-ptrace/src/mem.rs` and `procfs.rs`: tracee memory access and `/proc` link reads.
+- `crates/backend-ptrace/src/probe.rs`: `probe::run`, the report types, the `Tracee` trait, stop classification, the checks, and scripted tests.
+- `crates/backend-ptrace/src/lib.rs` denies `unsafe_code` outside `sys`. `Cargo.toml` adds `libc`.
+- `crates/cli/src/args.rs`, `main.rs`, and `selftest.rs`: `graft selftest --probe`, rendering, and exit status.
+- `crates/cli/tests/selftest.rs` and `crates/cli/tests/device_probe.rs`.
+- Docs: `README.md`, `docs/decisions/009-ptrace-device-probe.md`, `docs/decisions/005-cli-run.md`, `docs/feature-backlog.md`, `docs/learn/ptrace-device-probe.md`, `docs/learn/README.md`, and the stale lesson status lines.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] `cargo fmt --all -- --check` passed.
+- [x] `cargo build --workspace` passed.
+- [x] `cargo test --workspace` passed: 281 passed, 0 failed, 4 ignored device tests.
+- [x] `cargo check -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu` and `--target aarch64-linux-android` passed with no warnings.
+- [x] `cargo clippy -p backend-ptrace --all-targets` on the host and both aarch64 targets reported no warnings.
+- [x] The host examples in `docs/learn/ptrace-device-probe.md` ran successfully.
+- [ ] Manual: run `cargo test -p graft --test device_probe -- --ignored --nocapture` on an aarch64 Termux phone and save its output.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None in behavior. Implementation choices where the spec was silent:
+  - Bounded waits use `waitpid` with `__WALL | WNOHANG` and sleep between polls.
+  - The handshake pipe is also `O_NONBLOCK`, so reading a failure errno cannot hang when another forked test child inherited the write end.
+  - The child reads the write buffers with an `asm!` load and unrolls the candidate list with constant indices, so debug builds put no panic checks on the child path.
+  - When the `cancel` control fails, `cancel` is `fail`, `cancel_sigsys` stays `skip`, and the remaining script still runs.
+  - `dead_code` is also allowed for the probe logic and UAPI layouts on targets other than aarch64 Linux and Android, where only tests call them.
 
 ### Follow-ups
 
--
+- Record one phone’s probe output and a passing `device_run` before starting `ptrace-path-slice`.
+- Close issues #49–#55 with a token that can write to issues.
 
 ---
 

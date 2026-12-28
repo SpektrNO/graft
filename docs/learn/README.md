@@ -1,6 +1,6 @@
 # Learning Graft
 
-These notes teach the Rust, Linux, and operating-system ideas behind Graft. Graft is a userspace OCI runner for unrooted Android (Termux, aarch64). `oci-core` can pull `linux/arm64` images into a blob store, unpack gzip or zstd layers, and prepare a per-container copy with merged image config. `backend-proot` can run that container with Termux `proot`. `graft run` connects those steps into one command, `graft tui` offers them on a terminal screen, and `graft run -d` keeps a container running in the background. The native backend is still a stub.
+These notes teach the Rust, Linux, and operating-system ideas behind Graft. Graft is a userspace OCI runner for unrooted Android (Termux, aarch64). `oci-core` can pull `linux/arm64` images into a blob store, unpack gzip or zstd layers, and prepare a per-container copy with merged image config. `backend-proot` can run that container with Termux `proot`. `graft run` connects those steps into one command, `graft tui` offers them on a terminal screen, and `graft run -d` keeps a container running in the background. `graft selftest --probe` checks whether a device supports the native backend’s tracing. The native backend’s `exec` is still a stub.
 
 Use the documents in the order below. Each one explains one feature in plain language, shows a short example you can run, and ends with exercises and a check.
 
@@ -48,6 +48,7 @@ Start with the workspace, then Phase 1 (pull and run with `proot`), then Phase 2
 18. [Graft terminal screen](graft-tui.md) — raw mode, pipes, process groups, and a worker thread.
 19. [Detached containers](cli-detach.md) — sessions, re-execution, `flock`, log rotation, and tailing.
 20. [Android host and device probe](android-host-and-device-probe.md) — bionic, Termux, page size, and `selftest --probe`.
+21. [The device probe](ptrace-device-probe.md) — how Graft’s probe forks, traces, and reports.
 
 ## What the workspace contains
 
@@ -56,8 +57,8 @@ Start with the workspace, then Phase 1 (pull and run with `proot`), then Phase 2
 | `oci-core` | Registry, store, extract, image config, `vfs_policy` | Anonymous and authenticated pull, store, extract-time path policy, image config merge, and container preparation are implemented |
 | `runtime-api` | `RuntimeSpec`, `BindMount`, `RuntimeBackend` | Types and trait are present; `backend-proot` executes them |
 | `backend-proot` | Phase 1 backend | `exec` runs a `RuntimeSpec` with Termux `proot`; `graft run` calls it, `graft tui` calls `exec_captured`, and detached containers use `exec_detached` |
-| `backend-ptrace` | Phase 2 backend | `exec` returns a stub error; `sys`, `mem`, `scratch`, `elf`, `tracer`, `seccomp`, `procfs`, and `syscalls` are empty modules |
-| `graft` (`crates/cli`) | Command-line entry | `graft run` pulls if needed, prepares a container, runs it with `proot`, and returns the guest’s status; `graft tui` runs the same sequence from a terminal screen; `graft run -d`, `ps`, `logs`, `stop`, and `rm` manage detached containers |
+| `backend-ptrace` | Phase 2 backend | `probe::run` measures a device with the wrappers in `sys`, `mem`, and `procfs`; `exec` returns a stub error; `scratch`, `elf`, `tracer`, `seccomp`, and `syscalls` are empty modules |
+| `graft` (`crates/cli`) | Command-line entry | `graft run` pulls if needed, prepares a container, runs it with `proot`, and returns the guest’s status; `graft tui` runs the same sequence from a terminal screen; `graft run -d`, `ps`, `logs`, `stop`, and `rm` manage detached containers; `graft selftest --probe` prints the device probe report |
 
 Backlog ids in the repository (`oci-registry-pull`, `ptrace-device-probe`, and the rest) match these lessons. Planned work is listed in [../feature-backlog.md](../feature-backlog.md).
 
