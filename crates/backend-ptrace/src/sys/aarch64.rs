@@ -443,7 +443,7 @@ impl probe::Tracee for Tracee {
     }
 
     fn read_mem(&mut self, path: MemPath, addr: u64, buf: &mut [u8]) -> Result<usize, VmError> {
-        let pid = self.pid();
+        let pid = self.child.remote().map_err(VmError::Io)?;
         match path {
             MemPath::Vm => guarded(|| mem::read(mem::Path::ProcessVm, pid, addr, buf)),
             MemPath::Ptrace => mem::read(mem::Path::Ptrace, pid, addr, buf).map_err(VmError::Io),
@@ -451,7 +451,7 @@ impl probe::Tracee for Tracee {
     }
 
     fn write_mem(&mut self, path: MemPath, addr: u64, buf: &[u8]) -> Result<usize, VmError> {
-        let pid = self.pid();
+        let pid = self.child.remote().map_err(VmError::Io)?;
         match path {
             MemPath::Vm => guarded(|| mem::write(mem::Path::ProcessVm, pid, addr, buf)),
             MemPath::Ptrace => mem::write(mem::Path::Ptrace, pid, addr, buf).map_err(VmError::Io),

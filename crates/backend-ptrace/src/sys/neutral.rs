@@ -29,6 +29,22 @@ pub(super) unsafe fn ptrace(request: u32, pid: i32, addr: usize, data: usize) ->
     }
 }
 
+/// A live child process whose memory the tracer may access.
+///
+/// Only the owner of a forked child creates one, and it borrows that owner,
+/// so a write cannot target the tracer's own address space or a reaped pid.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RemotePid<'a>(i32, std::marker::PhantomData<&'a ()>);
+
+impl RemotePid<'_> {
+    /// # Safety
+    /// `pid` must be an unreaped child of this process for the whole
+    /// lifetime `'a`.
+    pub(super) unsafe fn new(pid: i32) -> Self {
+        RemotePid(pid, std::marker::PhantomData)
+    }
+}
+
 pub(crate) fn set_options(pid: i32, options: u32) -> io::Result<()> {
     // SAFETY: PTRACE_SETOPTIONS takes an integer option mask.
     unsafe { ptrace(PTRACE_SETOPTIONS, pid, 0, options as usize) }.map(drop)
@@ -49,14 +65,14 @@ pub(crate) fn siginfo(pid: i32) -> io::Result<SigInfo> {
 
 /// Read one word of tracee memory with the raw ptrace syscall, so a word of
 /// all ones is not mistaken for an error.
-pub(crate) fn peek_word(pid: i32, addr: u64) -> io::Result<u64> {
+pub(crate) fn peek_word(pid: RemotePid<'_>, addr: u64) -> io::Result<u64> {
     let mut word = 0u64;
     // SAFETY: the raw PTRACE_PEEKDATA stores one word through `data`.
     let result = unsafe {
         libc::syscall(
             libc::SYS_ptrace,
             PTRACE_PEEKDATA as libc::c_long,
-            pid as libc::c_long,
+            pid.0 as libc::c_long,
             addr as libc::c_long,
             ptr::addr_of_mut!(word) as libc::c_long,
         )
@@ -68,13 +84,13 @@ pub(crate) fn peek_word(pid: i32, addr: u64) -> io::Result<u64> {
     }
 }
 
-pub(crate) fn poke_word(pid: i32, addr: u64, word: u64) -> io::Result<()> {
+pub(crate) fn poke_word(pid: RemotePid<'_>, addr: u64, word: u64) -> io::Result<()> {
     // SAFETY: PTRACE_POKEDATA takes the word itself as `data`.
     let result = unsafe {
         libc::syscall(
             libc::SYS_ptrace,
             PTRACE_POKEDATA as libc::c_long,
-            pid as libc::c_long,
+            pid.0 as libc::c_long,
             addr as libc::c_long,
             word as libc::c_long,
         )
@@ -101,20 +117,20 @@ fn transferred(result: isize) -> io::Result<usize> {
     }
 }
 
-pub(crate) fn process_vm_readv(pid: i32, addr: u64, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn process_vm_readv(pid: RemotePid<'_>, addr: u64, buf: &mut [u8]) -> io::Result<usize> {
     let local = iovec(buf.as_mut_ptr().cast(), buf.len());
     let remote = iovec(addr as usize as *mut c_void, buf.len());
     // SAFETY: `local` covers `buf`; the kernel validates `remote`.
-    let result = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
+    let result = unsafe { libc::process_vm_readv(pid.0, &local, 1, &remote, 1, 0) };
     transferred(result as isize)
 }
 
-pub(crate) fn process_vm_writev(pid: i32, addr: u64, buf: &[u8]) -> io::Result<usize> {
+pub(crate) fn process_vm_writev(pid: RemotePid<'_>, addr: u64, buf: &[u8]) -> io::Result<usize> {
     let local = iovec(buf.as_ptr() as *mut c_void, buf.len());
     let remote = iovec(addr as usize as *mut c_void, buf.len());
     // SAFETY: `local` covers `buf`, which the kernel only reads; the kernel
     // validates `remote`.
-    let result = unsafe { libc::process_vm_writev(pid, &local, 1, &remote, 1, 0) };
+    let result = unsafe { libc::process_vm_writev(pid.0, &local, 1, &remote, 1, 0) };
     transferred(result as isize)
 }
 
@@ -122,6 +138,9 @@ pub(crate) fn process_vm_writev(pid: i32, addr: u64, buf: &[u8]) -> io::Result<u
 pub(crate) fn wait_until(pid: i32, deadline: Instant) -> io::Result<WaitStatus> {
     let mut pause = Duration::from_micros(20);
     loop {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
         let mut status = 0;
         // SAFETY: `status` is a valid out pointer.
         let result = unsafe { libc::waitpid(pid, &mut status, libc::__WALL | libc::WNOHANG) };
@@ -137,34 +156,29 @@ pub(crate) fn wait_until(pid: i32, deadline: Instant) -> io::Result<WaitStatus> 
         }
         let now = Instant::now();
         if now >= deadline {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "timeout"));
+            return Err(timed_out());
         }
         std::thread::sleep(pause.min(deadline - now));
         pause = (pause * 2).min(Duration::from_millis(5));
     }
 }
 
-/// Send `SIGKILL` to `pid` and reap it.
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "timeout")
+}
+
+/// How long cleanup waits for a killed child to exit.
+const REAP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Send `SIGKILL` to `pid` and reap it, waiting at most [`REAP_LIMIT`].
 pub(crate) fn kill_and_reap(pid: i32) -> io::Result<()> {
     // SAFETY: plain signal delivery to a child this process owns.
     if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    loop {
-        let mut status = 0;
-        // SAFETY: `status` is a valid out pointer.
-        let result = unsafe { libc::waitpid(pid, &mut status, libc::__WALL) };
-        if result == pid {
-            match WaitStatus::decode(status) {
-                WaitStatus::Stopped(_) => continue,
-                _ => return Ok(()),
-            }
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
+    let deadline = Instant::now() + REAP_LIMIT;
+    while let WaitStatus::Stopped(_) = wait_until(pid, deadline)? {}
+    Ok(())
 }
 
 pub(crate) fn kernel_release() -> io::Result<String> {
@@ -187,6 +201,19 @@ pub(crate) fn page_size() -> io::Result<usize> {
     } else {
         Ok(size as usize)
     }
+}
+
+/// The soft `RLIMIT_NOFILE`, capped at `i32::MAX`.
+pub(super) fn fd_limit() -> io::Result<i32> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid out pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(i32::try_from(limit.rlim_cur).unwrap_or(i32::MAX))
 }
 
 /// Whether `fd` is currently closed in this process.

@@ -14,7 +14,12 @@ pub(crate) enum Path {
 }
 
 /// Copy tracee memory at `addr` into `buf` and return the bytes read.
-pub(crate) fn read(path: Path, pid: i32, addr: u64, buf: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn read(
+    path: Path,
+    pid: sys::RemotePid<'_>,
+    addr: u64,
+    buf: &mut [u8],
+) -> io::Result<usize> {
     match path {
         Path::ProcessVm => sys::process_vm_readv(pid, addr, buf),
         Path::Ptrace => {
@@ -28,7 +33,12 @@ pub(crate) fn read(path: Path, pid: i32, addr: u64, buf: &mut [u8]) -> io::Resul
 }
 
 /// Copy `buf` into tracee memory at `addr` and return the bytes written.
-pub(crate) fn write(path: Path, pid: i32, addr: u64, buf: &[u8]) -> io::Result<usize> {
+pub(crate) fn write(
+    path: Path,
+    pid: sys::RemotePid<'_>,
+    addr: u64,
+    buf: &[u8],
+) -> io::Result<usize> {
     match path {
         Path::ProcessVm => sys::process_vm_writev(pid, addr, buf),
         Path::Ptrace => {

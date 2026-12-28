@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::time::Instant;
 
-use super::neutral::{fd_unused, kill_and_reap, wait_until};
+use super::neutral::{fd_limit, fd_unused, kill_and_reap, wait_until, RemotePid};
 use super::uapi::{WaitStatus, PTRACE_TRACEME};
 
 /// Issue one raw syscall and return the kernel's result unchanged.
@@ -103,17 +103,31 @@ pub(crate) struct Buffers {
     write1: UnsafeCell<u64>,
 }
 
+/// The address of `ptr` as the tracer passes it to the kernel.
+///
+/// Bionic on Android 11 and later tags heap pointers in the top byte. The
+/// tracer uses the untagged address so remote access does not depend on the
+/// kernel accepting tags.
+fn remote_addr<T>(ptr: *mut T) -> u64 {
+    let addr = ptr as u64;
+    if cfg!(target_arch = "aarch64") {
+        addr & 0x00ff_ffff_ffff_ffff
+    } else {
+        addr
+    }
+}
+
 impl Buffers {
     pub(crate) fn read_addr(&self) -> u64 {
-        self.read.get() as u64
+        remote_addr(self.read.get())
     }
 
     pub(crate) fn write0_addr(&self) -> u64 {
-        self.write0.get() as u64
+        remote_addr(self.write0.get())
     }
 
     pub(crate) fn write1_addr(&self) -> u64 {
-        self.write1.get() as u64
+        remote_addr(self.write1.get())
     }
 
     #[cfg(any(test, target_arch = "aarch64"))]
@@ -202,7 +216,8 @@ fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-/// Two unused descriptor numbers above every open descriptor.
+/// Two unused descriptor numbers below `RLIMIT_NOFILE`, preferring numbers
+/// above every open descriptor.
 fn spare_fds(floor: i32) -> io::Result<(i32, i32)> {
     let mut highest = floor;
     if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
@@ -212,15 +227,28 @@ fn spare_fds(floor: i32) -> io::Result<(i32, i32)> {
             }
         }
     }
-    let mut next = highest + 1;
-    let mut pick = || -> io::Result<i32> {
-        while !fd_unused(next)? {
-            next += 1;
+    pick_spares(highest, fd_limit()?, fd_unused)
+}
+
+fn pick_spares(
+    highest: i32,
+    limit: i32,
+    unused: impl Fn(i32) -> io::Result<bool>,
+) -> io::Result<(i32, i32)> {
+    let above = highest.saturating_add(1)..limit;
+    let below = (3..highest.min(limit)).rev();
+    let mut found = [0; 2];
+    let mut count = 0;
+    for fd in above.chain(below) {
+        if unused(fd)? {
+            found[count] = fd;
+            count += 1;
+            if count == 2 {
+                return Ok((found[0], found[1]));
+            }
         }
-        next += 1;
-        Ok(next - 1)
-    };
-    Ok((pick()?, pick()?))
+    }
+    Err(io::Error::from_raw_os_error(libc::EMFILE))
 }
 
 /// Fork a child that performs the tracing handshake and then runs `body`.
@@ -312,6 +340,9 @@ unsafe fn handshake<B: ChildBody>(shared: &Shared<B>) -> ! {
             8,
         );
 
+        // Leave the terminal's process group so group signals such as
+        // SIGWINCH or SIGHUP do not stop the traced child.
+        call(libc::SYS_setsid, 0, 0, 0, 0);
         call(libc::SYS_chdir, ROOT.as_ptr() as i64, 0, 0, 0);
         call(libc::SYS_close, context.control_fd as i64, 0, 0, 0);
         call(libc::SYS_close, context.target_fd as i64, 0, 0, 0);
@@ -341,6 +372,16 @@ unsafe fn handshake<B: ChildBody>(shared: &Shared<B>) -> ! {
 impl<B> Child<B> {
     pub(crate) fn pid(&self) -> i32 {
         self.pid
+    }
+
+    /// A handle for accessing this child's memory.
+    pub(crate) fn remote(&self) -> io::Result<RemotePid<'_>> {
+        if !self.alive {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        // SAFETY: the child is unreaped, and the handle borrows `self`, so
+        // `wait` and `kill` cannot reap it while the handle is in use.
+        Ok(unsafe { RemotePid::new(self.pid) })
     }
 
     pub(crate) fn context(&self) -> &ChildContext {
@@ -451,7 +492,7 @@ mod tests {
     #[test]
     fn memory_reads_and_writes() {
         let child = stopped(Once);
-        let pid = child.pid();
+        let pid = child.remote().unwrap();
         let buffers = &child.context().buffers;
         for path in [Path::ProcessVm, Path::Ptrace] {
             let mut out = [0; 32];
@@ -529,6 +570,39 @@ mod tests {
         let pid = child.pid();
         drop(child);
         assert!(child_is_gone(pid));
+    }
+
+    #[test]
+    fn spare_fds_stay_below_the_limit() {
+        assert_eq!(pick_spares(5, 1024, |_| Ok(true)).unwrap(), (6, 7));
+        assert_eq!(pick_spares(8, 10, |_| Ok(true)).unwrap(), (9, 7));
+        assert_eq!(pick_spares(9, 10, |fd| Ok(fd < 6)).unwrap(), (5, 4));
+        let err = pick_spares(9, 10, |_| Ok(false)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+    }
+
+    #[test]
+    fn child_has_its_own_session() {
+        let child = stopped(Once);
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.pid())).unwrap();
+        let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
+        assert_eq!(fields[3], child.pid().to_string());
+    }
+
+    #[test]
+    fn expired_deadline_fails_even_when_stopped() {
+        let mut child = stopped(Once);
+        resume_syscall(child.pid(), 0).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let err = child.wait(Instant::now()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn reaped_child_has_no_remote_handle() {
+        let mut child = stopped(Once);
+        child.kill();
+        assert!(child.remote().is_err());
     }
 
     #[test]

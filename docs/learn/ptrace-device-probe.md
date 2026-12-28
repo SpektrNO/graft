@@ -27,7 +27,7 @@
 
 `fork` copies the calling process. The child has the same memory at the same addresses, shared copy-on-write, but only the thread that called `fork`. If another thread held the allocator's lock at that moment, the child inherits a lock nobody will release.
 
-The probe's child therefore issues only raw syscalls. It does not allocate, format, or panic, and its function returns `!`, so it can never fall back into the parent's code. Everything it needs is prepared before `fork`: descriptors, a pipe, and buffers in a `Box` whose address stays fixed.
+The probe's child therefore issues only raw syscalls. It does not allocate, format, or panic, and its function returns `!`, so it can never fall back into the parent's code. Everything it needs is prepared before `fork`: descriptors, a pipe, and buffers in a `Box` whose address stays fixed. On aarch64 the tracer clears the top byte of those addresses, because Android's allocator may store a tag there.
 
 ### Raw syscalls
 
@@ -69,7 +69,7 @@ On arm64, the kernel reports the entry stop and then runs the seccomp filter. `S
 
 `PTRACE_GETSIGINFO` fills a 128-byte `siginfo_t`. For a seccomp trap, `si_code` is `SYS_SECCOMP`, `si_syscall` is the syscall number, and `si_arch` is `AUDIT_ARCH_AARCH64`. The probe writes `-ENOSYS` to `x0` and resumes without delivering the signal.
 
-Some kernels return before seccomp when the tracer set `-1`, and others run seccomp with `-1`. `cancel_sigsys` records which one this device does.
+Some kernels return before seccomp when the tracer set `-1`, and others run seccomp with `-1`. `cancel_sigsys=raised` shows that the kernel ran seccomp with `-1` and the filter trapped it. `not_raised` means either that the kernel skipped seccomp or that the filter allowed `-1`, or that there is no filter at all.
 
 ### Reading another process's memory
 
@@ -83,9 +83,9 @@ Because a device might trap `process_vm_*`, the probe installs a temporary `SIGS
 
 ### Bounded waits and cleanup
 
-`waitpid` with `WNOHANG` returns at once when nothing has changed. `wait_until` polls and sleeps between polls until a deadline. The whole probe has 10 seconds.
+`waitpid` with `WNOHANG` returns at once when nothing has changed. `wait_until` polls and sleeps between polls until a deadline. The whole probe has 10 seconds, and every wait checks that deadline first.
 
-A finished child stays a zombie until its parent reaps it. `Child` implements `Drop` by sending `SIGKILL` and reaping, so even a panic cleans up. `PR_SET_PDEATHSIG` and `PTRACE_O_EXITKILL` end the child if Graft itself dies. ptrace requests must come from the thread that traced the child, so `Child` is not `Send`.
+A finished child stays a zombie until its parent reaps it. `Child` implements `Drop` by sending `SIGKILL` and reaping, so even a panic cleans up. The child also calls `setsid` to leave the terminal's process group, so a window resize or hangup does not stop it. `PR_SET_PDEATHSIG` and `PTRACE_O_EXITKILL` end the child if Graft itself dies. ptrace requests must come from the thread that traced the child, so `Child` is not `Send`.
 
 ### Testing across architectures
 
@@ -165,26 +165,42 @@ Save this as `trace.c`.
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+static void die(const char *what) {
+    perror(what);
+    exit(1);
+}
+
 int main(void) {
     pid_t child = fork();
+    if (child < 0) die("fork");
     if (child == 0) {
-        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        if (ptrace(PTRACE_TRACEME, 0, 0, 0) < 0) _exit(1);
         raise(SIGSTOP);
         syscall(SYS_getpid);
         _exit(0);
     }
     int status, stops = 0;
-    waitpid(child, &status, 0);
-    ptrace(PTRACE_SETOPTIONS, child, 0, PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL);
+    if (waitpid(child, &status, 0) < 0) die("waitpid");
+    if (!WIFSTOPPED(status)) {
+        fprintf(stderr, "child could not be traced\n");
+        return 1;
+    }
+    if (ptrace(PTRACE_SETOPTIONS, child, 0, PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL) < 0)
+        die("PTRACE_SETOPTIONS");
     for (;;) {
-        ptrace(PTRACE_SYSCALL, child, 0, 0);
-        waitpid(child, &status, 0);
+        if (ptrace(PTRACE_SYSCALL, child, 0, 0) < 0) die("PTRACE_SYSCALL");
+        if (waitpid(child, &status, 0) < 0) die("waitpid");
         if (WIFEXITED(status)) break;
+        if (!WIFSTOPPED(status)) {
+            fprintf(stderr, "child was killed by signal %d\n", WTERMSIG(status));
+            return 1;
+        }
         if (WSTOPSIG(status) == (SIGTRAP | 0x80)) stops++;
     }
     printf("%d syscall stops, exit %d\n", stops, WEXITSTATUS(status));
@@ -213,21 +229,31 @@ static char buffer[16] = "parent";
 
 int main(void) {
     pid_t child = fork();
+    if (child < 0) {
+        perror("fork");
+        return 1;
+    }
     if (child == 0) {
         strcpy(buffer, "child");
         raise(SIGSTOP);
         _exit(0);
     }
-    int status;
-    waitpid(child, &status, WUNTRACED);
+    int status, result = 0;
     char out[16];
     struct iovec local = { out, sizeof out };
     struct iovec remote = { buffer, sizeof buffer };
-    process_vm_readv(child, &local, 1, &remote, 1, 0);
-    printf("child has %s, parent has %s\n", out, buffer);
+    if (waitpid(child, &status, WUNTRACED) < 0 || !WIFSTOPPED(status)) {
+        fprintf(stderr, "child did not stop\n");
+        result = 1;
+    } else if (process_vm_readv(child, &local, 1, &remote, 1, 0) != sizeof out) {
+        perror("process_vm_readv");
+        result = 1;
+    } else {
+        printf("child has %s, parent has %s\n", out, buffer);
+    }
     kill(child, SIGKILL);
     waitpid(child, &status, 0);
-    return 0;
+    return result;
 }
 ```
 
@@ -381,7 +407,7 @@ Read the output from top to bottom:
 | `probe.version` | Format version, `1`. |
 | `device.*` | Architecture, OS, Android release and SDK, kernel, page size, and seccomp mode (`2` means a filter is active). |
 | `check.traceme` | The child could be traced and ptrace options were set. |
-| `check.regsets` | General registers and `NT_ARM_SYSTEM_CALL` could be read and written. |
+| `check.regsets` | General registers could be read and written, and `NT_ARM_SYSTEM_CALL` could be read with the expected syscall number. |
 | `check.process_vm_readv`, `check.peekdata`, `check.process_vm_writev`, `check.pokedata` | Each memory path, `ok` or the reason it failed. |
 | `check.memory_read`, `check.memory_write` | At least one read path and one write path work. |
 | `check.proc_cwd`, `check.proc_fd` | The child's `/proc` links were readable and correct. |

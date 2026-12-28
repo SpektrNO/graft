@@ -274,7 +274,7 @@ fn describe_vm(err: &VmError) -> String {
 #[derive(Debug)]
 enum Fault {
     Timeout,
-    Sigsys,
+    Sigsys(SigInfo),
     Killed(i32),
     Exited(i32),
     Other(String),
@@ -292,7 +292,7 @@ impl Fault {
     fn text(&self) -> String {
         match self {
             Fault::Timeout => "timeout".to_owned(),
-            Fault::Sigsys => "unexpected sigsys".to_owned(),
+            Fault::Sigsys(info) => format!("unexpected sigsys {}", siginfo_text(info)),
             Fault::Killed(signal) => format!("child killed by signal {signal}"),
             Fault::Exited(code) => format!("child exited {code}"),
             Fault::Other(text) => text.clone(),
@@ -313,7 +313,7 @@ enum Phase {
 #[derive(Clone, Copy, Debug)]
 enum Stop {
     Syscall(Phase),
-    Sigsys,
+    Sigsys(SigInfo),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,6 +331,8 @@ struct Driver<T> {
     next: Phase,
     classifier: Classifier,
     info_result: Option<(Status, String)>,
+    /// Whether the child is known to be in a ptrace stop.
+    stopped: bool,
     report: ProbeReport,
     /// Registers at the latest syscall stop.
     current: UserPtRegs,
@@ -360,10 +362,12 @@ impl<T: Tracee> Driver<T> {
         if self.stops >= MAX_STOPS {
             return other("too many stops");
         }
+        self.stopped = false;
         let status = self
             .tracee
             .wait(self.deadline)
             .map_err(|err| Fault::io("waitpid", err))?;
+        self.stopped = matches!(status, WaitStatus::Stopped(_));
         self.stops += 1;
         Ok(status)
     }
@@ -371,7 +375,9 @@ impl<T: Tracee> Driver<T> {
     fn resume(&mut self) -> Result<(), Fault> {
         self.tracee
             .resume()
-            .map_err(|err| Fault::io("PTRACE_SYSCALL", err))
+            .map_err(|err| Fault::io("PTRACE_SYSCALL", err))?;
+        self.stopped = false;
+        Ok(())
     }
 
     fn regs(&mut self) -> Result<UserPtRegs, Fault> {
@@ -460,7 +466,7 @@ impl<T: Tracee> Driver<T> {
                 let regs = self.current;
                 Ok(Stop::Syscall(self.classify(&regs)?))
             }
-            WaitStatus::Stopped(SIGSYS) => Ok(Stop::Sigsys),
+            WaitStatus::Stopped(SIGSYS) => Ok(Stop::Sigsys(self.siginfo()?)),
             WaitStatus::Stopped(signal) => other(format!("unexpected signal {signal}")),
             WaitStatus::Exited(code) => Err(Fault::Exited(code)),
             WaitStatus::Killed(signal) => Err(Fault::Killed(signal)),
@@ -475,7 +481,7 @@ impl<T: Tracee> Driver<T> {
                 other(format!("expected syscall {nr}, got {}", regs.x8()))
             }
             Stop::Syscall(Phase::Exit) => other(format!("expected entry of syscall {nr}")),
-            Stop::Sigsys => Err(Fault::Sigsys),
+            Stop::Sigsys(info) => Err(Fault::Sigsys(info)),
         }
     }
 
@@ -488,7 +494,7 @@ impl<T: Tracee> Driver<T> {
         match self.step()? {
             Stop::Syscall(Phase::Exit) => Ok(self.current),
             Stop::Syscall(Phase::Entry) => other("expected exit stop"),
-            Stop::Sigsys => Err(Fault::Sigsys),
+            Stop::Sigsys(info) => Err(Fault::Sigsys(info)),
         }
     }
 
@@ -552,6 +558,7 @@ pub(crate) fn probe<T: Tracee>(device: DeviceInfo, tracee: T, deadline: Instant)
         next: Phase::Entry,
         classifier: Classifier::Validating,
         info_result: None,
+        stopped: false,
         current: UserPtRegs::default(),
         report: ProbeReport {
             device,
@@ -605,9 +612,14 @@ impl<T: Tracee> Driver<T> {
         }
 
         let mut any = false;
+        let mut unconfirmed = false;
         for write in writes {
             let result = match write.result {
                 Some(result) => result,
+                None if !self.stopped => {
+                    unconfirmed = true;
+                    continue;
+                }
                 None => self.read_back(read_path, write.addr, write.sentinel),
             };
             match result {
@@ -620,6 +632,12 @@ impl<T: Tracee> Driver<T> {
         }
         if any {
             self.pass("memory_write");
+        } else if unconfirmed {
+            self.set(
+                "memory_write",
+                Status::Skip,
+                Some("child no longer stopped".into()),
+            );
         } else {
             self.fail("memory_write", "no working write path");
         }
@@ -844,16 +862,16 @@ impl<T: Tracee> Driver<T> {
 
         let exit_x0 = match self.exit() {
             Ok(regs) => regs.x0(),
-            Err(Fault::Sigsys) => {
-                self.fail("cancel_sigsys", "sigsys before exit stop");
-                return other("sigsys before exit stop");
+            Err(Fault::Sigsys(info)) => {
+                let detail = format!("sigsys before exit stop {}", siginfo_text(&info));
+                self.fail("cancel_sigsys", detail.clone());
+                return other(detail);
             }
             Err(fault) => return Err(fault),
         };
 
         let stop = match self.step()? {
-            Stop::Sigsys => {
-                let info = self.siginfo()?;
+            Stop::Sigsys(info) => {
                 let mut regs = self.regs()?;
                 let sigsys_x0 = regs.x0();
                 regs.set_x0(-ENOENT);
@@ -894,7 +912,9 @@ impl<T: Tracee> Driver<T> {
                 match fault {
                     Fault::Timeout => "timeout".to_owned(),
                     Fault::Killed(SIGSYS) => format!("{name}: killed after [{sequence}]"),
-                    Fault::Sigsys => format!("{name}: out of order [{sequence}]"),
+                    Fault::Sigsys(info) if info.syscall == candidate.nr => {
+                        format!("{name}: out of order [{sequence}]")
+                    }
                     fault => format!("{name}: {} after [{sequence}]", fault.text()),
                 }
             })?;
@@ -915,11 +935,10 @@ impl<T: Tracee> Driver<T> {
         let exit_x0 = match self.observe(seen)? {
             Stop::Syscall(Phase::Exit) => self.current.x0(),
             Stop::Syscall(Phase::Entry) => return other("expected exit stop"),
-            Stop::Sigsys => return Err(Fault::Sigsys),
+            Stop::Sigsys(info) => return Err(Fault::Sigsys(info)),
         };
         let (stop, outcome, want) = match self.observe(seen)? {
-            Stop::Sigsys => {
-                let info = self.siginfo()?;
+            Stop::Sigsys(info) => {
                 if !is_seccomp(&info, candidate.nr) {
                     return other(siginfo_text(&info));
                 }
@@ -943,7 +962,7 @@ impl<T: Tracee> Driver<T> {
         seen.push(match stop {
             Stop::Syscall(Phase::Entry) => "entry",
             Stop::Syscall(Phase::Exit) => "exit",
-            Stop::Sigsys => "sigsys",
+            Stop::Sigsys(_) => "sigsys",
         });
         Ok(stop)
     }
@@ -1051,6 +1070,7 @@ mod tests {
         wrong_nr_after: Option<u32>,
         resumes: u32,
         previous_nr: i64,
+        trap_getpid_after: Option<i64>,
     }
 
     #[derive(Default)]
@@ -1131,6 +1151,7 @@ mod tests {
                 wrong_nr_after: None,
                 resumes: 0,
                 previous_nr: 0,
+                trap_getpid_after: None,
             }
         }
 
@@ -1184,7 +1205,9 @@ mod tests {
                 self.orig_x0
             } else if cancelled && !self.ignore_cancel {
                 self.regs.x0()
-            } else if self.trapped.contains(&nr) {
+            } else if self.trapped.contains(&nr)
+                || (nr == NR_GETPID && self.trap_getpid_after == Some(self.previous_nr))
+            {
                 self.pending_sigsys = Some(nr as i32);
                 self.orig_x0
             } else {
@@ -1346,6 +1369,9 @@ mod tests {
             })
         }
         fn read_mem(&mut self, path: MemPath, addr: u64, buf: &mut [u8]) -> Result<usize, VmError> {
+            if self.hang_after.is_some_and(|n| self.resumes >= n) {
+                return Err(VmError::Io(err(3)));
+            }
             match path {
                 MemPath::Vm if self.vm_read_fails => return Err(VmError::Sigsys),
                 MemPath::Ptrace if self.peek_fails => return Err(VmError::Io(err(5))),
@@ -1643,6 +1669,36 @@ mod tests {
         assert_eq!(status(&report, "cancel"), Status::Fail);
         assert!(detail(&report, "cancel").contains("999"));
         assert_eq!(status(&report, "sigsys_order"), Status::Skip);
+    }
+
+    #[test]
+    fn unexpected_sigsys_names_the_syscall() {
+        let mut fake = Fake::new();
+        fake.trapped = vec![NR_DUP3];
+        let (report, _) = run_fake(fake);
+        assert_eq!(status(&report, "cancel"), Status::Fail);
+        assert!(detail(&report, "cancel").contains("unexpected sigsys si_code=1 si_syscall=24"));
+
+        let mut fake = Fake::new();
+        fake.trap_getpid_after = Some(99);
+        let (report, _) = run_fake(fake);
+        let text = detail(&report, "sigsys_order");
+        assert!(
+            text.contains("unexpected sigsys si_code=1 si_syscall=172"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn timeout_before_write_confirmation_skips_memory_write() {
+        let mut fake = Fake::new();
+        fake.vm_read_fails = true;
+        fake.hang_after = Some(1);
+        let (report, _) = run_fake(fake);
+        assert_eq!(detail(&report, "syscall_stops"), "timeout");
+        assert_eq!(status(&report, "memory_write"), Status::Skip);
+        assert_eq!(status(&report, "process_vm_writev"), Status::Skip);
+        assert_eq!(status(&report, "pokedata"), Status::Skip);
     }
 
     #[test]
