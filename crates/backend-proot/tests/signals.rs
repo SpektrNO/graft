@@ -556,6 +556,24 @@ fn shutdown_signals_survive_a_captured_run() {
     });
 }
 
+#[test]
+fn shutdown_signals_record_an_ignored_hangup() {
+    isolated("shutdown_signals_record_an_ignored_hangup", || {
+        set_disposition(libc::SIGHUP, libc::SIG_IGN);
+        set_disposition(libc::SIGINT, libc::SIG_IGN);
+        let before = dispositions();
+        let shutdown = ShutdownSignals::install().unwrap();
+        let (caught, ignored) = dispositions();
+        assert_ne!(caught & bit(libc::SIGHUP), 0);
+        assert_ne!(ignored & bit(libc::SIGINT), 0);
+        signal_self(libc::SIGHUP);
+        wait_until("the hangup", || shutdown.received());
+        assert_eq!(shutdown.received(), Some(libc::SIGHUP));
+        drop(shutdown);
+        assert_eq!(dispositions(), before);
+    });
+}
+
 fn spawn_detached(
     backend: ProotBackend,
     spec: runtime_api::RuntimeSpec,

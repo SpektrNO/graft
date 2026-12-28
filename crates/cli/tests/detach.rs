@@ -416,11 +416,17 @@ fn container_outlives_the_launchers_process_group() {
     let _lock = script_lock();
     let s = Setup::new();
     s.serving();
-    let mut leader = Command::new(tool("sleep"))
-        .arg("30")
-        .process_group(0)
-        .spawn()
-        .unwrap();
+    let mut leader = Command::new(tool("sleep"));
+    leader.arg("30").process_group(0);
+    // SAFETY: signal is async-signal-safe.
+    unsafe {
+        leader.pre_exec(|| {
+            // Termux starts every program with SIGHUP ignored.
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut leader = leader.spawn().unwrap();
     let group = leader.id() as i32;
     let mut command = s.graft();
     command.args(["run", "-d", IMAGE]).process_group(group);
