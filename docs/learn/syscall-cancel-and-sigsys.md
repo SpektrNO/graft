@@ -7,7 +7,7 @@ Sometimes the tracer must stop a syscall from running and supply the result itse
 Two mechanisms show up in Graft:
 
 1. **Cancel** a syscall that already stopped at entry, by telling the kernel to skip it, then writing the return value.
-2. **Repair `SIGSYS`**, which is how Android reports a blocked syscall. The call never arrives as a normal syscall-entry stop.
+2. **Repair `SIGSYS`**, which is how Android reports a blocked syscall. On Linux 4.8 and later, the tracer sees the call’s syscall-entry stop before `SIGSYS` arrives.
 
 On `main`, `crates/backend-ptrace/src/seccomp.rs` and `src/syscalls.rs` are stubs. Plan Decision 3 and Section 5.5 are the spec. Backlog ids: `ptrace-device-probe` (cancel once, observe `SIGSYS`) and `ptrace-sigsys` (the repair table).
 
@@ -33,6 +33,7 @@ Cancel sequence from the plan:
 3. Set `regs[0]` (`x0`) to the result the guest should see: `0`, or a negative errno such as `-ENOENT`.
 4. Write `NT_PRSTATUS`.
 5. Resume with `PTRACE_SYSCALL`.
+6. If the cancel raises `SIGSYS`, swallow the signal and write the intended result to `x0` again.
 
 Always set `x0`. If the tracer skips the call and leaves `x0` alone, the guest can observe the original first argument as if it were the return value. The kernel’s own skip path defaults a bare skipped syscall to `-ENOSYS`; a tracer skip still has to write the value it intends.
 
@@ -48,9 +49,9 @@ A skipped call still produces a syscall-exit stop under `PTRACE_SYSCALL`. The tr
 
 If a real syscall exits with a kernel restart code (`-ERESTARTSYS` and the nearby values, `-512` and below), the tracer leaves registers alone. Those values tell the kernel to restart the call, often because a signal arrived and `SA_RESTART` applies. Replacing `x0` or `pc` at that stop breaks restart. The tracer must not invent a restart code as a fake return either.
 
-### SIGSYS is a different door
+### SIGSYS follows the entry stop
 
-Since Linux 4.8, seccomp runs in an order that matters here. Android’s app filter uses `SECCOMP_RET_TRAP`, which raises `SIGSYS` with `si_code == SYS_SECCOMP`. The blocked call does not appear as a ptrace syscall-entry stop.
+On Linux 4.8 and later, the kernel reports the ptrace syscall-entry stop before it runs seccomp. Android’s app filter uses `SECCOMP_RET_TRAP`, which raises `SIGSYS` with `si_code == SYS_SECCOMP`. Under `PTRACE_SYSCALL`, a blocked call therefore produces an entry stop, then the exit stop of the skipped call, and then the `SIGSYS` stop. The kernel queues the signal during seccomp and delivers it on the way back to userspace, after the exit stop.
 
 The tracer must handle that signal stop as a first-class event:
 
@@ -63,6 +64,12 @@ The tracer must handle that signal stop as a first-class event:
 An in-process signal handler is not enough for glibc guests. Thread start calls `set_robust_list` and `rseq` with signals blocked, and the process dies if `SIGSYS` is fatal. The ptrace stop still happens, which is why the tracer, not the guest, repairs it.
 
 `seccomp.rs` owns a table from syscall number to action: `Enosys`, `VirtualCred`, `EmulateOpenat`, `Eperm`. Unknown trapped syscalls become `ENOSYS`, and the number is logged once.
+
+### A cancel can raise SIGSYS
+
+Because seccomp runs after the entry stop, the filter can see the `-1` that the tracer wrote. `-1` is not on Android’s allowlist, so the cancel itself can raise `SIGSYS`. Whether it does depends on the kernel: some arm64 versions, such as 5.4 and 5.10, skip seccomp after a tracer cancel, while later versions such as 5.15 and 6.1 run it.
+
+The tracer must swallow that signal and must not treat it as an unknown trapped syscall. `SECCOMP_RET_TRAP` rolls `x0` back to the original first argument, so the tracer writes the intended result to `x0` again. It has to remember the cancelled call’s result past the exit stop, because `SIGSYS` arrives after that stop. The device probe must confirm the stop order and whether a `-1` cancel raises `SIGSYS` on that device.
 
 If the action needs a path, the faulting registers still hold the arguments. The tracer translates the path, then either re-issues a safe call (`openat` instead of `openat2`, `faccessat` instead of `faccessat2`) or performs the check itself. Incomplete `openat2` emulation returns `ENOSYS` so libc can fall back to `openat`.
 
@@ -78,7 +85,7 @@ Decision 6 is the coverage list. In short:
 
 ## Example you can run on a Linux host
 
-### Observe ENOSYS from a normal failed lookup
+### Observe ENOENT from a normal failed lookup
 
 ```bash
 python3 - << 'PY'
@@ -148,12 +155,104 @@ This handler runs inside the process, which is enough to **see** `SIGSYS`. Graft
 
 If `seccomp` fails with `EINVAL` or `EPERM`, this kernel or environment does not allow the exercise. Skip it; the Python `ENOENT` example still stands.
 
+### Watch the stop order from a tracer
+
+This child installs the same kind of filter, and its parent traces it. The parent swallows `SIGSYS`, so the child survives.
+
+```bash
+cat > /tmp/graft-order.c << 'EOF'
+#define _GNU_SOURCE
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+    pid_t child = fork();
+    if (child < 0) { perror("fork"); return 1; }
+    if (child == 0) {
+        /* Trap getpid. Allow every other syscall. This filter applies only to this child. */
+        struct sock_filter code[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog prog = { .len = 4, .filter = code };
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) {
+            perror("seccomp");
+            _exit(1);
+        }
+        if (ptrace(PTRACE_TRACEME, 0, 0, 0) < 0) {
+            perror("TRACEME");
+            _exit(1);
+        }
+        /* Stop with a raw kill so no sigreturn runs before getpid. */
+        syscall(SYS_kill, syscall(SYS_gettid), SIGSTOP);
+        syscall(SYS_getpid);
+        _exit(0);
+    }
+
+    int status = 0;
+    if (waitpid(child, &status, 0) < 0 || !WIFSTOPPED(status)) return 1;
+    if (ptrace(PTRACE_SETOPTIONS, child, 0, PTRACE_O_TRACESYSGOOD) < 0) {
+        perror("SETOPTIONS");
+        return 1;
+    }
+
+    int entry = 1;
+    for (;;) {
+        /* Resuming with signal 0 swallows any pending signal. */
+        if (ptrace(PTRACE_SYSCALL, child, 0, 0) < 0) { perror("SYSCALL"); return 1; }
+        if (waitpid(child, &status, 0) < 0) { perror("wait"); return 1; }
+        if (WIFEXITED(status)) {
+            printf("child exited %d\n", WEXITSTATUS(status));
+            return 0;
+        }
+        if (!WIFSTOPPED(status)) return 1;
+        int sig = WSTOPSIG(status);
+        if (sig == (SIGTRAP | 0x80)) {
+            printf("%s stop\n", entry ? "entry" : "exit");
+            entry = !entry;
+        } else if (sig == SIGSYS) {
+            siginfo_t info;
+            ptrace(PTRACE_GETSIGINFO, child, 0, &info);
+            printf("SIGSYS si_syscall=%d (swallowed)\n", info.si_syscall);
+        }
+    }
+}
+EOF
+cc -o /tmp/graft-order /tmp/graft-order.c && /tmp/graft-order
+```
+
+Expected on Linux 4.8 and later:
+
+```text
+entry stop
+exit stop
+SIGSYS si_syscall=39 (swallowed)
+entry stop
+child exited 0
+```
+
+The first two lines are the entry and exit stops of `getpid`, and `SIGSYS` follows them. On aarch64, `si_syscall` is 172. The last entry stop is the child’s exit call. This example only swallows the signal; Graft’s repair also writes a result into the return register.
+
+If `seccomp` or `TRACEME` fails, this environment does not allow the exercise. Skip it.
+
 ### Needs an Android phone
 
 The Graft probe must show, on the device:
 
 - cancel one syscall with `NT_ARM_SYSTEM_CALL` and observe the chosen return value
-- a blocked syscall such as `set_robust_list` or `rseq` arrives as `SIGSYS`
+- whether that `-1` cancel raises `SIGSYS`, which the tracer then swallows
+- a blocked syscall such as `set_robust_list` or `rseq` produces an entry stop before `SIGSYS`
 - the architecture is aarch64, so the cancel register is `NT_ARM_SYSTEM_CALL`, not an x86 `orig_rax` poke
 
 Desktop seccomp is a teaching model. Android’s zygote filter is the real policy the native backend must repair. The allowlist changes by Android release; the probe records what this device actually traps. The repair table is data.
@@ -162,9 +261,9 @@ Desktop seccomp is a teaching model. Android’s zygote filter is the real polic
 
 ### 1. Order the cancel
 
-Put these in the order the plan requires: write `x0`, resume with `PTRACE_SYSCALL`, read `NT_PRSTATUS`, write syscall number `-1` through `NT_ARM_SYSTEM_CALL`, write `NT_PRSTATUS`.
+Put these in the order the plan requires: set `x0`, resume with `PTRACE_SYSCALL`, swallow a `SIGSYS` caused by the cancel and restore `x0`, read `NT_PRSTATUS`, write syscall number `-1` through `NT_ARM_SYSTEM_CALL`, write `NT_PRSTATUS`.
 
-**Check.** Read `NT_PRSTATUS`. Write `NT_ARM_SYSTEM_CALL` = `-1`. Set `x0`. Write `NT_PRSTATUS`. `PTRACE_SYSCALL`.
+**Check.** Read `NT_PRSTATUS`. Write `NT_ARM_SYSTEM_CALL` = `-1`. Set `x0`. Write `NT_PRSTATUS`. `PTRACE_SYSCALL`. If the cancel raises `SIGSYS`, swallow it and write the intended result to `x0` again.
 
 ### 2. Why x0 is mandatory
 
@@ -172,19 +271,25 @@ The tracer sets `syscallno` to `-1` and resumes without writing `x0`. The guest 
 
 **Check.** It can observe the original first argument, `0x7000`, as the return value. The tracer must write the intended result into `x0`.
 
-### 3. Entry stop versus SIGSYS
+### 3. Entry stop and SIGSYS
 
-A guest calls `openat`, which is allowed, and later `set_robust_list`, which the Android filter traps. Which event does the tracer see for each?
+A guest calls `openat`, which is allowed, and later `set_robust_list`, which the Android filter traps. The tracer uses `PTRACE_SYSCALL` on Linux 4.8 or later. Which stops does it see for each call?
 
-**Check.** `openat`: syscall-entry stop, then syscall-exit stop, if the tracer is using `PTRACE_SYSCALL`. `set_robust_list`: a `SIGSYS` stop with `si_code == SYS_SECCOMP`, not a normal entry stop.
+**Check.** `openat`: syscall-entry stop, then syscall-exit stop. `set_robust_list`: syscall-entry stop, then syscall-exit stop, then a `SIGSYS` stop with `si_code == SYS_SECCOMP`.
 
-### 4. Restart
+### 4. SIGSYS after a cancel
+
+The tracer cancels an `openat` and writes `-ENOENT` to `x0`. The guest’s first argument was `0x7000`. After the exit stop, a `SIGSYS` arrives with `si_syscall == -1`. What does the tracer do, and what would the guest see if the tracer only swallowed the signal?
+
+**Check.** Swallow the signal and write `-ENOENT` to `x0` again. Only swallowing it would leave `0x7000`, because `SECCOMP_RET_TRAP` rolled `x0` back. Treating `-1` as an unknown trapped syscall would wrongly return `-ENOSYS`.
+
+### 5. Restart
 
 At a syscall-exit stop, `x0` is `-512`. What should the tracer do with the registers?
 
 **Check.** Leave them alone so the kernel can restart the syscall. Do not replace `-512` with a Graft errno.
 
-### 5. Read the stub
+### 6. Read the stub
 
 What does `crates/backend-ptrace/src/seccomp.rs` say on `main`, and which backlog feature implements the repair table?
 

@@ -62,7 +62,7 @@ When a tracee is about to receive a signal, the tracer sees a signal-delivery st
 
 Special cases already covered elsewhere:
 
-- `SIGSYS` from seccomp is repaired and not delivered. See [syscall cancel and SIGSYS](syscall-cancel-and-sigsys.md).
+- `SIGSYS` from seccomp is repaired and not delivered. A `SIGSYS` caused by a `-1` cancel is swallowed too. See [syscall cancel and SIGSYS](syscall-cancel-and-sigsys.md).
 - A syscall interrupted by a signal may exit with a restart code. Leave registers alone so `SA_RESTART` works.
 - aarch64 has no red zone, so a signal frame must not be allowed to overwrite scratch bytes. That is why scratch is not stored below `sp`.
 
