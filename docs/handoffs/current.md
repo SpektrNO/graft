@@ -7,7 +7,7 @@
 
 The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `graft run` and `graft tui` both run a container only for as long as their own process lives. No detached mode exists yet.
 
-**Open decisions remain.** Every choice in **Open decisions** is waiting for the user. The behavior, crate contract, and acceptance criteria below describe the recommended option for each one. Do not start implementation until the user has accepted or changed those decisions and this handoff has been updated to record them as locked.
+All decisions for this feature are in **Locked decisions**. No open decisions remain.
 
 ## GitHub tracking
 
@@ -19,7 +19,7 @@ The parent issue currently points Spec at `README.md`. The implementable contrac
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
-`spec` is #153. It stays open until the open decisions are locked. This environment’s GitHub token cannot write to issues (`Resource not accessible by integration`), so the `status/in-progress` label could not be applied. The parent issue #152 stays open until implementation lands.
+`spec` is #153. The spec work is complete, but #153 remains open: this environment’s GitHub token cannot write to issues (`Resource not accessible by integration`), so neither the `status/in-progress` label nor the close could be applied. Mark #153 done when a writer token is available. The parent issue #152 stays open until implementation lands.
 
 The issue script omits `oci` and `backend` for CLI features. **Layer ownership** assigns that work to the existing tasks.
 
@@ -58,11 +58,11 @@ Design sources:
 
 ## Requirements from the design notes
 
-These are given and are not open:
+These requirements come from the design notes:
 
 1. Each detached container has its own supervisor, started in a new session with `setsid`.
 2. Guest stdout and stderr go to a log file that `graft tui` can tail.
-3. Stop, status, and login use either a state file or a Unix socket. Which one is D4.
+3. Stop, status, and login use either a state file or a Unix socket. D4 chooses a state file, and D16 defers login.
 4. Phone tests for detached servers cover Android Doze, battery throttling, and the phantom process limit.
 5. The supervisor is built so that its wait loop can later become the native ptrace tracer loop without reworking `graft tui`.
 
@@ -82,201 +82,29 @@ These points were settled by earlier features. `cli-detach` builds on them.
 8. `graft tui` takes no arguments, runs one container in-process, and stops it on quit.
 9. If Graft is killed with `SIGKILL`, `proot` and the guest keep running today (ADR 004).
 
-## Open decisions
+## Locked decisions
 
-Each item changes behavior the user can observe, or fixes a contract later features depend on. The recommended option is the one the rest of this handoff describes.
+The user accepted D1–D19 on 2026-12-28. Implement them as written.
 
-### D1. Command names
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | `graft run -d` or `--detach`, then `graft ps`, `graft logs ID`, and `graft stop ID`. |
-| B | Only `-d`, matching the short-only value flags of `graft run`. |
-| C | A separate `graft start IMAGE` command for background containers, and `graft list` instead of `graft ps`. |
-
-Recommendation: **A**. These are the names Docker users already know, and `-d` reuses every existing `graft run` flag.
-
-### D2. Container identifier
-
-`PreparedContainer.id` has the form `<pid>-<nanoseconds>-<n>`, which is about 25 characters and starts with a process id.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | A new 12-character lowercase hexadecimal id for each detached container. Commands require the full id. |
-| B | Reuse `PreparedContainer.id` unchanged. |
-| C | A short id plus an optional `--name NAME`, accepted wherever an id is. |
-
-Recommendation: **A**. It is short enough to read on a phone and needs no name registry. C is the alternative if the user expects to keep several servers running.
-
-### D3. When the start command returns
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | After pull, extract, and preparation have finished and `proot` has been spawned. Setup errors appear on the terminal and exit 125. Success prints the id on stdout and exits 0. |
-| B | Immediately after the supervisor process is spawned. Setup errors appear only in the log. |
-| C | Like A, and also wait a fixed short interval to report a guest that exits at once. |
-
-Recommendation: **A**. A typo or a failed pull is reported where the user typed the command. A guest that exits immediately after starting is still a successful start; its status is kept in the record (D8).
-
-### D4. Control channel
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | A state file under the store for status, and signals to the supervisor for stop. |
-| B | A Unix socket per container for status and stop, plus a state file for the process id and finished records. |
-| C | A Unix socket only, with no state file. |
-
-Recommendation: **A**. The backlog already requires the process id under the store, and a state file also describes finished containers. A socket path is limited to 108 bytes, and the default Termux store path already uses about half of that. B is the better choice if login (D16) is wanted soon, because a socket can carry requests and file descriptors.
-
-### D5. Liveness check
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | The supervisor holds an exclusive `flock` on a lock file in its record for its whole life. A free lock means the supervisor is gone. |
-| B | Compare the recorded process id and its start time from `/proc/<pid>/stat`. |
-
-Recommendation: **A**. The kernel releases the lock when the supervisor dies, and a reused process id cannot look alive. The start time is still recorded so that `graft stop` can confirm which process it signals.
-
-### D6. Log format
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | One file. Guest stdout and stderr are connected directly to it and written as raw bytes in the order the guest writes them. |
-| B | Two files, one for stdout and one for stderr. `graft logs` writes each to the matching stream, and `graft tui` keeps the `ERR` mark. |
-| C | One file with a per-line stream marker, written by the supervisor from pipes. |
-
-Recommendation: **A**. It matches the design notes, keeps the interleaving the guest produced, and needs no reader threads in the supervisor. The cost is that `graft tui` cannot mark stderr lines for a detached container.
-
-### D7. Log size
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | No limit. The log grows until the container ends. |
-| B | A fixed cap, such as 10 MiB. The supervisor copies output from pipes and rotates or truncates the file. |
-| C | The supervisor truncates the directly written file when it passes a cap. |
-
-Recommendation: **A** for this first version. B and C both lose output and complicate tailing. The risk is a chatty server filling phone storage; the README should say so. Choose B if unattended long runs are the main use.
-
-### D8. Records after a container ends
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Remove the container directory at once. Keep the state file and log with the exit status until `graft rm ID` removes them. |
-| B | Remove the container directory, state file, and log as soon as the container ends. |
-| C | Keep finished records and delete the oldest automatically beyond a fixed number, such as 10. |
-| D | Remove everything when `--rm` is given, otherwise keep the record. |
-
-Recommendation: **A**. Without the log and exit status, a server that crashes in the background leaves no trace. The container directory is still always removed, as in ADR 005. C is the alternative if forgotten logs are a concern.
-
-### D9. What `graft ps` shows
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Running detached containers. `graft ps -a` also shows finished records. |
-| B | Only running containers, with no way to list finished ones. |
-| C | Running and finished containers by default. |
-
-Recommendation: **A**. The backlog asks for running containers, and `-a` makes the records kept by D8 findable.
-
-### D10. `graft logs`
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | `graft logs ID` writes the whole log to stdout. `-f` keeps following until the container ends or the user interrupts. |
-| B | Only the one-shot form. |
-| C | A plus `--tail N`. |
-
-Recommendation: **A**. Following is the usual way to watch a server, and `--tail` can be replaced by piping to `tail`.
-
-### D11. `graft stop`
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Send `SIGTERM` to the guest, kill it after 10 seconds, and return once the supervisor has finished cleanup. No timeout flag. |
-| B | A plus `-t SECONDS` to choose the grace period. |
-| C | Request the stop and return immediately. |
-
-Recommendation: **A**. It reuses the stop behavior of `graft tui`, and when the command returns the container is gone.
-
-### D12. Guest lifetime when the supervisor is killed
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Tie `proot` to the supervisor with `PR_SET_PDEATHSIG`, so killing the supervisor also ends `proot` and the guest. |
-| B | Leave `proot` running. Stale cleanup finds the recorded `proot` process and kills it. |
-| C | Leave `proot` running and do not touch it. |
-
-Recommendation: **A**. An orphaned server would keep its port and run from a directory that cleanup wants to delete. Cleanup still checks the recorded `proot` process as a fallback.
-
-### D13. Stale records
-
-A stale record is one whose supervisor died without recording an exit.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Delete the record, its log, and its leftover container directory, and print a warning on stderr. |
-| B | Delete the leftover container directory and keep the record and log, marked `lost`, until `graft rm`. |
-| C | Delete everything silently. |
-
-Recommendation: **A**. The backlog says stale records are removed. The warning tells the user that a container disappeared. B keeps the evidence of a crash.
-
-### D14. When stale cleanup runs
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | At the start of `graft run -d`, `ps`, `logs`, `stop`, `rm`, and `graft tui --attach`. |
-| B | A plus every foreground `graft run` and plain `graft tui`. |
-| C | Only through an explicit `graft prune` command. |
-
-Recommendation: **A**. Foreground `graft run` and plain `graft tui` keep their current behavior. The cost is that leftovers stay on disk until the next detached command.
-
-### D15. `graft tui` attachment
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Add `graft tui --attach ID` in this feature. It tails that container’s log. Quit leaves the container running, and Stop stops it. Plain `graft tui` is unchanged. |
-| B | Define the log and state contract now and leave the `graft tui` change to a later feature. |
-| C | Make plain `graft tui` start detached containers, so quitting the screen leaves them running. |
-
-Recommendation: **A**. It delivers the tailing the design notes describe without changing what plain `graft tui` does today. B keeps this feature smaller.
-
-### D16. Login into a running container
-
-The design notes mention login alongside stop and status.
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Defer login to a later feature. |
-| B | Add `graft exec ID COMMAND` now. |
-
-Recommendation: **A**. `proot` has no way to join an existing traced process tree, so a login would be a second `proot` on the same rootfs. That needs its own design.
-
-### D17. Android background limits
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Graft does not manage wake locks. README and the phone checks tell the user to run `termux-wake-lock` and exempt Termux from battery optimization. |
-| B | The supervisor runs `termux-wake-lock` on start and `termux-wake-unlock` on exit. |
-
-Recommendation: **A**. The wake lock is shared by the whole Termux app, so releasing it when one container ends could drop a lock the user or another container relies on.
-
-### D18. Backend contract for the supervisor
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | Add the detached entry point to `ProotBackend` only, as `exec_captured` was added. `runtime-api` is unchanged. The supervisor reaches the backend through one function in `crates/cli`. |
-| B | Add a detached execution method and its types to `runtime-api` now, implemented by `ProotBackend`. |
-
-Recommendation: **A**. The native backend does not exist yet, so a shared trait would be guessed. `cli-backend-select` can lift the entry point into `runtime-api` once there are two backends.
-
-### D19. Whether the phone run gates completion
-
-| Option | Behavior |
-|--------|----------|
-| **A (recommended)** | `verify` passes on the host tests. The device test and the Doze and phantom process checks are recorded as remaining manual work. |
-| B | The feature is not done until the device test and the manual phone checks have passed. |
-
-Recommendation: **A**. It follows `proot-backend` and `cli-run`.
+- **D1. Command names.** `graft run -d` or `--detach` starts a detached container. `graft ps`, `graft logs ID`, and `graft stop ID` manage it. `-d` reuses every existing `graft run` flag.
+- **D2. Container identifier.** Each detached container gets a new 12-character lowercase hexadecimal id. Commands require the full id. There are no container names.
+- **D3. Start command return.** `graft run -d` returns after pull, extract, and preparation have finished and `proot` has been spawned. Setup errors appear on the terminal and exit 125. Success prints the id on stdout and exits 0. A guest that exits immediately after starting is still a successful start, and its status is kept in the record (D8).
+- **D4. Control channel.** A state file under the store holds status, and signals to the supervisor request a stop. There is no control socket.
+- **D5. Liveness check.** The supervisor holds an exclusive `flock` on a lock file in its record for its whole life. A free lock means the supervisor is gone. The start time is also recorded so that `graft stop` can confirm which process it signals.
+- **D6. Log format.** One file. Guest stdout and stderr are connected directly to it and written as raw bytes in the order the guest writes them. `graft tui` does not mark stderr lines for a detached container.
+- **D7. Log size.** No limit. The log grows until the container ends. The README warns that a chatty server can fill phone storage.
+- **D8. Records after a container ends.** Remove the container directory at once. Keep the state file and log with the exit status until `graft rm ID` removes them.
+- **D9. `graft ps`.** Show running detached containers. `graft ps -a` also shows finished records.
+- **D10. `graft logs`.** `graft logs ID` writes the whole log to stdout. `-f` keeps following until the container ends or the user interrupts.
+- **D11. `graft stop`.** Send `SIGTERM` to the guest, kill it after 10 seconds, and return once the supervisor has finished cleanup. There is no timeout flag.
+- **D12. Guest lifetime when the supervisor is killed.** Tie `proot` to the supervisor with `PR_SET_PDEATHSIG`, so killing the supervisor also ends `proot` and the guest. Stale cleanup still checks the recorded `proot` process as a fallback.
+- **D13. Stale records.** A stale record is one whose supervisor died without recording an exit. Delete the record, its log, and its leftover container directory, and print a warning on stderr.
+- **D14. Stale cleanup timing.** Run stale cleanup at the start of `graft run -d`, `ps`, `logs`, `stop`, `rm`, and `graft tui --attach`. Foreground `graft run` and plain `graft tui` do not run it.
+- **D15. `graft tui` attachment.** Add `graft tui --attach ID` in this feature. It tails that container’s log. Quit leaves the container running, and Stop stops it. Plain `graft tui` is unchanged.
+- **D16. Login.** Login into a running container is deferred to a later feature.
+- **D17. Android background limits.** Graft does not manage wake locks. The README and the phone checks tell the user to run `termux-wake-lock` and exempt Termux from battery optimization.
+- **D18. Backend contract.** Add the detached entry point to `ProotBackend` only, as `exec_captured` was added. `runtime-api` is unchanged. The supervisor reaches the backend through one function in `crates/cli`.
+- **D19. Completion.** `verify` passes on the host tests. The device test and the Doze and phantom process checks are recorded as remaining manual work.
 
 ## Behavior spec
 
@@ -298,7 +126,7 @@ graft rm ID
 graft tui [--attach ID]
 ```
 
-- `-d` and `--detach` come before `IMAGE`. After `IMAGE` they are guest arguments.
+- `-d` and `--detach` come before `IMAGE` (D1). After `IMAGE` they are guest arguments.
 - `--rm` is still accepted and changes nothing (D8).
 - `ID` is exactly 12 lowercase hexadecimal characters (D2). Any other value is a usage error, so an id can never name a path outside `<store>/detached/`.
 - Each new command accepts `-h` and `--help`. Extra or missing arguments are usage errors.
@@ -320,7 +148,7 @@ graft tui [--attach ID]
 - `lock` is an empty file that the supervisor holds with an exclusive `flock` (D5). The descriptor is close-on-exec, so `proot` does not inherit it.
 - `.cleanup` is a lock file that serializes removal of records.
 
-`state.json` is replaced atomically by writing a temporary file in the same directory and renaming it.
+`state.json` is the only control record (D4). It is replaced atomically by writing a temporary file in the same directory and renaming it.
 
 | Field | Meaning |
 |-------|---------|
@@ -378,11 +206,11 @@ A failure before readiness removes the staging directory and any prepared contai
 
 ### Supervisor lifetime
 
-- The supervisor waits for the backend on the same thread that spawned `proot`.
+- The supervisor waits for the backend on the same thread that spawned `proot`. Killing the supervisor also ends `proot` and the guest (D12).
 - `SIGTERM`, `SIGINT`, `SIGHUP`, and `SIGQUIT` sent to the supervisor each count as one stop request. The first sends `SIGTERM` to the guest. A second, or 10 seconds passing, kills `proot`’s process group (D11).
 - `SIGUSR1` and `SIGUSR2` do nothing in the supervisor, so a stray one does not kill it.
 - These dispositions apply even when the launcher inherited them as ignored, for example under `nohup`. `proot` and the guest still start with default dispositions for these signals.
-- When the backend returns, the supervisor removes the container directory, writes `status: exited` with `exit_code` and `finished_at`, and exits. A backend error is stored in `error`, appended to the log as `graft: <message>`, and recorded with `exit_code` 125. A failed container removal is appended to the log as `graft: warning: <error>`.
+- When the backend returns, the supervisor removes the container directory and keeps the record (D8). It writes `status: exited` with `exit_code` and `finished_at`, and exits. A backend error is stored in `error`, appended to the log as `graft: <message>`, and recorded with `exit_code` 125. A failed container removal is appended to the log as `graft: warning: <error>`.
 - The supervisor writes the final state before it releases the lock.
 
 ### Log file
@@ -394,7 +222,7 @@ A failure before readiness removes the staging directory and any prepared contai
 
 ### List
 
-`graft ps` runs stale cleanup and prints a header and one row per running record, oldest first:
+`graft ps` runs stale cleanup and prints a header and one row per running record, oldest first (D9):
 
 ```text
 ID            PID    STATUS    UPTIME  IMAGE
@@ -408,7 +236,7 @@ ID            PID    STATUS    UPTIME  IMAGE
 
 ### Logs
 
-`graft logs ID` runs stale cleanup and copies `log` unchanged to stdout.
+`graft logs ID` runs stale cleanup and copies the whole of `log` unchanged to stdout (D10).
 
 - `-f` then polls every 100 ms for new bytes. It ends after the supervisor’s lock is free and the remaining bytes have been copied. Ctrl-C ends only `graft logs`.
 - `-f` on a finished record copies the log and returns.
@@ -417,7 +245,7 @@ ID            PID    STATUS    UPTIME  IMAGE
 
 ### Stop
 
-`graft stop ID` runs stale cleanup and then:
+`graft stop ID` takes no flags (D11). It runs stale cleanup and then:
 
 1. Fails if the record is finished: `graft: container <id> is not running`.
 2. Confirms that `supervisor_pid` is alive and has the recorded start time.
@@ -431,11 +259,11 @@ Two concurrent `graft stop` calls send two signals, and the second one kills the
 
 ### Remove
 
-`graft rm ID` deletes a finished record and prints `<id>`. A running record is refused with `graft: container <id> is running; stop it first`.
+`graft rm ID` runs stale cleanup, deletes a finished record, and prints `<id>`. A running record is refused with `graft: container <id> is running; stop it first`.
 
 ### Stale-record cleanup
 
-Cleanup takes the `.cleanup` lock and inspects each `<store>/detached/<id>/`:
+Cleanup runs at the start of `graft run -d`, `ps`, `logs`, `stop`, `rm`, and `graft tui --attach` (D14). It takes the `.cleanup` lock and inspects each `<store>/detached/<id>/`:
 
 | Lock | State | Result |
 |------|-------|--------|
@@ -444,7 +272,7 @@ Cleanup takes the `.cleanup` lock and inspects each `<store>/detached/<id>/`:
 | Free | `running` | Stale. Removed. |
 | Free | missing, unreadable, or unknown `version` | Stale. The record is removed. No container directory is touched, because its id is unknown. |
 
-For a stale record:
+For a stale record (D13):
 
 1. If `backend_pid` is alive with the recorded `backend_start`, kill that process group and wait up to 2 seconds for it to end.
 2. Remove `<store>/containers/<container_id>/` if it exists.
@@ -528,6 +356,7 @@ Exact internal names may vary. The public entry points below must exist.
 | `RunRequest.detach` | `bool` | `-d`, `--detach` | `false` for plain `graft tui`. |
 | `detach::start` | launcher sequence | `RunRequest`, `RunContext` | Returns the exit status. |
 | `detach::supervise` | supervisor sequence | internal command | Owns the container from preparation to removal. |
+| `detach::run_backend` | the one call to `ProotBackend::exec_detached` | supervisor | The only place the supervisor names a backend (D18). |
 | `detach::records` | read, list, sweep, remove | `<store>/detached` | Shared by the commands and the viewer. |
 | `detach::LogTail` | open descriptor and offset | `log` | Shared by `graft logs -f` and the viewer. |
 | `detach::request_stop` | one `SIGTERM` to a verified supervisor | `state.json` | Shared by `graft stop` and the viewer. |
@@ -588,7 +417,7 @@ Steps inside the test:
 
 ### Manual phone checks
 
-These cannot be automated in a unit test. The `docs` task records them in the README or the lesson.
+These cannot be automated in a unit test. The `docs` task records them in the README or the lesson. Graft itself does not take a wake lock (D17).
 
 1. **Closed session.** Start a detached server, close the Termux session that started it, open a new one, and confirm that `graft ps` still lists it and the server answers.
 2. **Doze and battery throttling.** With `termux-wake-lock` held and Termux exempt from battery optimization, leave the phone idle with the screen off and check that the server still answers afterward. Repeat without the wake lock and record whether the server was frozen or killed. A frozen process still holds its lock, so `graft ps` reports it as running.
@@ -651,7 +480,7 @@ Include host examples that run with `sh`, `python3`, or `rustc`, and one phone e
 ## Touchpoints
 
 - Likely edits: `crates/cli/Cargo.toml`, `Cargo.lock`, `crates/cli/src/main.rs`, `crates/cli/src/args.rs`, `crates/cli/src/run.rs`, new `crates/cli/src/detach/` and `crates/cli/src/sys.rs`, `crates/cli/src/tui/`, new `crates/cli/tests/detach.rs` and `crates/cli/tests/device_detach.rs`, `crates/cli/tests/common/mod.rs`, `crates/backend-proot/src/lib.rs`, `capture.rs`, `signals.rs`, `sys.rs` and their tests, and `crates/oci-core/src/container.rs`, `store.rs`, and `lib.rs`.
-- Docs edits: `README.md` (status, detached commands, host and device test commands, phone checks), new `docs/decisions/008-cli-detach.md`, new `docs/learn/cli-detach.md`, `docs/learn/README.md`, and short notes in `docs/decisions/004-proot-backend.md` and `docs/decisions/007-graft-tui.md` pointing to ADR 008.
+- Docs edits: `README.md` (status, detached commands, host and device test commands, phone checks, the log size warning from D7, and the wake lock advice from D17), new `docs/decisions/008-cli-detach.md`, new `docs/learn/cli-detach.md`, `docs/learn/README.md`, and short notes in `docs/decisions/004-proot-backend.md` and `docs/decisions/007-graft-tui.md` pointing to ADR 008.
 - Host tests vs device tests: the lifecycle, records, cleanup, and viewer run on the host with a fake `proot`. A real server, Doze, and the phantom process limit are checked on a phone.
 - Must not contradict [README.md](../../README.md) workspace boundaries (`oci-core` stays free of ptrace).
 
@@ -681,6 +510,10 @@ Current state (do not pretend stubs work):
 - Managing `termux-wake-lock` or Android battery settings (D17)
 - Native backend selection (`cli-backend-select`) and `graft selftest`
 - Marking `cli-detach` implemented or ✅ in the backlog during spec
+
+## Open decisions
+
+None. Every choice for this feature is in **Locked decisions** and **Behavior spec**.
 
 ---
 
@@ -713,4 +546,4 @@ Current state (do not pretend stubs work):
 - Each record is `<store>/detached/<id>/` with `state.json`, a raw combined `log`, and a `flock`-held `lock`. A free lock on a running record marks it stale.
 - `backend-proot` gains `exec_detached` and `SupervisorSignals`, with file-backed output, a spawn callback, and a parent-death signal. `oci-core` gains removal by id. `runtime-api` is unchanged.
 - `graft tui --attach ID` tails the log and leaves the container running on quit.
-- D1–D19 are open. Implementation waits until the user locks them.
+- D1–D19 are locked, and no open decisions remain.
