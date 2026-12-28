@@ -41,7 +41,7 @@ The guest must not observe the host rootfs prefix in a returned address.
 
 ### openat2
 
-`openat2` adds a `resolve` flag word, including `RESOLVE_IN_ROOT` and `RESOLVE_BENEATH`. Flattening those flags into a plain `openat` can change the meaning of the lookup. If emulation is incomplete, return `ENOSYS` and let libc use `openat`. On many Android releases `openat2` is already trapped as `SIGSYS` and never reaches a normal entry stop.
+`openat2` adds a `resolve` flag word, including `RESOLVE_IN_ROOT` and `RESOLVE_BENEATH`. Flattening those flags into a plain `openat` can change the meaning of the lookup. If emulation is incomplete, return `ENOSYS` and let libc use `openat`. On many Android releases `openat2` is already trapped, so `SIGSYS` follows its entry stop.
 
 ## Example you can run on a Linux host
 

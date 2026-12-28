@@ -49,7 +49,8 @@ For each test device, record Android version, kernel, page size, and whether the
 - cancel one syscall with `NT_ARM_SYSTEM_CALL`
 - `process_vm_readv`
 - read `/proc/<child>/cwd`
-- `SIGSYS` from a blocked syscall such as `set_robust_list` or `rseq`
+- `SIGSYS` from a blocked syscall such as `set_robust_list` or `rseq`, confirming that the call’s entry stop comes first
+- whether cancelling a syscall with `-1` raises `SIGSYS`
 - `PTRACE_GET_SYSCALL_INFO`, if present
 
 The minimum validation matrix is one Android 12–14 phone on a 4 KB kernel, and one 16 KB page emulator or device. Android 11 with kernel 5.4 is best-effort if `PTRACE_TRACEME` works.

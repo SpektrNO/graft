@@ -29,7 +29,7 @@ Plan Section 4.2 (what extract records) and Section 5.4 (identity) are the spec.
 
 Every process has a real uid and gid. The app’s uid is not 0. Syscalls that **get** credentials (`getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups`) can return virtual ids when `fake_root` is set. Initially those virtual ids are 0.
 
-Syscalls that **set** credentials are on Android’s app blocklist and usually arrive as `SIGSYS`: `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setgroups`, `setfsuid`, `setfsgid`. The plan says to update the virtual credentials and return 0. The real credentials do not change. `setresuid` is noted as allowed by the AOSP blocklist comment and may arrive as a normal syscall; handle both the syscall path and the `SIGSYS` path.
+Syscalls that **set** credentials are on Android’s app blocklist and usually raise `SIGSYS` after their entry stop: `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setgroups`, `setfsuid`, `setfsgid`. The plan says to update the virtual credentials and return 0. The real credentials do not change. `setresuid` is noted as allowed by the AOSP blocklist comment and may run as a normal syscall; handle both the syscall path and the `SIGSYS` path.
 
 `capget` reports a fake full capability set when `fake_root` is set. `capset` returns 0 in virtual state and does not change real credentials.
 
