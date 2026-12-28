@@ -172,7 +172,7 @@ strace -c /bin/true
 
 ### Needs an Android phone
 
-The Graft probe is a phone program: `PTRACE_TRACEME`, `GETREGSET`, cancel one syscall, `process_vm_readv`, read `/proc/<child>/cwd`, and observe `SIGSYS` from a blocked syscall. Desktop Linux usually does not install the Android app seccomp filter, so the `SIGSYS` half of the probe is not reproduced by the C program above. Record probe results per device: Android version, kernel, page size, and which requests worked.
+The Graft probe is a phone program: `PTRACE_TRACEME`, `GETREGSET`, cancel one syscall, `process_vm_readv`, read `/proc/<child>/cwd`, and observe `SIGSYS` from a blocked syscall. It must also confirm that the blocked call’s entry stop comes before `SIGSYS` and whether a `-1` cancel raises `SIGSYS`. Desktop Linux usually does not install the Android app seccomp filter, so the `SIGSYS` half of the probe is not reproduced by the C program above. Record probe results per device: Android version, kernel, page size, and which requests worked.
 
 Page size is a runtime value: `getconf PAGE_SIZE`. The runner itself is linked for 16 KB pages. Guest ELF behavior on a 16 KB kernel is a separate probe; see the plan’s open decision on a userspace ELF mapper. Do not treat that mapper as part of this lesson.
 
