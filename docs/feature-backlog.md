@@ -37,7 +37,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 
 | ID | Feature | Status | Spec |
 |----|---------|--------|------|
-| `ptrace-device-probe` | `selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` order after the entry stop and on a `-1` cancel | ⬜ | `README.md` |
+| `ptrace-device-probe` | `selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` order after the entry stop and on a `-1` cancel | ✅ | `docs/decisions/009-ptrace-device-probe.md` |
 | `ptrace-path-slice` | Static absolute-path translation and per-TID scratch slots, no threads | ⬜ | `README.md` |
 | `ptrace-sigsys` | Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel | ⬜ | `README.md` |
 | `ptrace-loader-exec` | Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe` | ⬜ | `README.md` |
@@ -46,7 +46,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | `ptrace-threads` | Threads, clone races, `execve` from a non-leader thread, signals | ⬜ | `README.md` |
 | `ptrace-unix-sockets` | Unix sockets, `SCM_RIGHTS`, `openat2` emulation if a guest needs it | ⬜ | `README.md` |
 
-**Phase 2 starts only after Phase 1 exit passes on a device.** Seccomp acceleration stays off until native exit tests pass.
+**`ptrace-path-slice` starts only after the Phase 1 exit (`cargo test -p graft --test device_run -- --ignored --nocapture`) has passed on a phone and one phone's `graft selftest --probe` output has been recorded.** Seccomp acceleration stays off until native exit tests pass.
 
 ## C. CLI
 
@@ -77,7 +77,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | **CLI** | `cli-detach` after P1 | Background containers on the existing `cli-run` path |
 | **Ops** | `ops-android-build` with P1; `ops-device-matrix` with `ptrace-device-probe` | Phone builds and recorded probe output |
 
-**Next to implement:** `ptrace-device-probe`, after the Phase 1 exit passes on a device.
+**Next to implement:** `ptrace-path-slice`, only after the Phase 1 `device_run` test has passed on a phone and one phone's `graft selftest --probe` output has been recorded.
 
 ---
 

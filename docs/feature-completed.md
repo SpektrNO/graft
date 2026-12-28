@@ -22,6 +22,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | 2026-12-27 | `proot-backend` | Run a prepared rootfs with Termux `proot` (`-0`, `-r`, `-w`, binds) and a cleaned environment | #32 | Library proot backend in backend-proot; invocation, environment, and signal rules in ADR 004 |
 | 2026-12-27 | `cli-run` | `graft run` entrypoint: pull if needed, prepare rootfs, exec via the selected backend | #40 | graft run in crates/cli; pull policy, lifetime, and exit status in ADR 005 |
 | 2026-12-28 | `cli-detach` | Start a container in the background, write its PID and log under the store, and return; commands to list running containers, show their logs, and stop them; remove stale records after a crash or killed Termux session | #152 | Host tests pass; device_detach and phone checks remain manual |
+| 2026-12-28 | `ptrace-device-probe` | `selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` order after the entry stop and on a `-1` cancel | #48 | Host-verified; phone probe run remains manual |
 | _—_ | _pipeline completions append here (newest first)_ | | | |
 
 ## A. Phase 1 — OCI on proot
@@ -38,7 +39,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 
 | ID | Feature | Completed | Spec | Notes |
 |----|---------|-----------|------|-------|
-
+| `ptrace-device-probe` | `selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` order after the entry stop and on a `-1` cancel | 2026-12-28 | `docs/decisions/009-ptrace-device-probe.md` | Host-verified; phone probe run remains manual |
 ## C. CLI
 
 | ID | Feature | Completed | Spec | Notes |

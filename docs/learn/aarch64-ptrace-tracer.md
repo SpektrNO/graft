@@ -6,13 +6,14 @@ Phase 2 replaces `proot` with Graft’s own tracer. The tracer starts the guest 
 
 `ptrace` is the Linux syscall for that relationship. One process, the **tracer**, observes another, the **tracee**. Graft traces only its own child. The native backend uses this to translate paths, repair blocked syscalls, and present a fake root. It is a compatibility shim, not a security boundary.
 
-On `main`, `backend-ptrace` is a stub:
+In `backend-ptrace`:
 
-- `src/tracer.rs` — tracer loop and per-TID state
-- `src/sys/mod.rs` — intended home of `ptrace`, `waitpid`, and raw syscall wrappers; no ptrace calls yet
+- `src/tracer.rs` — tracer loop and per-TID state; still a stub
+- `src/sys/` — `ptrace`, `waitpid`, regset, memory, and raw syscall wrappers used by the device probe
+- `src/probe.rs` — the device probe, the first code in Graft that traces a child
 - `src/lib.rs` — `PtraceBackend::exec` returns a stub error
 
-Plan Section 5.1 is the spec. The first Phase 2 backlog slice is `ptrace-device-probe`: prove on the phone that `PTRACE_TRACEME`, register access, syscall cancel, `process_vm_readv`, child `/proc`, and `SIGSYS` work before the VFS grows.
+Plan Section 5.1 is the spec. The first Phase 2 slice, `ptrace-device-probe`, checks on the phone that `PTRACE_TRACEME`, register access, syscall cancel, `process_vm_readv`, child `/proc`, and `SIGSYS` work before the VFS grows. See [The device probe](ptrace-device-probe.md).
 
 ## Where it lives
 
@@ -20,7 +21,7 @@ Plan Section 5.1 is the spec. The first Phase 2 backlog slice is `ptrace-device-
 | --- | --- |
 | Crate | `backend-ptrace`, modules `tracer` and `sys` |
 | Plan | Section 5.1 Tracer core; Phase 2 milestone 1 |
-| Status | Stub |
+| Status | The probe’s `sys` wrappers exist. `tracer` and `PtraceBackend::exec` are stubs. |
 | Device | Syscall rewriting for Graft is **aarch64 Android**. A host exercise can trace a child on a normal Linux machine to learn the stop/continue loop. |
 
 ## Concepts
@@ -172,7 +173,7 @@ strace -c /bin/true
 
 ### Needs an Android phone
 
-The Graft probe is a phone program: `PTRACE_TRACEME`, `GETREGSET`, cancel one syscall, `process_vm_readv`, read `/proc/<child>/cwd`, and observe `SIGSYS` from a blocked syscall. It must also confirm that the blocked call’s entry stop comes before `SIGSYS` and whether a `-1` cancel raises `SIGSYS`. Desktop Linux usually does not install the Android app seccomp filter, so the `SIGSYS` half of the probe is not reproduced by the C program above. Record probe results per device: Android version, kernel, page size, and which requests worked.
+`graft selftest --probe` checks `PTRACE_TRACEME`, `GETREGSET`, cancelling one syscall, `process_vm_readv`, `/proc/<child>/cwd`, and `SIGSYS` from a blocked syscall. It also confirms that the blocked call’s entry stop comes before `SIGSYS` and whether a `-1` cancel raises `SIGSYS`. Desktop Linux usually does not install the Android app seccomp filter, so the `SIGSYS` half of the probe is not reproduced by the C program above. Record probe results per device: Android version, kernel, page size, and which requests worked.
 
 Page size is a runtime value: `getconf PAGE_SIZE`. The runner itself is linked for 16 KB pages. Guest ELF behavior on a 16 KB kernel is a separate probe; see the plan’s open decision on a userspace ELF mapper. Do not treat that mapper as part of this lesson.
 
@@ -196,11 +197,11 @@ At syscall entry on aarch64, which register holds the syscall number, and which 
 
 **Check.** Number in `x8`. First argument in `x0`. Return value in `x0`.
 
-### 4. Read the stubs
+### 4. Read the crate layout
 
-List the modules declared by `crates/backend-ptrace/src/lib.rs`, and quote what `PtraceBackend::exec` returns.
+List the modules declared by `crates/backend-ptrace/src/lib.rs`, name the ones that contain code, and quote what `PtraceBackend::exec` returns.
 
-**Check.** `elf`, `mem`, `procfs`, `scratch`, `seccomp`, `sys`, `syscalls`, `tracer`. `exec` returns `Err("backend-ptrace is a scaffold stub")`.
+**Check.** `elf`, `mem`, `probe`, `procfs`, `scratch`, `seccomp`, `sys`, `syscalls`, `tracer`. `mem`, `probe`, `procfs`, and `sys` contain the device probe’s code. `exec` returns `Err("backend-ptrace is a scaffold stub")`.
 
 ### 5. Probe before VFS
 

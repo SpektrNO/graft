@@ -11,7 +11,7 @@ Graft therefore tracks two things:
 
 The plan’s source of truth for “which host path does this fd name?” is procfs: `/proc/<tid>/fd/<n>` and `/proc/<tid>/cwd`. The in-memory table stores only what procfs cannot tell you.
 
-On `main`, `crates/backend-ptrace/src/procfs.rs` is a stub. Plan Decision 4 is the spec. Backlog id: `ptrace-vfs`. The earlier slice `ptrace-path-slice` only needs `AT_FDCWD` relative paths against a tracked cwd, with no threads.
+`crates/backend-ptrace/src/procfs.rs` has `cwd` and `fd_path`, which the device probe uses ([The device probe](ptrace-device-probe.md)). Descriptor tracking itself is not implemented. Plan Decision 4 is the spec. Backlog id: `ptrace-vfs`. The earlier slice `ptrace-path-slice` only needs `AT_FDCWD` relative paths against a tracked cwd, with no threads.
 
 ## Where it lives
 
@@ -19,7 +19,7 @@ On `main`, `crates/backend-ptrace/src/procfs.rs` is a stub. Plan Decision 4 is t
 | --- | --- |
 | Crate | `backend-ptrace`, module `procfs`; path policy still in `oci-core` `vfs_policy` |
 | Plan | Decision 4, Virtual `fd_table`; Section 5.2 |
-| Status | Stub |
+| Status | `procfs::cwd` and `procfs::fd_path` exist for the device probe. Tracking and resolution are not implemented. |
 | Device | Reading a child’s `/proc` is part of the phone probe. The same procfs files exist on a normal Linux host for processes you own. |
 
 ## Concepts

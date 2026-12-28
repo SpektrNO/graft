@@ -1,13 +1,33 @@
-//! Native aarch64 ptrace backend. Stub — does not trace a child.
+//! Native aarch64 ptrace backend.
 //!
-//! Unsafe ptrace wrappers belong in [`sys`] only. The other modules are empty
-//! placeholders matching the design-plan layout.
+//! [`probe`] measures what a device supports. [`PtraceBackend::exec`] is still
+//! a stub. Unsafe code is confined to [`sys`].
+
+#![deny(unsafe_code)]
 
 pub mod elf;
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
+#[cfg_attr(all(target_arch = "x86_64", not(test)), allow(dead_code))]
 pub mod mem;
+pub mod probe;
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
+#[cfg_attr(all(target_arch = "x86_64", not(test)), allow(dead_code))]
 pub mod procfs;
 pub mod scratch;
 pub mod seccomp;
+#[allow(unsafe_code)]
 pub mod sys;
 pub mod syscalls;
 pub mod tracer;

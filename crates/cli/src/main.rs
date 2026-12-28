@@ -3,6 +3,7 @@
 mod args;
 mod detach;
 mod run;
+mod selftest;
 mod spec;
 mod sys;
 mod tui;
@@ -29,6 +30,7 @@ fn main() -> ExitCode {
         Ok(Invocation::Logs { id, follow }) => ExitCode::from(detach::logs(&id, follow)),
         Ok(Invocation::Stop(id)) => ExitCode::from(detach::stop(&id)),
         Ok(Invocation::Rm(id)) => ExitCode::from(detach::rm(&id)),
+        Ok(Invocation::SelftestProbe) => ExitCode::from(selftest::probe()),
         Ok(Invocation::Tui) => ExitCode::from(tui::run(run::RunContext::from_process())),
         Ok(Invocation::TuiAttach(id)) => {
             ExitCode::from(tui::attach(run::RunContext::from_process(), &id))

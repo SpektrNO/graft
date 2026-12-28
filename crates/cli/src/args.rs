@@ -18,6 +18,7 @@ Usage:
   graft stop ID
   graft rm ID
   graft tui [--attach ID]
+  graft selftest --probe
   graft --help
   graft run --help
 
@@ -40,6 +41,9 @@ Detached containers:
   rm ID               Remove a finished container's record
   tui --attach ID     Watch a detached container's log on the terminal screen
 
+Diagnostics:
+  selftest --probe    Report whether this device supports the native ptrace backend
+
 Environment:
   GRAFT_STORE             Store directory (default ~/.local/share/graft)
   GRAFT_DNS_FALLBACK      Comma-separated nameservers used when the host has none
@@ -59,6 +63,7 @@ pub(crate) enum Invocation {
     Logs { id: String, follow: bool },
     Stop(String),
     Rm(String),
+    SelftestProbe,
     Supervise(SuperviseRequest),
 }
 
@@ -200,6 +205,15 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
             "rm" => {
                 let (_, target) = manage(&mut args, "rm", None, true)?;
                 return Ok(target.map_or(Invocation::Help, Invocation::Rm));
+            }
+            "selftest" => {
+                return match manage(&mut args, "selftest", Some("--probe"), false)?.0 {
+                    None => Ok(Invocation::Help),
+                    Some(true) => Ok(Invocation::SelftestProbe),
+                    Some(false) => Err(usage(
+                        "selftest needs --probe; the full selftest is not available yet",
+                    )),
+                };
             }
             flag if flag.starts_with('-') => return Err(usage(format!("unknown flag `{flag}`"))),
             other => return Err(usage(format!("unknown command `{other}`"))),
@@ -351,6 +365,35 @@ mod tests {
         assert_eq!(parse_str(&["-b", "proot", "tui"]), Ok(Invocation::Tui));
         assert_eq!(parse_str(&["tui", "--help"]), Ok(Invocation::Help));
         assert!(error(&["tui", "alpine"]).contains("no arguments"));
+    }
+
+    #[test]
+    fn selftest() {
+        assert_eq!(
+            parse_str(&["selftest", "--probe"]),
+            Ok(Invocation::SelftestProbe)
+        );
+        assert_eq!(
+            parse_str(&["--backend", "proot", "selftest", "--probe"]),
+            Ok(Invocation::SelftestProbe)
+        );
+        assert!(error(&["--backend", "native", "selftest", "--probe"]).contains("not available"));
+        assert_eq!(
+            error(&["selftest"]),
+            "selftest needs --probe; the full selftest is not available yet"
+        );
+        for args in [
+            &["selftest", "--help"][..],
+            &["selftest", "-h"],
+            &["selftest", "--probe", "--help"],
+        ] {
+            assert_eq!(parse_str(args), Ok(Invocation::Help), "{args:?}");
+        }
+        assert!(error(&["selftest", "--bogus"]).contains("unknown flag"));
+        assert!(error(&["selftest", "--probe", "--bogus"]).contains("unknown flag"));
+        assert!(error(&["selftest", "--probe", "extra"]).contains("unexpected argument"));
+        assert!(HELP.contains("graft selftest --probe"));
+        assert!(HELP.contains("selftest --probe    Report"));
     }
 
     #[test]

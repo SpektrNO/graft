@@ -6,16 +6,16 @@ Graft’s supported host is not a generic Linux desktop. It is an unrooted aarch
 
 Before the native backend is trusted, a **device probe** records what this phone actually allows: tracing a child, reading registers, cancelling a syscall, reading tracee memory, reading the child’s `/proc`, and observing `SIGSYS`.
 
-This lesson ties together plan Sections 1, 2, and 7, Decision 1, and Phase 2 milestone 1. Backlog ids: `ptrace-device-probe`, `ops-android-build`, `ops-device-matrix`. On `main`, none of the probe or the Android cross build is implemented. On a desktop, `cargo build --workspace` builds for that desktop’s target.
+This lesson ties together plan Sections 1, 2, and 7, Decision 1, and Phase 2 milestone 1. Backlog ids: `ptrace-device-probe`, `ops-android-build`, `ops-device-matrix`. The probe is implemented as `graft selftest --probe`; [The device probe](ptrace-device-probe.md) shows how it is built. The Android cross build and the device matrix are not implemented. On a desktop, `cargo build --workspace` builds for that desktop’s target.
 
 ## Where it lives
 
 | Item | Location |
 | --- | --- |
 | Plan | Decisions 1 and 7; Section 2 Target environment; Phase 2 milestone 1 |
-| Probe code | Future `selftest --probe` in the CLI / `backend-ptrace` |
+| Probe code | `crates/backend-ptrace/src/probe.rs` and `crates/cli/src/selftest.rs` |
 | Build | Future `aarch64-linux-android` binary, PIE, 16 KB max page size |
-| Status | Not implemented. |
+| Status | `graft selftest --probe` is implemented. `ops-android-build` and `ops-device-matrix` are not. |
 
 ## Concepts
 
@@ -112,7 +112,7 @@ uname -r
 
 Record every line. `uname -m` should be `aarch64` for a supported device. `strace true` failing means both Graft backends will fail until tracing a child is allowed on that build.
 
-The Graft probe binary does not exist yet. When `ptrace-device-probe` lands, run `selftest --probe` on the phone and save the output next to the Android version, kernel, and page size. That saved output is the device matrix.
+Run `graft selftest --probe` on the phone and save its output. The report already includes the Android version, kernel, and page size. Saved reports from several devices make up the device matrix.
 
 ## Exercises
 
@@ -142,9 +142,9 @@ Android mounts `/proc` with `hidepid=2`. Can the Graft tracer read `/proc/<child
 
 ### 5. Current status
 
-Does `main` contain `selftest --probe` or an `aarch64-linux-android` release build?
+Does the repository contain `selftest --probe` or an `aarch64-linux-android` release build?
 
-**Check.** No. `graft --help` lists `run`, `ps`, `logs`, `stop`, `rm`, and `tui`, and no `selftest` command. `ops-android-build` and `ptrace-device-probe` are backlog items, not shipped features.
+**Check.** `graft --help` lists `graft selftest --probe`, which `ptrace-device-probe` added. There is no release cross build yet; `ops-android-build` is still a backlog item.
 
 ## Scope
 

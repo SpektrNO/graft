@@ -9,7 +9,7 @@ Two mechanisms show up in Graft:
 1. **Cancel** a syscall that already stopped at entry, by telling the kernel to skip it, then writing the return value.
 2. **Repair `SIGSYS`**, which is how Android reports a blocked syscall. On Linux 4.8 and later, the tracer sees the call’s syscall-entry stop before `SIGSYS` arrives.
 
-On `main`, `crates/backend-ptrace/src/seccomp.rs` and `src/syscalls.rs` are stubs. Plan Decision 3 and Section 5.5 are the spec. Backlog ids: `ptrace-device-probe` (cancel once, observe `SIGSYS`) and `ptrace-sigsys` (the repair table).
+`crates/backend-ptrace/src/seccomp.rs` and `src/syscalls.rs` are still stubs. `src/probe.rs` cancels one syscall and observes `SIGSYS` for `graft selftest --probe`; see [The device probe](ptrace-device-probe.md). Plan Decision 3 and Section 5.5 are the spec. Backlog ids: `ptrace-device-probe` (cancel once, observe `SIGSYS`) and `ptrace-sigsys` (the repair table).
 
 ## Where it lives
 
@@ -17,7 +17,7 @@ On `main`, `crates/backend-ptrace/src/seccomp.rs` and `src/syscalls.rs` are stub
 | --- | --- |
 | Crate | `backend-ptrace`, modules `syscalls` and `seccomp` |
 | Plan | Decision 3; Decision 6 (which calls return `ENOSYS` or `EPERM`); Section 5.5 |
-| Status | Stub |
+| Status | The probe performs one cancel and observes `SIGSYS`. The repair table and syscall handlers are stubs. |
 | Device | `NT_ARM_SYSTEM_CALL` and Android `SIGSYS` are proven on aarch64 Android. A desktop can demonstrate seccomp `SIGSYS` for a process you start, with a small filter you install yourself. |
 
 ## Concepts
@@ -69,7 +69,7 @@ An in-process signal handler is not enough for glibc guests. Thread start calls 
 
 Because seccomp runs after the entry stop, the filter can see the `-1` that the tracer wrote. `-1` is not on Android’s allowlist, so the cancel itself can raise `SIGSYS`. Whether it does depends on the kernel: some arm64 versions, such as 5.4 and 5.10, skip seccomp after a tracer cancel, while later versions such as 5.15 and 6.1 run it.
 
-The tracer must swallow that signal and must not treat it as an unknown trapped syscall. `SECCOMP_RET_TRAP` rolls `x0` back to the original first argument, so the tracer writes the intended result to `x0` again. It has to remember the cancelled call’s result past the exit stop, because `SIGSYS` arrives after that stop. The device probe must confirm the stop order and whether a `-1` cancel raises `SIGSYS` on that device.
+The tracer must swallow that signal and must not treat it as an unknown trapped syscall. `SECCOMP_RET_TRAP` rolls `x0` back to the original first argument, so the tracer writes the intended result to `x0` again. It has to remember the cancelled call’s result past the exit stop, because `SIGSYS` arrives after that stop. The device probe confirms the stop order and whether a `-1` cancel raises `SIGSYS` on that device.
 
 If the action needs a path, the faulting registers still hold the arguments. The tracer translates the path, then either re-issues a safe call (`openat` instead of `openat2`, `faccessat` instead of `faccessat2`) or performs the check itself. Incomplete `openat2` emulation returns `ENOSYS` so libc can fall back to `openat`.
 
@@ -248,7 +248,7 @@ If `seccomp` or `TRACEME` fails, this environment does not allow the exercise. S
 
 ### Needs an Android phone
 
-The Graft probe must show, on the device:
+`graft selftest --probe` shows, on the device:
 
 - cancel one syscall with `NT_ARM_SYSTEM_CALL` and observe the chosen return value
 - whether that `-1` cancel raises `SIGSYS`, which the tracer then swallows
@@ -289,11 +289,11 @@ At a syscall-exit stop, `x0` is `-512`. What should the tracer do with the regis
 
 **Check.** Leave them alone so the kernel can restart the syscall. Do not replace `-512` with a Graft errno.
 
-### 6. Read the stub
+### 6. Find the cancel code
 
-What does `crates/backend-ptrace/src/seccomp.rs` say on `main`, and which backlog feature implements the repair table?
+Where does Graft cancel a syscall today, and which backlog feature implements the repair table?
 
-**Check.** The file is a stub: `Android SIGSYS repair table. Stub.` The feature is `ptrace-sigsys`. Cancel itself is first proven by `ptrace-device-probe`.
+**Check.** `Driver::cancel` in `crates/backend-ptrace/src/probe.rs` cancels `dup3` for the device probe. `crates/backend-ptrace/src/seccomp.rs` is still a stub, and `ptrace-sigsys` implements the repair table.
 
 ## Scope
 

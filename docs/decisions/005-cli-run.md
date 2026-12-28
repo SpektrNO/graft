@@ -34,4 +34,4 @@ Signals outside `exec` keep their default behavior. Ctrl-C during pull, extract,
 
 On a host other than aarch64, the run proceeds and `proot` fails to start the guest.
 
-Host tests verify this feature. The Phase 1 exit is checked by the ignored `crates/cli/tests/device_run.rs` on a phone, and Phase 2 waits for that run to pass. Graft remains a compatibility shim, and the guest shares Android’s network.
+Host tests verify this feature. The Phase 1 exit is checked by the ignored `crates/cli/tests/device_run.rs` on a phone, and Phase 2 waits for that run to pass. [ADR 009](009-ptrace-device-probe.md) later moved that gate: the device probe was built first, and `ptrace-path-slice` now waits for the `device_run` pass and a recorded phone probe result. Graft remains a compatibility shim, and the guest shares Android’s network.

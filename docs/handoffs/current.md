@@ -1,9 +1,9 @@
 # Handoff: Device probe for the native ptrace backend
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-28  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** implementation complete
 
 The parent issue currently points Spec at `README.md`. The `ptrace-device-probe` row in [docs/feature-backlog.md](../feature-backlog.md) is newer than the issue title and is authoritative: "`selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` order after the entry stop and on a `-1` cancel". The implementable contract is this handoff, plus the design sources named below. `crates/backend-ptrace` is a stub today, and `graft` has no `selftest` command.
 
@@ -19,7 +19,7 @@ All decisions for this feature are in **Locked decisions**. No open decisions re
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
-There is no `audit` task. `spec` is #49. The spec work is complete, but #49 remains open: this environment’s GitHub token cannot write to issues (`Resource not accessible by integration`), so neither the `status/in-progress` label nor the close could be applied. Mark #49 done when a writer token is available. The parent issue #48 stays open until implementation lands.
+There is no `audit` task. The work for `spec` (#49), `backend` (#52), `cli` (#53), `verify` (#54), and `docs` (#55) is complete, and `oci` (#50) and `runtime` (#51) are skipped no-ops (D12). #49–#55 remain open because this environment’s GitHub token cannot write to issues (`Resource not accessible by integration`). Mark #49–#55 done when a writer token is available. The parent issue #48 stays open until the implementation PR merges.
 
 ## Intent
 
@@ -161,8 +161,10 @@ Before forking, the parent prepares everything the child will use:
 - Two 8-byte write buffers, initially zero.
 - A descriptor opened on `/dev/null`. Its number is `known_fd`.
 - A close-on-exec pipe used only to report a handshake failure.
-- Two descriptor numbers chosen after that pipe is created, above every open descriptor, `control_fd` and `target_fd`, confirmed unused with `fcntl(F_GETFD)`.
+- Two descriptor numbers chosen after that pipe is created, `control_fd` and `target_fd`, below the soft `RLIMIT_NOFILE` and confirmed unused with `fcntl(F_GETFD)`. Numbers above every open descriptor are preferred; lower unused numbers are the fallback.
 - The fixed syscall script described below.
+
+On aarch64 the tracer addresses the buffers with the top byte cleared, so a bionic heap pointer tag is not passed to the kernel.
 
 The parent then calls `fork`. The child branch lives in `sys/` and never returns. It issues only raw syscalls through an inline `svc #0` that returns the kernel’s `i64` result unchanged. It does not allocate, lock, format, panic, or call into `std`.
 
@@ -172,7 +174,7 @@ Handshake in the child:
 
 1. `prctl(PR_SET_PDEATHSIG, SIGKILL)`, then `getppid`. Exit if the parent has changed.
 2. Reset `SIGSYS` to `SIG_DFL` with `rt_sigaction` and clear the signal mask with `rt_sigprocmask`.
-3. `chdir("/")`.
+3. `setsid`, so signals sent to the terminal's process group do not stop the child, then `chdir("/")`.
 4. `close(control_fd)` and `close(target_fd)`, ignoring `-EBADF`. Another thread in the parent, such as one in the cargo test harness, may have opened either number before `fork`, and the child would otherwise inherit it.
 5. `ptrace(PTRACE_TRACEME)`. On failure, write the negative errno to the handshake pipe and `exit_group(1)`.
 6. Close the write end of the handshake pipe.
@@ -208,11 +210,11 @@ The tracer resumes with `PTRACE_SYSCALL` and signal `0`, and waits with `waitpid
 | Stopped with any other signal | Unexpected signal |
 | Exited or killed | The child is gone |
 
-On arm64, the kernel checks for syscall tracing again when a syscall finishes. The first syscall stop after the handshake is therefore the **exit** of `tgkill`, with `x8 == 131`. The tracer consumes that stop before starting the script.
+On arm64, `do_el0_svc` finishes `tgkill`, including its syscall-exit tracing check, before `exit_to_user_mode` delivers `SIGSTOP`. The first syscall stop after the handshake is therefore the **entry** of script step 1, with `x8 == 172` and `x7 == 0`.
 
 - When `PTRACE_GET_SYSCALL_INFO` is available, its `op` decides entry or exit.
-- Otherwise the tracer alternates entry and exit, starting with the `tgkill` exit, and requires `x7` to agree.
-- A disagreement, an unexpected syscall number, an unexpected signal, or an early child death fails the check in progress. The tracer then cleans up and marks the remaining syscall checks `skip`.
+- Otherwise the tracer alternates entry and exit, starting with that entry, and requires `x7` to agree.
+- A disagreement, an unexpected syscall number, an unexpected signal, or an early child death fails the check in progress. An unexpected `SIGSYS` is reported with its `si_code` and `si_syscall`. The tracer then cleans up and marks the remaining syscall checks `skip`.
 
 ### Checks
 
@@ -245,9 +247,11 @@ Checks 3 through 5 run while the child is still at the initial `SIGSTOP`.
 
 1. Read `NT_PRSTATUS`. Require 272 bytes, a nonzero `pc`, and a 16-byte-aligned `sp`.
 2. Write a sentinel into `x9`, read it back, and restore the original registers.
-3. Read `NT_ARM_SYSTEM_CALL`. Require 4 bytes and the value `131` (`tgkill`).
+3. Read `NT_ARM_SYSTEM_CALL`. Require 4 bytes. Its value is not checked here, because arm64 `do_signal` resets `syscallno` to `-1` before any signal-delivery stop.
 
 `pass` when all three succeed. `fail` otherwise, naming the regset and errno. A failure skips the syscall checks; memory and procfs still run.
+
+At the entry stop of script step 1, the tracer reads `NT_ARM_SYSTEM_CALL` again and requires `172` (`getpid`). Otherwise `regsets` becomes `fail` and the remaining syscall checks are `skip`.
 
 #### 4. Memory
 
@@ -263,7 +267,7 @@ Each of the four is `info`, with `ok` or the errno. Two required results summari
 - `memory_read`: `pass` if at least one read path works, otherwise `fail`.
 - `memory_write`: `pass` if at least one write path works, otherwise `fail`.
 
-The writes happen at the initial stop, and their results are filled in once script steps 1 and 2 have run. If those steps cannot run, a write is confirmed by reading the buffer back with a working read path. The report is printed only after the probe has finished, so the checks still appear in the order listed here.
+The writes happen at the initial stop, and their results are filled in once script steps 1 and 2 have run. If those steps cannot run and the child is still stopped, a write is confirmed by reading the buffer back with a working read path. If the child is no longer stopped, unconfirmed writes stay `skip`, and `memory_write` is `skip` unless another write was confirmed. The report is printed only after the probe has finished, so the checks still appear in the order listed here.
 
 `PTRACE_PEEKDATA` uses the raw `ptrace` syscall, which stores the word through `data`, so a word of all ones is not mistaken for an error.
 
@@ -280,7 +284,7 @@ Each is `pass` or `fail` with the errno or the unexpected path.
 
 #### 6. `syscall_stops` and `syscall_info`
 
-The tracer resumes and expects the `tgkill` exit, then the entry and exit of script step 1.
+The tracer resumes and expects the entry and exit of script step 1.
 
 - `syscall_stops`: `pass` when the entry has `x8 == 172` and the exit has `x0 == child pid`. `fail` otherwise.
 - `syscall_info`: `info ok` when `PTRACE_GET_SYSCALL_INFO` reports entry with `nr == 172` and `arch == AUDIT_ARCH_AARCH64`, and exit with `rval == child pid`. `info unavailable` with the errno when the request fails. `fail` when the request succeeds but reports the wrong operation or values.
@@ -357,7 +361,7 @@ Each candidate is `info trapped` or `info allowed <result>`.
 #### 10. `sigsys_order`
 
 - `pass` when at least one candidate was trapped and every trapped candidate followed the expected sequence.
-- `fail` when `SIGSYS` arrives before an entry stop or between entry and exit, when its siginfo does not match, or when a `report` does not carry the expected value. The detail names the candidate and the observed sequence.
+- `fail` when `SIGSYS` arrives before an entry stop or between entry and exit, when its siginfo does not match, or when a `report` does not carry the expected value. The detail names the candidate and the observed sequence. A `SIGSYS` for a different syscall is reported as unexpected with its siginfo.
 - `info not_observed` when no candidate was trapped (D5).
 
 If the child is killed by `SIGSYS` without a stop, as `SECCOMP_RET_KILL_PROCESS` does, `sigsys_order` fails with `killed`.
@@ -373,7 +377,8 @@ Whether a `-1` cancel reaches seccomp depends on the kernel. Upstream 5.4 and 5.
 - The whole probe has a 10-second deadline. Waits for the child are bounded by that deadline.
 - The tracer accepts at most 1000 stops. Exceeding that fails the check in progress.
 - On timeout, the check in progress fails with `timeout`.
-- On every path, a child that is still alive is sent `SIGKILL` and reaped before the probe returns. A drop guard does this if the tracer unwinds.
+- Every wait checks the deadline before looking for a status.
+- On every path, a child that is still alive is sent `SIGKILL` and reaped before the probe returns, waiting at most 2 seconds for the reap. A drop guard does this if the tracer unwinds.
 - `PR_SET_PDEATHSIG` and `PTRACE_O_EXITKILL` end the child if Graft itself dies.
 - The parent closes `known_fd` and the handshake pipe before returning.
 - The probe runs on the thread that forked the child, because ptrace requests must come from the tracing thread.
@@ -516,7 +521,7 @@ On every host:
 
 - Parser tests in `crates/cli/src/args.rs`.
 - Rendering and exit-status tests in `crates/cli/src/selftest.rs` using constructed reports.
-- Probe logic tests in `crates/backend-ptrace/src/probe.rs` using a scripted tracee. They cover the leading `tgkill` exit, the fallback classifier, cancel with and without `SIGSYS`, trapped and allowed candidates, out-of-order `SIGSYS`, mismatched siginfo, memory fallbacks, procfs errors, unexpected stops, and timeout.
+- Probe logic tests in `crates/backend-ptrace/src/probe.rs` using a scripted tracee. They cover the first `getpid` entry stop, the `NT_ARM_SYSTEM_CALL` check at that stop, the fallback classifier, cancel with and without `SIGSYS`, trapped and allowed candidates, out-of-order `SIGSYS`, mismatched siginfo, memory fallbacks, procfs errors, unexpected stops, and timeout.
 - Layout tests for the UAPI structures: `user_pt_regs` is 272 bytes, `ptrace_syscall_info` fields are at the offsets above, and the `SIGSYS` fields are decoded from a hand-built 128-byte siginfo.
 - `crates/cli/tests/selftest.rs` runs the built binary. On a non-aarch64 host it expects 125 and the unsupported-host message. On aarch64 it expects a complete report whose `probe.result` agrees with the exit status.
 
@@ -576,7 +581,7 @@ Host tests must cover at least the following.
 1. **Parsing:** `selftest --probe` parses; bare `selftest`, unknown flags, and extra arguments exit 125; `--help` works; `--backend proot selftest --probe` is accepted and `--backend native selftest --probe` is rejected; help lists the command.
 2. **Unsupported host:** on a non-aarch64 host, `graft selftest --probe` exits 125 with the unsupported-host message and empty stdout.
 3. **Handshake:** a failed `PTRACE_TRACEME` yields `traceme=fail` with its errno and `skip` for every later check.
-4. **Stop classification:** the leading `tgkill` exit is consumed, and both the `GET_SYSCALL_INFO` path and the fallback path classify entry and exit. A disagreement fails.
+4. **Stop classification:** the first syscall stop is the entry of the first `getpid`, and both the `GET_SYSCALL_INFO` path and the fallback path classify entry and exit. A disagreement fails.
 5. **Cancel:** the tracer writes `-1` through `NT_ARM_SYSTEM_CALL` and `-ENOENT` to `x0` before resuming. A wrong reported result or a successful `close(target_fd)` fails `cancel`.
 6. **Cancel with `SIGSYS`:** a `SIGSYS` with `si_syscall == -1` after the exit stop is swallowed, `x0` is restored to `-ENOENT`, and `cancel_sigsys` reports `raised`.
 7. **`SIGSYS` order:** entry, exit, `SIGSYS` passes. `SIGSYS` before entry, a wrong `si_code`, or a wrong `si_syscall` fails. No trapped candidate yields `not_observed` and does not fail the probe.
@@ -622,7 +627,7 @@ Concepts the lesson should cover:
 - **Raw syscalls.** The aarch64 calling convention, `svc #0` in `core::arch::asm!`, and negative errno results compared with `libc`’s `-1` and `errno`.
 - **Confining `unsafe`.** Safe wrappers in `sys/`, `// SAFETY:` comments, and `#[deny(unsafe_code)]`.
 - **Register sets.** `PTRACE_GETREGSET`, the `iovec`, `#[repr(C)]` layouts, and the difference between `x8` and `syscallno`.
-- **Classifying syscall stops.** `TRACESYSGOOD`, the leading exit stop after the handshake, `x7`, and `PTRACE_GET_SYSCALL_INFO`.
+- **Classifying syscall stops.** `TRACESYSGOOD`, the first stop after the handshake, `x7`, and `PTRACE_GET_SYSCALL_INFO`.
 - **Proving a cancel.** An absent side effect plus a synthesized result, and reporting a value through an unused register.
 - **Seccomp and `SIGSYS`.** The kernel path from entry stop to `SIGSYS`, `siginfo_t` fields, the `x0` rollback, and why kernels differ on a `-1` cancel.
 - **Reading another process’s memory.** `process_vm_readv` and `process_vm_writev` compared with `PTRACE_PEEKDATA` and `POKEDATA`.
@@ -685,24 +690,41 @@ None. Every choice for this feature is in **Locked decisions** and **Behavior sp
 
 ## Implementation result
 
-*(Developer agent fills this section.)*
-
 ### Changes
 
--
+- `crates/backend-ptrace/src/sys/`: UAPI layouts (`uapi.rs`), architecture-neutral ptrace, wait, memory, and host wrappers (`neutral.rs`), the raw syscall primitives, fork, handshake, and `Child` drop guard (`child.rs`), and the aarch64 regsets, syscall info, `SIGSYS` guard, child script, and real tracee (`aarch64.rs`).
+- `crates/backend-ptrace/src/mem.rs` and `procfs.rs`: tracee memory access and `/proc` link reads.
+- `crates/backend-ptrace/src/probe.rs`: `probe::run`, the report types, the `Tracee` trait, stop classification, the checks, and scripted tests.
+- `crates/backend-ptrace/src/lib.rs` denies `unsafe_code` outside `sys`. `Cargo.toml` adds `libc`.
+- `crates/cli/src/args.rs`, `main.rs`, and `selftest.rs`: `graft selftest --probe`, rendering, and exit status.
+- `crates/cli/tests/selftest.rs` and `crates/cli/tests/device_probe.rs`.
+- Docs: `README.md`, `docs/decisions/009-ptrace-device-probe.md`, `docs/decisions/005-cli-run.md`, `docs/feature-backlog.md`, `docs/learn/ptrace-device-probe.md`, `docs/learn/README.md`, and the stale lesson status lines.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] `cargo fmt --all -- --check` passed.
+- [x] `cargo build --workspace` passed.
+- [x] `cargo test --workspace` passed: 288 passed, 0 failed, 4 ignored device tests.
+- [x] On an aarch64 Linux 6.12 kernel in `qemu-system-aarch64`, with `aarch64-unknown-linux-musl` binaries: `graft selftest --probe` passed, the 33 `backend-ptrace` tests passed, `selftest` and `device_probe` passed, and a `SECCOMP_RET_TRAP` wrapper on five candidates and `-1` produced `cancel_sigsys=raised` and `sigsys_order=pass`.
+- [x] `cargo check -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu` and `--target aarch64-linux-android` passed with no warnings.
+- [x] `cargo clippy -p backend-ptrace --all-targets` on the host and both aarch64 targets reported no warnings.
+- [x] The host examples in `docs/learn/ptrace-device-probe.md` ran successfully.
+- [ ] Manual: run `cargo test -p graft --test device_probe -- --ignored --nocapture` on an aarch64 Termux phone and save its output.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None in behavior. The spec's stop classification and `regsets` sections were corrected to match arm64: the first syscall stop is the entry of the first `getpid`, and the value of `NT_ARM_SYSTEM_CALL` is checked at that stop.
+- Implementation choices where the spec was silent:
+  - Bounded waits use `waitpid` with `__WALL | WNOHANG` and sleep between polls.
+  - The handshake pipe is also `O_NONBLOCK`, so reading a failure errno cannot hang when another forked test child inherited the write end.
+  - The child reads the write buffers with an `asm!` load and unrolls the candidate list with constant indices, so debug builds put no panic checks on the child path.
+  - When the `cancel` control fails, `cancel` is `fail`, `cancel_sigsys` stays `skip`, and the remaining script still runs.
+  - `dead_code` is also allowed for the probe logic and UAPI layouts on targets other than aarch64 Linux and Android, where only tests call them.
 
 ### Follow-ups
 
--
+- Record one phone’s probe output and a passing `device_run` before starting `ptrace-path-slice`.
+- Close issues #49–#55 with a token that can write to issues.
 
 ---
 

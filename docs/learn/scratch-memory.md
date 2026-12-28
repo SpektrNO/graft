@@ -6,7 +6,7 @@ When the guest calls `openat("/etc/hostname", ...)`, the path string lives in th
 
 That temporary buffer is **scratch memory**. The plan’s choice: inject one anonymous mapping per address space, and give each live thread a private slot inside it. The rewritten path is written into that slot, and the syscall’s path argument is pointed at the slot. The guest’s original string stays untouched.
 
-On `main`, `crates/backend-ptrace/src/scratch.rs` and `src/mem.rs` are stubs. Plan Decision 2 is the spec. Backlog id `ptrace-path-slice` includes per-TID scratch slots for the first static absolute-path milestone.
+`crates/backend-ptrace/src/scratch.rs` is still a stub. `src/mem.rs` reads and writes tracee memory for the device probe ([The device probe](ptrace-device-probe.md)). Plan Decision 2 is the spec. Backlog id `ptrace-path-slice` includes per-TID scratch slots for the first static absolute-path milestone.
 
 ## Where it lives
 
@@ -14,7 +14,7 @@ On `main`, `crates/backend-ptrace/src/scratch.rs` and `src/mem.rs` are stubs. Pl
 | --- | --- |
 | Crate | `backend-ptrace`, modules `scratch` and `mem` |
 | Plan | Decision 2, Scratch memory; Phase 2 milestone 2 |
-| Status | Stub |
+| Status | `mem` has the read and write helpers the probe uses. `scratch` is a stub. |
 | Device | Remote `mmap` injection is proven on the phone. The memory ideas below can be practiced on a Linux host. |
 
 ## Concepts
@@ -169,4 +169,4 @@ In one or two sentences, why is “write the path below `sp` and restore `sp` im
 
 ## Phone note
 
-**Needs an Android phone** to prove remote `mmap` injection and to measure whether `process_vm_writev` works for the tracer. Until `scratch.rs` is implemented, the module is an empty stub. The first native milestone is one static binary, absolute paths, no threads: that milestone is where slots must work.
+**Needs an Android phone** to prove remote `mmap` injection. `graft selftest --probe` measures whether `process_vm_writev` works for the tracer. Until `scratch.rs` is implemented, the module is an empty stub. The first native milestone is one static binary, absolute paths, no threads: that milestone is where slots must work.

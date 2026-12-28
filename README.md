@@ -2,7 +2,7 @@
 
 Userspace OCI container runner for unrooted Android (Termux, aarch64). Graft pulls `linux/arm64` images, unpacks them under Termux private storage, and runs them without root.
 
-`oci-core` can pull a `linux/arm64` image, anonymously or with credentials, into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. `graft run` connects these steps into one command, `graft tui` drives the same steps from a terminal screen, and `graft run -d` runs a container in the background. The native ptrace backend is still a stub.
+`oci-core` can pull a `linux/arm64` image, anonymously or with credentials, into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. `graft run` connects these steps into one command, `graft tui` drives the same steps from a terminal screen, and `graft run -d` runs a container in the background. `graft selftest --probe` checks whether a device supports the tracing the native ptrace backend needs. The native backend's `exec` is still a stub.
 
 Graft is a compatibility shim, not a security sandbox. Containers share Android’s network namespace. v1 targets F-Droid or GitHub Termux (`targetSdkVersion` 28). Play Store Termux is out of scope until that host decision is reopened.
 
@@ -25,7 +25,7 @@ docs/
 scripts/             Issue sync and feature completion
 ```
 
-`oci-core` and path policy stay free of ptrace so they can be unit-tested on a Linux host. Anything that talks to a tracee is tested on the phone.
+`oci-core` and path policy stay free of ptrace so they can be unit-tested on a Linux host. The device probe's logic and its architecture-neutral wrappers are tested on the host. The aarch64 probe itself runs on an aarch64 host or the phone.
 
 Learning notes: [docs/learn/README.md](docs/learn/README.md). Design plan: [docs/oci-android-runner-plan.md](docs/oci-android-runner-plan.md).
 
@@ -89,6 +89,22 @@ cargo test -p graft --test detach
 cargo test -p backend-proot --test signals detached
 ```
 
+The device probe's host tests drive the probe logic with a scripted tracee and run the architecture-neutral ptrace wrappers against a real child. The host must allow tracing a child process.
+
+```bash
+cargo test -p backend-ptrace
+cargo test -p graft selftest
+cargo test -p graft --test selftest
+```
+
+To type-check the aarch64 probe code from an x86_64 host, no cross compiler is needed:
+
+```bash
+rustup target add aarch64-unknown-linux-gnu aarch64-linux-android
+cargo check -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu
+cargo check -p backend-ptrace --all-targets --target aarch64-linux-android
+```
+
 To type-check the Android target from a Linux host with the Android NDK:
 
 ```bash
@@ -105,6 +121,12 @@ pkg install proot
 cargo test -p graft --test device_proot -- --ignored --nocapture
 cargo test -p graft --test device_run -- --ignored --nocapture
 cargo test -p graft --test device_detach -- --ignored --nocapture
+```
+
+`device_probe` runs `graft selftest --probe` on the phone and prints its report. It needs neither `proot` nor network access.
+
+```bash
+cargo test -p graft --test device_probe -- --ignored --nocapture
 ```
 
 ## Run an image
@@ -208,6 +230,21 @@ curl http://127.0.0.1:9898
 4. Force-stop Termux while a detached server runs, reopen it, and confirm that `graft ps` removes the stale record and leaves no container directory.
 
 See [docs/decisions/008-cli-detach.md](docs/decisions/008-cli-detach.md).
+
+## Probe a device
+
+```bash
+cargo build -p graft
+./target/debug/graft selftest --probe
+```
+
+- The probe traces one child of Graft and reports whether tracing, register access, syscall cancel, tracee memory access, and the child's `/proc` work, and how the device's seccomp filter raises `SIGSYS`.
+- Output is one `key=value` pair per line, starting with `probe.version=1` and ending with `probe.result=pass` or `probe.result=fail`.
+- Exit status 0 means every required check passed, and 1 means at least one failed. Usage errors, unsupported hosts, and setup errors exit 125.
+- The probe needs an aarch64 Linux or Android host. It does not use the store or `proot`.
+- Bare `graft selftest` is not available yet.
+
+See [docs/decisions/009-ptrace-device-probe.md](docs/decisions/009-ptrace-device-probe.md) and the [device probe lesson](docs/learn/ptrace-device-probe.md).
 
 ## Contributing
 

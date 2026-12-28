@@ -6,7 +6,7 @@ Graft is one Git repository and several Rust crates. The CLI is the only binary.
 
 A **workspace** is Cargo’s way to build those crates together. One `Cargo.lock` pins every dependency. `cargo test --workspace` checks every member.
 
-On `main`, the Phase 1 crates and `graft run` are implemented, and `backend-ptrace` is still a stub. The boundary rule is already written down: `oci-core` stays free of ptrace so a Linux host can unit-test pull, extract, and path policy. Anything that talks to a traced process belongs in `backend-ptrace` and is tested on the phone.
+The Phase 1 crates and `graft run` are implemented. `backend-ptrace` contains the device probe, and its `exec` is still a stub. The boundary rule is: `oci-core` stays free of ptrace so a Linux host can unit-test pull, extract, and path policy. Anything that talks to a traced process belongs in `backend-ptrace`. Its logic and architecture-neutral wrappers are tested on the host, and the aarch64 probe runs on an aarch64 host or the phone.
 
 ## Where it lives
 
@@ -15,7 +15,7 @@ On `main`, the Phase 1 crates and `graft run` are implemented, and `backend-ptra
 | Design plan | Section 3, Workspace; Section 5, Crates |
 | Repository | root `Cargo.toml`, `crates/oci-core`, `crates/runtime-api`, `crates/backend-proot`, `crates/backend-ptrace`, `crates/cli` |
 | Backlog | The whole feature list is implemented inside these crates |
-| Status | `oci-core`, `runtime-api`, `backend-proot`, and `graft run` are implemented. `backend-ptrace` is a stub. |
+| Status | `oci-core`, `runtime-api`, `backend-proot`, and `graft run` are implemented. `backend-ptrace` implements the device probe; its `exec` is a stub. |
 
 ## Concepts
 
@@ -111,11 +111,11 @@ For each job, name the crate that should own it: (a) SHA-256 of a downloaded blo
 
 **Check.** (a) `oci-core`. (b) `backend-proot`. (c) `backend-ptrace`. (d) `crates/cli`. (e) `runtime-api`.
 
-### 2. Read the stub boundary
+### 2. Read the crate boundary
 
-Open `crates/oci-core/src/lib.rs` and `crates/backend-ptrace/src/lib.rs` on `main`. Which modules does each crate declare, and which crate is allowed to contain `unsafe` ptrace wrappers?
+Open `crates/oci-core/src/lib.rs` and `crates/backend-ptrace/src/lib.rs`. Which modules does each crate declare, and which crate is allowed to contain `unsafe` ptrace wrappers?
 
-**Check.** `oci-core` declares `config`, `extract`, `registry`, `store`, and `vfs_policy`. `backend-ptrace` declares `elf`, `mem`, `procfs`, `scratch`, `seccomp`, `sys`, `syscalls`, and `tracer`. Only `sys` is the intended unsafe module.
+**Check.** `oci-core` declares `config`, `extract`, `registry`, `store`, and `vfs_policy`. `backend-ptrace` declares `elf`, `mem`, `probe`, `procfs`, `scratch`, `seccomp`, `sys`, `syscalls`, and `tracer`. The crate root denies `unsafe_code` and allows it only in `sys`.
 
 ### 3. See where backend selection happens
 
