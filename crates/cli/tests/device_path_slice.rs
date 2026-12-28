@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use backend_ptrace::PtraceBackend;
 use runtime_api::{RuntimeBackend, RuntimeSpec};
 
-/// Static aarch64 ET_DYN guest with no PT_INTERP, built for the phone.
+/// Freestanding static aarch64 ET_DYN guest with no PT_INTERP and no TLS.
+/// Android rejects a Linux glibc/musl static image; this guest uses raw syscalls.
 const GUEST: &[u8] = include_bytes!("fixtures/path_slice_guest");
 
 struct Fixture(PathBuf);
@@ -42,6 +43,13 @@ fn install_guest(rootfs: &Path) {
     let out = rootfs.join("bin/guest");
     fs::write(&out, GUEST).unwrap();
     fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
+    let meta = fs::metadata(&out).unwrap();
+    println!(
+        "installed guest {} bytes={} mode={:o}",
+        out.display(),
+        meta.len(),
+        meta.permissions().mode() & 0o777
+    );
 }
 
 fn spec(rootfs: &Path, arg: Option<&str>) -> RuntimeSpec {
@@ -60,6 +68,18 @@ fn spec(rootfs: &Path, arg: Option<&str>) -> RuntimeSpec {
     }
 }
 
+fn run(rootfs: &Path, arg: Option<&str>) -> i32 {
+    match PtraceBackend.exec(&spec(rootfs, arg)) {
+        Ok(status) => {
+            println!("path exec status={status}");
+            status
+        }
+        Err(err) => {
+            panic!("native exec failed: {err}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs an aarch64 Termux device"]
 fn device_path_slice() {
@@ -73,15 +93,10 @@ fn device_path_slice() {
     fs::write(rootfs.join("etc/hostname"), b"graft-device\n").unwrap();
     install_guest(&rootfs);
 
-    let status = PtraceBackend
-        .exec(&spec(&rootfs, None))
-        .unwrap_or_else(|err| panic!("native exec failed: {err}"));
-    println!("path exec status={status}");
+    let status = run(&rootfs, None);
     assert_eq!(status, 0);
 
-    let escape = PtraceBackend
-        .exec(&spec(&rootfs, Some("escape")))
-        .unwrap_or_else(|err| panic!("containment exec failed: {err}"));
+    let escape = run(&rootfs, Some("escape"));
     println!("containment exec status={escape}");
     assert_eq!(escape, 0);
 }

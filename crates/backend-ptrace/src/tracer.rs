@@ -59,7 +59,7 @@ pub(crate) struct Session<T: SliceTracee> {
     pending_cancel: Option<i64>,
     cancel_awaiting_exit: bool,
     inject_next_entry: bool,
-    guest_started: bool,
+    pub(crate) guest_started: bool,
 }
 
 impl<T: SliceTracee> Session<T> {
@@ -455,7 +455,15 @@ mod real {
         .map_err(|err| format!("setoptions: {err}"))?;
         let mut session = Session::new(Live { child }, paths);
         session.tracee.resume(0)?;
-        session.run()
+        let status = session.run()?;
+        if !session.guest_started {
+            let errno = session.tracee.child.exec_errno();
+            return Err(format!(
+                "guest execve failed before start: status {status}{}",
+                errno.map(|e| format!(" errno {e}")).unwrap_or_default()
+            ));
+        }
+        Ok(status)
     }
 
     fn resolve_program(
