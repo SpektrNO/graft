@@ -1,9 +1,9 @@
 # Handoff: Static absolute-path translation and per-TID scratch slots
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-28  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** implementation complete
 
 The parent issue currently points Spec at `README.md`. The `ptrace-path-slice` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Static absolute-path translation and per-TID scratch slots, no threads". The implementable contract is this handoff, plus the design sources named below. `PtraceBackend::exec` is still a stub. `scratch`, `tracer`, `syscalls`, `seccomp`, and `elf` are empty modules. `vfs_policy` implements extract-time containment only. `--backend native` is rejected.
 
@@ -15,7 +15,7 @@ The user accepted option A for open decisions 1–6 on 2026-12-28. Those choices
 |-------|-------|
 | Feature id | `ptrace-path-slice` |
 | Parent issue | #56 — https://github.com/SpektrNO/graft/issues/56 |
-| Open tasks | `spec` (#57), `oci` (#58), `runtime` (#59), `backend` (#60), `cli` (#61), `verify` (#62), `docs` (#63) |
+| Open tasks | none closed from this run; GitHub writes failed (`Resource not accessible by integration`) |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -455,20 +455,31 @@ None. The user accepted D1–D6 as option A on 2026-12-28.
 
 ### Changes
 
--
+- `crates/oci-core/src/runtime_path.rs`: runtime guest-path resolution.
+- `crates/backend-ptrace`: `elf`, `scratch`, `syscalls`, `tracer`, guest spawn, and `PtraceBackend::exec`.
+- `crates/cli/tests/device_path_slice.rs`.
+- Docs: README, ADR 010, `docs/learn/ptrace-path-slice.md`, and lesson status lines.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo build --workspace`
+- [x] `cargo test --workspace` (device tests ignored)
+- [x] `cargo test -p oci-core --lib runtime_path` and `cargo test -p backend-ptrace --lib`
+- [x] `cargo check -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu`
+- [x] aarch64 Linux 6.12 under `qemu-system-aarch64`: static guest printed `graft-host` and `ok`, exit 0
+- [ ] `cargo check -p backend-ptrace --target aarch64-linux-android` needs the NDK because `oci-core` pulls `ring`
+- [ ] Manual: `cargo test -p graft --test device_path_slice -- --ignored --nocapture` on a phone
 
 ### Deviations from spec
 
-- None / list with rationale
+- Android `cargo check` of `backend-ptrace` now needs a C cross compiler because the crate depends on `oci-core`.
+- Pre-exec `chdir` and `execve` of the Graft child are passed through; guest rewrite starts at `PTRACE_EVENT_EXEC`.
 
 ### Follow-ups
 
--
+- Run `device_path_slice` on the recorded phone and confirm remote `mmap` injection there.
+- Close task issues when a writer token is available.
 
 ---
 

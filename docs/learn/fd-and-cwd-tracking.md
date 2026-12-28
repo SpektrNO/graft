@@ -11,7 +11,7 @@ Graft therefore tracks two things:
 
 The plan’s source of truth for “which host path does this fd name?” is procfs: `/proc/<tid>/fd/<n>` and `/proc/<tid>/cwd`. The in-memory table stores only what procfs cannot tell you.
 
-`crates/backend-ptrace/src/procfs.rs` has `cwd` and `fd_path`, which the device probe uses ([The device probe](ptrace-device-probe.md)). Descriptor tracking itself is not implemented. Plan Decision 4 is the spec. Backlog id: `ptrace-vfs`. The earlier slice `ptrace-path-slice` only needs `AT_FDCWD` relative paths against a tracked cwd, with no threads.
+`crates/backend-ptrace/src/procfs.rs` has `cwd` and `fd_path`, which the device probe uses ([The device probe](ptrace-device-probe.md)). Descriptor tracking itself is not implemented. Plan Decision 4 is the spec. Backlog id: `ptrace-vfs`. The earlier slice `ptrace-path-slice` translates `AT_FDCWD` relative paths against a tracked cwd and updates that cwd on successful `chdir`. See [Static path slice](ptrace-path-slice.md).
 
 ## Where it lives
 

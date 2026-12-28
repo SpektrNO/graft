@@ -28,7 +28,7 @@ Backlog id: `cli-run`. Locked choices: [docs/decisions/005-cli-run.md](../decisi
 | Binary | `crates/cli`, package name `graft` |
 | Contract | `crates/runtime-api` |
 | Plan | Decision 5 and Sections 2, 3, and 4 |
-| Status | Implemented with the `proot` backend. The native backend’s `exec` is still a stub; `graft selftest --probe` runs its device probe. |
+| Status | Implemented with the `proot` backend. `PtraceBackend::exec` runs the static path slice; `graft run --backend native` is still rejected. `graft selftest --probe` runs the device probe. |
 | Host tests | Unit tests in `crates/cli/src/` and `crates/cli/tests/run.rs` |
 | Device test | `crates/cli/tests/device_run.rs` |
 | Runs on | **Needs an Android phone** with Termux `proot` for a real guest. The host tests use a fake registry and a fake `proot`. |

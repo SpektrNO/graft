@@ -6,7 +6,7 @@ The guest believes its root is `/` and that `/etc/hostname` is a file in the ima
 
 That translation is the virtual filesystem policy. It canonicalizes the path in guest space: `.`, `..`, and symlinks, with a limit so a symlink loop fails with `ELOOP`. Bind mounts match by longest guest prefix. The result is a host path, written into the tracee’s scratch slot.
 
-`crates/oci-core/src/vfs_policy.rs` implements extract-time containment: normalize tar names, resolve relative in-root symlink parents, and refuse absolute parent targets. Runtime bind matching, dirfd resolution, and guest `ELOOP` policy stay later features. The module stays free of ptrace so it can be unit-tested on a Linux host. Plan Section 5.2 is the runtime spec. The first native slice, `ptrace-path-slice`, translates absolute paths for a static binary. The fuller resolver, including dirfds, is `ptrace-vfs` and depends on [fd and cwd tracking](fd-and-cwd-tracking.md).
+`crates/oci-core/src/vfs_policy.rs` implements extract-time containment. `crates/oci-core/src/runtime_path.rs` resolves runtime guest paths, including binds and symlink follow. Dirfd resolution stays a later feature. Both modules stay free of ptrace. See [Static path slice](ptrace-path-slice.md). The fuller resolver, including dirfds, is `ptrace-vfs` and depends on [fd and cwd tracking](fd-and-cwd-tracking.md).
 
 ## Where it lives
 
