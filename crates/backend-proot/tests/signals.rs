@@ -623,7 +623,8 @@ fn detached_guest_starts_with_default_dispositions_and_stops() {
             assert_eq!(process_group(proot), proot);
             for pid in [proot, guest] {
                 let ignored = signal_mask(&pid.to_string(), "SigIgn");
-                for signal in FORWARDED {
+                // Shells such as bash ignore SIGQUIT on their own.
+                for signal in [libc::SIGTERM, libc::SIGUSR1] {
                     assert_eq!(ignored & bit(signal), 0, "{pid} ignores signal {signal}");
                 }
             }
