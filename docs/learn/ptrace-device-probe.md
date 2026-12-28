@@ -47,11 +47,13 @@ On aarch64 Linux a syscall puts its number in `x8`, its arguments in `x0` to `x5
 
 `NT_ARM_SYSTEM_CALL` is one 4-byte integer, the kernel's `syscallno`. The kernel copies `x8` into `syscallno` when a syscall starts and uses `syscallno` from then on. Changing `x8` at the entry stop does not change which syscall runs.
 
+When arm64 delivers a signal, `do_signal` resets `syscallno` to `-1`. At the initial `SIGSTOP` the probe therefore only checks that `NT_ARM_SYSTEM_CALL` is 4 bytes long. It checks the value at the first `getpid` entry stop, where it must be `172`.
+
 ### Classifying syscall stops
 
 With `PTRACE_O_TRACESYSGOOD`, a syscall stop reports `SIGTRAP | 0x80`, which tells it apart from an ordinary `SIGTRAP`.
 
-On arm64 the kernel checks for tracing again when a syscall ends. The first stop after the handshake is therefore the exit of the `tgkill` that stopped the child. The probe consumes it before the script starts.
+The `tgkill` that stops the child finishes, including its syscall exit, before the kernel delivers `SIGSTOP`. The first syscall stop after the handshake is therefore the entry of the first `getpid`, with `x8 == 172` and `x7 == 0`.
 
 `PTRACE_GET_SYSCALL_INFO` (Linux 5.3 and later) says whether a stop is an entry or an exit. Without it, the probe alternates and checks `x7`, which the arm64 kernel sets to 0 at entry and 1 at exit.
 
@@ -164,6 +166,7 @@ Save this as `trace.c`.
 #include <signal.h>
 #include <stdio.h>
 #include <sys/ptrace.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -172,7 +175,7 @@ int main(void) {
     if (child == 0) {
         ptrace(PTRACE_TRACEME, 0, 0, 0);
         raise(SIGSTOP);
-        getpid();
+        syscall(SYS_getpid);
         _exit(0);
     }
     int status, stops = 0;
@@ -322,7 +325,7 @@ Why does the probe write `-1` through `NT_ARM_SYSTEM_CALL` instead of changing `
 
 After the handshake, the tracer resumes with `PTRACE_SYSCALL`. What is the first stop on arm64?
 
-**Check.** The exit of `tgkill`, with `x8 == 131` and `x7 == 1`.
+**Check.** The entry of the first `getpid`, with `x8 == 172` and `x7 == 0`. `tgkill` had already finished before `SIGSTOP` was delivered.
 
 ### 5. A cancel that did nothing
 

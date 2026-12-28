@@ -699,7 +699,7 @@ None. Every choice for this feature is in **Locked decisions** and **Behavior sp
 
 - [x] `cargo fmt --all -- --check` passed.
 - [x] `cargo build --workspace` passed.
-- [x] `cargo test --workspace` passed: 281 passed, 0 failed, 4 ignored device tests.
+- [x] `cargo test --workspace` passed: 282 passed, 0 failed, 4 ignored device tests.
 - [x] `cargo check -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu` and `--target aarch64-linux-android` passed with no warnings.
 - [x] `cargo clippy -p backend-ptrace --all-targets` on the host and both aarch64 targets reported no warnings.
 - [x] The host examples in `docs/learn/ptrace-device-probe.md` ran successfully.
@@ -707,7 +707,9 @@ None. Every choice for this feature is in **Locked decisions** and **Behavior sp
 
 ### Deviations from spec
 
-- None in behavior. Implementation choices where the spec was silent:
+- **No leading `tgkill` exit stop.** Classification starts at the entry of the first `getpid` (`x8 == 172`, `x7 == 0`). On arm64, `el0_svc` calls `do_el0_svc`, which finishes, including the re-check of tracing flags at syscall exit, before `exit_to_user_mode` / `ret_to_user` delivers `SIGSTOP`. `tgkill`'s exit tracing point has therefore already passed when the tracer sees `SIGSTOP`. This holds for 4.19, 5.4, and 6.12.
+- **`NT_ARM_SYSTEM_CALL` is `-1` at the initial `SIGSTOP`.** arm64 `do_signal` calls `forget_syscall(regs)` before `get_signal`, so `syscallno` is `NO_SYSCALL` at any signal-delivery stop. At the initial stop the probe only requires 4 bytes. At the first `getpid` entry stop it requires `172`, and otherwise fails `regsets` and skips the remaining syscall checks.
+- Implementation choices where the spec was silent:
   - Bounded waits use `waitpid` with `__WALL | WNOHANG` and sleep between polls.
   - The handshake pipe is also `O_NONBLOCK`, so reading a failure errno cannot hang when another forked test child inherited the write end.
   - The child reads the write buffers with an `asm!` load and unrolls the candidate list with constant indices, so debug builds put no panic checks on the child path.

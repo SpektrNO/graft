@@ -124,7 +124,6 @@ const MAX_STOPS: u32 = 1000;
 pub(crate) const NR_DUP3: i64 = 24;
 pub(crate) const NR_CLOSE: i64 = 57;
 pub(crate) const NR_EXIT_GROUP: i64 = 94;
-pub(crate) const NR_TGKILL: i64 = 131;
 pub(crate) const NR_GETPID: i64 = 172;
 
 const ENOENT: i64 = 2;
@@ -332,7 +331,6 @@ struct Driver<T> {
     next: Phase,
     classifier: Classifier,
     info_result: Option<(Status, String)>,
-    leading_exit: bool,
     report: ProbeReport,
     /// Registers at the latest syscall stop.
     current: UserPtRegs,
@@ -447,8 +445,6 @@ impl<T: Tracee> Driver<T> {
         match (expected, info.op) {
             (Phase::Entry, SYSCALL_INFO_ENTRY) if info.value == NR_GETPID => Ok(()),
             (Phase::Entry, SYSCALL_INFO_ENTRY) => Err(format!("entry nr={}", info.value)),
-            // The leading tgkill exit only needs the right operation.
-            (Phase::Exit, SYSCALL_INFO_EXIT) if self.leading_exit => Ok(()),
             (Phase::Exit, SYSCALL_INFO_EXIT) if info.value == pid => Ok(()),
             (Phase::Exit, SYSCALL_INFO_EXIT) => Err(format!("exit rval={}", info.value)),
             (_, op) => Err(format!("op={op}")),
@@ -553,10 +549,9 @@ pub(crate) fn probe<T: Tracee>(device: DeviceInfo, tracee: T, deadline: Instant)
         tracee,
         deadline,
         stops: 0,
-        next: Phase::Exit,
+        next: Phase::Entry,
         classifier: Classifier::Validating,
         info_result: None,
-        leading_exit: true,
         current: UserPtRegs::default(),
         report: ProbeReport {
             device,
@@ -673,6 +668,12 @@ impl<T: Tracee> Driver<T> {
             return Err(format!("NT_PRSTATUS: x9 read back {:#x}", back.regs[9]));
         }
 
+        // At a signal-delivery stop `syscallno` is `NO_SYSCALL`, so only the
+        // length is checked here. Its value is checked at the first entry stop.
+        self.syscallno().map(drop)
+    }
+
+    fn syscallno(&mut self) -> Result<i32, String> {
         let (nr, len) = self
             .tracee
             .get_syscallno()
@@ -680,10 +681,7 @@ impl<T: Tracee> Driver<T> {
         if len != SYSCALLNO_LEN {
             return Err(format!("NT_ARM_SYSTEM_CALL: length {len}"));
         }
-        if nr as i64 != NR_TGKILL {
-            return Err(format!("NT_ARM_SYSTEM_CALL: syscallno={nr}"));
-        }
-        Ok(())
+        Ok(nr)
     }
 
     fn memory_reads(&mut self, addr: u64) -> Option<MemPath> {
@@ -752,7 +750,24 @@ impl<T: Tracee> Driver<T> {
     }
 
     fn script(&mut self, writes: &mut [Write; 2]) {
-        let stops = self.syscall_stops(&mut writes[0]);
+        let stops = match self.entry(NR_GETPID) {
+            Ok(regs) => {
+                writes[0].observe(regs.x0());
+                let checked = self.syscallno().and_then(|nr| {
+                    if nr as i64 == NR_GETPID {
+                        Ok(())
+                    } else {
+                        Err(format!("NT_ARM_SYSTEM_CALL: syscallno={nr}"))
+                    }
+                });
+                if let Err(detail) = checked {
+                    self.fail("regsets", detail);
+                    return;
+                }
+                self.syscall_stops()
+            }
+            Err(fault) => Err(fault),
+        };
         match self.info_result.take() {
             Some((status, detail)) => self.set("syscall_info", status, Some(detail)),
             None if stops.is_ok() => {
@@ -799,14 +814,8 @@ impl<T: Tracee> Driver<T> {
         }
     }
 
-    fn syscall_stops(&mut self, write0: &mut Write) -> Result<(), Fault> {
-        let regs = self.exit()?;
-        self.leading_exit = false;
-        if regs.x8() != NR_TGKILL as u64 {
-            return other(format!("expected tgkill exit, got syscall {}", regs.x8()));
-        }
-        let regs = self.entry(NR_GETPID)?;
-        write0.observe(regs.x0());
+    /// Finish checking script step 1, whose entry stop has been reached.
+    fn syscall_stops(&mut self) -> Result<(), Fault> {
         let regs = self.exit()?;
         if regs.x0() != self.tracee.pid() as i64 {
             return other(format!("getpid returned {}", regs.x0()));
@@ -988,7 +997,6 @@ mod tests {
     #[derive(Clone, Copy, PartialEq)]
     enum At {
         Initial,
-        LeadingExit,
         Entry(usize),
         Exit(usize),
         Sigsys(usize),
@@ -1018,6 +1026,7 @@ mod tests {
 
         traceme_errno: Option<i32>,
         no_syscallno_regset: bool,
+        entry_syscallno: Option<i32>,
         info_errno: Option<i32>,
         info_wrong: bool,
         bad_x7: bool,
@@ -1074,12 +1083,13 @@ mod tests {
                 pc: 0x40_0000,
                 ..Default::default()
             };
-            regs.regs[8] = NR_TGKILL as u64;
+            regs.regs[8] = 131; // tgkill
             Fake {
                 at: At::Initial,
                 script,
                 regs,
-                syscallno: NR_TGKILL as i32,
+                syscallno: NO_SYSCALL,
+                entry_syscallno: None,
                 orig_x0: 0,
                 last: 0,
                 pending_sigsys: None,
@@ -1146,11 +1156,12 @@ mod tests {
             self.regs.regs[7] = 0;
             self.regs.set_x0(x0);
             self.orig_x0 = x0;
-            self.syscallno = nr as i32;
+            self.syscallno = self.entry_syscallno.unwrap_or(nr as i32);
         }
 
         fn raise(&mut self, i: usize, nr: i32) {
             self.at = At::Sigsys(i);
+            self.syscallno = NO_SYSCALL;
             self.siginfo = SigInfo {
                 signo: SIGSYS,
                 errno: 0,
@@ -1258,12 +1269,7 @@ mod tests {
         fn resume(&mut self) -> io::Result<()> {
             self.resumes += 1;
             match self.at {
-                At::Initial => {
-                    self.at = At::LeadingExit;
-                    self.regs.regs[7] = 1;
-                    self.regs.set_x0(0);
-                }
-                At::LeadingExit => self.enter(0),
+                At::Initial => self.enter(0),
                 At::Entry(i) => {
                     let nr = self.nr_of(i);
                     if nr == NR_DUP3 {
@@ -1445,6 +1451,29 @@ mod tests {
     }
 
     #[test]
+    fn wrong_syscallno_at_entry_fails_regsets() {
+        let mut fake = Fake::new();
+        fake.entry_syscallno = Some(NO_SYSCALL);
+        let (report, _) = run_fake(fake);
+        assert_eq!(status(&report, "regsets"), Status::Fail);
+        assert_eq!(
+            detail(&report, "regsets"),
+            "NT_ARM_SYSTEM_CALL: syscallno=-1"
+        );
+        assert_eq!(status(&report, "memory_write"), Status::Pass);
+        for name in [
+            "syscall_stops",
+            "syscall_info",
+            "cancel",
+            "cancel_sigsys",
+            "sigsys_order",
+        ] {
+            assert_eq!(status(&report, name), Status::Skip, "{name}");
+        }
+        assert!(report.sigsys.is_empty());
+    }
+
+    #[test]
     fn fallback_classifier() {
         let mut fake = Fake::new();
         fake.info_errno = Some(5);
@@ -1609,7 +1638,7 @@ mod tests {
         assert_eq!(detail(&report, "syscall_stops"), "unexpected signal 11");
 
         let mut fake = Fake::new();
-        fake.wrong_nr_after = Some(6);
+        fake.wrong_nr_after = Some(5);
         let (report, _) = run_fake(fake);
         assert_eq!(status(&report, "cancel"), Status::Fail);
         assert!(detail(&report, "cancel").contains("999"));

@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn bounded_wait_times_out() {
         let mut child = stopped(Forever);
-        // Run into the blocking call: resume past any leading stops.
+        // Run into the blocking call: resume past its entry stop.
         let deadline = Instant::now() + Duration::from_millis(200);
         let start = Instant::now();
         loop {
