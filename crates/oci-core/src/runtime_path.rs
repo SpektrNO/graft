@@ -304,10 +304,8 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "graft-runtime-path-{}-{nanos}",
-                std::process::id()
-            ));
+            let root = std::env::temp_dir()
+                .join(format!("graft-runtime-path-{}-{nanos}", std::process::id()));
             fs::create_dir(&root).unwrap();
             fs::create_dir(root.join("etc")).unwrap();
             fs::write(root.join("etc/hostname"), b"guest\n").unwrap();
@@ -409,9 +407,7 @@ mod tests {
             "/".into(),
         )
         .unwrap();
-        let resolved = resolver
-            .resolve(b"/dev/null", Follow::FollowLast)
-            .unwrap();
+        let resolved = resolver.resolve(b"/dev/null", Follow::FollowLast).unwrap();
         assert_eq!(resolved.host, host_null);
     }
 

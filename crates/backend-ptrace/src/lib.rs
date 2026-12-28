@@ -1,7 +1,8 @@
 //! Native aarch64 ptrace backend.
 //!
-//! [`probe`] measures what a device supports. [`PtraceBackend::exec`] is still
-//! a stub. Unsafe code is confined to [`sys`].
+//! [`probe`] measures what a device supports. [`PtraceBackend::exec`] runs one
+//! static aarch64 guest and rewrites absolute and `AT_FDCWD` paths. Unsafe code
+//! is confined to [`sys`].
 
 #![deny(unsafe_code)]
 
@@ -39,7 +40,7 @@ use runtime_api::{RuntimeBackend, RuntimeSpec};
 pub struct PtraceBackend;
 
 impl RuntimeBackend for PtraceBackend {
-    fn exec(&self, _spec: &RuntimeSpec) -> Result<i32, String> {
-        Err("backend-ptrace is a scaffold stub".into())
+    fn exec(&self, spec: &RuntimeSpec) -> Result<i32, String> {
+        tracer::exec(spec)
     }
 }

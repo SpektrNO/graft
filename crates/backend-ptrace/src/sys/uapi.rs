@@ -22,7 +22,9 @@ pub(crate) const PTRACE_SETREGSET: u32 = 0x4205;
 pub(crate) const PTRACE_GET_SYSCALL_INFO: u32 = 0x420e;
 
 pub(crate) const PTRACE_O_TRACESYSGOOD: u32 = 1;
+pub(crate) const PTRACE_O_TRACEEXEC: u32 = 0x10;
 pub(crate) const PTRACE_O_EXITKILL: u32 = 0x10_0000;
+pub(crate) const PTRACE_EVENT_EXEC: i32 = 4;
 
 pub(crate) const NT_PRSTATUS: u32 = 1;
 pub(crate) const NT_ARM_SYSTEM_CALL: u32 = 0x404;

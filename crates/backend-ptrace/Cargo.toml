@@ -11,4 +11,5 @@ path = "src/lib.rs"
 
 [dependencies]
 libc = "0.2"
+oci-core = { path = "../oci-core" }
 runtime-api = { path = "../runtime-api" }

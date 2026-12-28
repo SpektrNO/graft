@@ -9,8 +9,8 @@ pub mod error;
 pub mod extract;
 pub mod reference;
 pub mod registry;
-pub mod store;
 pub mod runtime_path;
+pub mod store;
 pub mod vfs_policy;
 
 pub use config::{
