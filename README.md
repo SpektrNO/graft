@@ -98,7 +98,7 @@ AR_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar 
 cargo check --workspace --all-targets --target aarch64-linux-android
 ```
 
-On a Termux phone, the ignored device tests pull `alpine:latest` and run it with the real `proot`. `device_proot` checks the backend library. `device_run` checks the Phase 1 exit through `graft run`: a `-v` bind, `apk add`, name resolution, and a TLS fetch. `device_detach` pulls `stefanprodan/podinfo:latest` and starts, lists, reads, stops, and cleans up a detached server on port 9898.
+On a Termux phone, the ignored device tests pull an image and run it with the real `proot`. `device_proot` and `device_run` use `alpine:latest`. `device_proot` checks the backend library. `device_run` checks the Phase 1 exit through `graft run`: a `-v` bind, `apk add`, name resolution, and a TLS fetch. `device_detach` pulls `stefanprodan/podinfo:latest` and starts, lists, reads, stops, and cleans up a detached server on port 9898.
 
 ```bash
 pkg install proot
@@ -125,8 +125,8 @@ graft [--backend proot] run [-d|--detach] [--rm] [--pull] [-e KEY=VALUE]... [-w 
 - `-e KEY=VALUE` sets a guest variable, `-w DIR` sets the guest working directory, and `-v HOST:GUEST` binds an existing host path into the guest.
 - The first run pulls the image. Later runs reuse the stored image offline. `--pull` fetches it again.
 - The container is always removed when the run ends, so `--rm` is accepted and changes nothing. Keep files through a `-v` bind.
-- Stdin, stdout, and stderr are inherited. The host `TERM` is passed to the guest unless `-e TERM=...` overrides it.
-- `graft` exits with the guest’s status. Its own failures exit 125 with a `graft:` message on stderr.
+- In a foreground run, stdin, stdout, and stderr are inherited. The host `TERM` is passed to the guest unless `-e TERM=...` overrides it.
+- A foreground `graft run` exits with the guest’s status. Its own failures exit 125 with a `graft:` message on stderr.
 - `--backend proot` is the default. `--backend native` is not available yet.
 
 See [docs/decisions/005-cli-run.md](docs/decisions/005-cli-run.md).
@@ -169,7 +169,7 @@ cargo build -p graft
 - Enter an image such as `stefanprodan/podinfo` or `ghcr.io/stefanprodan/podinfo` and an optional tag, which defaults to `latest`. Username and password are optional as a pair and stay in memory only. Empty credential fields fall back to the `GRAFT_REGISTRY_*` variables.
 - Tab or the arrow keys move between fields and buttons. Enter starts or stops the container. Ctrl-C stops it, and a second stop kills it. PgUp and PgDn scroll the log. Ctrl-U clears a field.
 - Start reuses a stored image and runs its default command. Pull again fetches the image again and starts it.
-- The container stops when you quit or close the terminal. Files written inside it are discarded.
+- A container started on this screen stops when you quit or close the terminal. Files written inside it are discarded.
 - A server in the container is reachable at `127.0.0.1:<port>`. `stefanprodan/podinfo` serves JSON at `http://127.0.0.1:9898`. Use port 1024 or higher.
 - For longer sessions, run `termux-wake-lock` and exempt Termux from battery optimization.
 

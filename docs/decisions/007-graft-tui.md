@@ -6,7 +6,7 @@
 
 ## Decision
 
-- **Command.** `graft tui` takes no arguments and refuses to start unless stdin and stdout are terminals. It draws one column: status, four fields, three buttons, a log, and key hints.
+- **Command.** Plain `graft tui` takes no arguments and refuses to start unless stdin and stdout are terminals. It draws one column: status, four fields, three buttons, a log, and key hints.
 - **Fields.** Image is a repository such as `stefanprodan/podinfo` or `ghcr.io/stefanprodan/podinfo`. A tag or digest inside Image is rejected. Tag defaults to `latest` and accepts a plain tag. Username and password are optional as a pair and apply to the registry of Image. When both are empty, the `GRAFT_REGISTRY_*` environment credentials are used. Fields are locked while a run is active.
 - **Credentials in memory only.** Nothing typed on screen is saved. The password is masked and cleared when the screen exits. Screen credentials are placed on `RunContext.credentials` for one run and never reach `RunOptions.env` or `RuntimeSpec.env`.
 - **Start and Pull again.** Start runs the image's `Entrypoint` and `Cmd` and reuses a stored image, like `graft run`. Pull again does the same with `--pull`. Pull again is disabled while a run is active.
@@ -15,7 +15,7 @@
 - **Stopping.** The first `StopHandle::stop` queues `SIGTERM` for the guest through the existing forwarding loop. After 10 seconds, or on a second stop, Graft kills `proot`'s process group. Captured execution does not install the forwarding signal handlers, so the screen keeps ownership of `SIGHUP`, `SIGINT`, and `SIGTERM`. `ShutdownSignals` records those signals; the screen then stops the guest, removes the container, and exits with `128 + signal`. Terminal input is read on a separate thread, because `crossterm` 0.28 can spin forever after the terminal hangs up.
 - **States.** Idle, Starting, Running, Stopping, and Exited. Stop during Starting takes effect after preparation and before the guest starts.
 - **Log.** Two reader threads drain the pipes. Lines are interleaved as they arrive, stderr lines are marked `ERR`, and escape sequences and control characters are removed. The log keeps the last 2000 lines and splits lines longer than 4 KiB. Long lines wrap to the screen width, and scrolling moves by wrapped rows. It follows new output unless the user has scrolled up. The exit status is logged.
-- **Lifetime.** The container lives only while the screen is open. Quit stops it first.
+- **Lifetime.** A container started from the screen lives only while the screen is open. Quit stops it first.
 - **HTTP timeouts.** Pulls allow 30 seconds for name resolution and 30 seconds to connect. Each wait for more response bytes is limited to 60 seconds. A transport wrapper enforces that per-read limit, because in `ureq` 3.2.1 `timeout_recv_response` also caps the whole body download.
 - **Toolkit.** `ratatui` 0.29 with only its `crossterm` backend, and `crossterm` 0.28. `Cargo.lock` holds `instability` at 0.3.10 so the tree builds with Rust 1.87. Screen state and key handling are plain Rust in `crates/cli/src/tui/app.rs`.
 - **Scope.** The screen has no environment or bind fields and no port remapping.
@@ -24,7 +24,7 @@
 ## Alternatives considered
 
 - Running `graft run` as a child process. Rejected: credentials would need another channel, and output capture would still be required.
-- A detached background service. Rejected: it needs process tracking and reattachment.
+- A detached background service. Rejected for this feature: it needs process tracking and reattachment. [ADR 008](008-cli-detach.md) later added detached containers.
 - Remembering credentials or the last image on disk. Rejected for credentials; deferred for the image.
 - Pulling on every Start. Rejected: slower and fails offline.
 - `ureq`'s phase timeouts for reading. Rejected: they would fail long layer downloads on slow networks.

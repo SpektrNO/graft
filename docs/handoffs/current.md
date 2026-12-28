@@ -5,7 +5,7 @@
 **Design agent:** spec complete  
 **Developer agent:** complete
 
-The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `graft run` and `graft tui` both run a container only for as long as their own process lives. No detached mode exists yet.
+The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `graft run` and `graft tui` both run a container only for as long as their own process lives. `graft run -d` now adds detached mode.
 
 All decisions for this feature are in **Locked decisions**. No open decisions remain.
 
@@ -515,7 +515,7 @@ Include host examples that run with `sh`, `python3`, or `rustc`, and one phone e
 - Host tests vs device tests: the lifecycle, records, cleanup, and viewer run on the host with a fake `proot`. A real server, Doze, and the phantom process limit are checked on a phone.
 - Must not contradict [README.md](../../README.md) workspace boundaries (`oci-core` stays free of ptrace).
 
-Current state (do not pretend stubs work):
+State before this feature:
 
 - `crates/cli/src/args.rs` accepts only `run` and `tui`.
 - `crates/backend-proot` has `exec` and `exec_captured`, and no detached entry point or parent-death signal.
