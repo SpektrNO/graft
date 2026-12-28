@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use backend_proot::{OutputStream, ProotBackend, StopHandle};
 use oci_core::{
     cached_image, default_store_root, extract, merge_config, parse_bind, prepare_container,
-    pull_and_record, remove_container, Error, HostContext, ImageConfig, ImageRef, PullOptions,
-    RegistryCredentials, RunOptions, Store,
+    pull_and_record, remove_container, Error, ExtractResult, HostContext, ImageConfig, ImageRef,
+    PreparedContainer, PullOptions, RegistryCredentials, RunOptions, Store,
 };
 use runtime_api::RuntimeBackend;
 
@@ -74,7 +74,12 @@ fn credentials_from_env(
 
 /// Validate and run `request`, returning the process exit status.
 pub(crate) fn run(request: &RunRequest, context: &RunContext) -> u8 {
-    match execute(request, context) {
+    report(execute(request, context))
+}
+
+/// Turn a command's result into its exit status, printing any failure.
+pub(crate) fn report(result: Result<u8, String>) -> u8 {
+    match result {
         Ok(status) => status,
         Err(message) => {
             to_stderr(&format!("graft: {message}"));
@@ -86,7 +91,7 @@ pub(crate) fn run(request: &RunRequest, context: &RunContext) -> u8 {
 /// Receives each `graft:` message of a run.
 pub(crate) type Messages<'a> = &'a (dyn Fn(&str) + Sync);
 
-fn to_stderr(message: &str) {
+pub(crate) fn to_stderr(message: &str) {
     eprintln!("{message}");
 }
 
@@ -115,7 +120,7 @@ pub(crate) fn run_captured(
     execute_with(request, context, capture.messages, Some(capture))
 }
 
-fn text(err: impl Display) -> String {
+pub(crate) fn text(err: impl Display) -> String {
     err.to_string()
 }
 
@@ -132,43 +137,10 @@ fn execute_with(
     messages: Messages<'_>,
     capture: Option<&Capture<'_>>,
 ) -> Result<Outcome, String> {
-    let mut options = validate(request).map_err(text)?;
-    let image = ImageRef::parse(&request.image).map_err(text)?;
-    let credentials = context
-        .credentials
-        .clone()?
-        .filter(|credentials| credentials.applies_to(&image));
-    context.backend.check_host()?;
-
-    let store_root = context.store_root.clone()?;
-    let store = Store::open(&store_root).map_err(text)?;
-
-    let cached = if request.pull {
-        None
-    } else {
-        cached_image(&store, &request.image).map_err(text)?
-    };
-    let pulled = match cached {
-        Some(pulled) => pulled,
-        None => {
-            messages(&format!("graft: pulling {}", request.image));
-            let pull_options = PullOptions {
-                store_root,
-                registry_base_url: context.registry_base_url.clone(),
-                credentials,
-            };
-            pull_and_record(&request.image, &pull_options).map_err(text)?
-        }
-    };
-    let image = extract(&store, &pulled.manifest_digest, &pulled.layers).map_err(text)?;
-
-    let mut host = context.host.clone();
-    if capture.is_some() {
-        host.stdio_ttys.clear();
-    } else if let Some(term) = context.term.as_deref().filter(|term| !term.is_empty()) {
-        options.env.insert(0, format!("TERM={term}"));
-    }
-    let container = prepare_container(&store, &image, &options, &host).map_err(text)?;
+    let setup = Setup::new(request, context)?;
+    let image = setup.load_image(request, context, messages)?;
+    let Setup { store, options, .. } = setup;
+    let container = prepare(&store, &image, options, context, capture.is_none())?;
     let spec = to_runtime_spec(container.clone());
 
     let result = match capture {
@@ -192,12 +164,85 @@ fn execute_with(
     }
 }
 
-fn exit_status(code: i32) -> Result<u8, String> {
+/// A validated request with its store open.
+pub(crate) struct Setup {
+    pub(crate) store: Store,
+    pub(crate) options: RunOptions,
+    credentials: Option<RegistryCredentials>,
+}
+
+impl Setup {
+    pub(crate) fn new(request: &RunRequest, context: &RunContext) -> Result<Self, String> {
+        let options = validate(request).map_err(text)?;
+        let image = ImageRef::parse(&request.image).map_err(text)?;
+        let credentials = context
+            .credentials
+            .clone()?
+            .filter(|credentials| credentials.applies_to(&image));
+        context.backend.check_host()?;
+
+        let store_root = context.store_root.clone()?;
+        let store = Store::open(&store_root).map_err(text)?;
+        Ok(Self {
+            store,
+            options,
+            credentials,
+        })
+    }
+
+    /// Find or pull the image and extract it.
+    pub(crate) fn load_image(
+        &self,
+        request: &RunRequest,
+        context: &RunContext,
+        messages: Messages<'_>,
+    ) -> Result<ExtractResult, String> {
+        let store = &self.store;
+        let cached = if request.pull {
+            None
+        } else {
+            cached_image(store, &request.image).map_err(text)?
+        };
+        let pulled = match cached {
+            Some(pulled) => pulled,
+            None => {
+                messages(&format!("graft: pulling {}", request.image));
+                let pull_options = PullOptions {
+                    store_root: store.root().to_path_buf(),
+                    registry_base_url: context.registry_base_url.clone(),
+                    credentials: self.credentials.clone(),
+                };
+                pull_and_record(&request.image, &pull_options).map_err(text)?
+            }
+        };
+        extract(store, &pulled.manifest_digest, &pulled.layers).map_err(text)
+    }
+}
+
+/// Prepare a container. Without `terminal`, the guest gets neither the host
+/// `TERM` nor the host terminal bind.
+pub(crate) fn prepare(
+    store: &Store,
+    image: &ExtractResult,
+    mut options: RunOptions,
+    context: &RunContext,
+    terminal: bool,
+) -> Result<PreparedContainer, String> {
+    let mut host = context.host.clone();
+    if !terminal {
+        host.stdio_ttys.clear();
+    } else if let Some(term) = context.term.as_deref().filter(|term| !term.is_empty()) {
+        options.env.insert(0, format!("TERM={term}"));
+    }
+    prepare_container(store, image, &options, &host).map_err(text)
+}
+
+pub(crate) fn exit_status(code: i32) -> Result<u8, String> {
     u8::try_from(code).map_err(|_| format!("backend returned an invalid exit status {code}"))
 }
 
 /// Check the request before any work and return its complete options.
-fn validate(request: &RunRequest) -> Result<RunOptions, Error> {
+pub(crate) fn validate(request: &RunRequest) -> Result<RunOptions, Error> {
     ImageRef::parse(&request.image)?;
     let placeholder = ImageConfig {
         cmd: vec!["graft".to_string()],
@@ -522,6 +567,7 @@ mod tests {
         let request = RunRequest {
             image: "alpine".into(),
             pull: false,
+            detach: false,
             options: RunOptions::default(),
             binds: vec!["/:/../x".into()],
         };
@@ -619,6 +665,7 @@ mod tests {
         let request = RunRequest {
             image: "alice/app".into(),
             pull: false,
+            detach: false,
             options: RunOptions::default(),
             binds: Vec::new(),
         };

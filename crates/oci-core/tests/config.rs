@@ -919,6 +919,37 @@ fn remove_container_only_removes_that_container() {
 }
 
 #[test]
+fn remove_container_id_accepts_only_one_component() {
+    use oci_core::remove_container_id;
+    let fx = Fixture::new();
+    let c = fx.ok();
+    let other = fx.ok();
+    let outside = fx.store.root().join("keep");
+    fs::create_dir(&outside).unwrap();
+
+    let absolute = outside.to_str().unwrap();
+    let nested = format!("{}/rootfs", c.id);
+    let trailing = format!("{}/", c.id);
+    for bad in ["", ".", "..", "../keep", absolute, &nested, &trailing] {
+        assert!(
+            matches!(
+                remove_container_id(&fx.store, bad),
+                Err(Error::Container { .. })
+            ),
+            "{bad:?} was accepted"
+        );
+    }
+    symlink(&outside, fx.store.container_dir("link")).unwrap();
+    assert!(remove_container_id(&fx.store, "link").is_err());
+    assert!(remove_container_id(&fx.store, "missing").is_err());
+
+    remove_container_id(&fx.store, &c.id).unwrap();
+    assert!(!c.dir.exists());
+    assert!(other.dir.is_dir());
+    assert!(outside.is_dir());
+}
+
+#[test]
 fn bad_image_inputs_fail_before_staging() {
     let fx = Fixture::new();
     let mut missing = fx.image.clone();

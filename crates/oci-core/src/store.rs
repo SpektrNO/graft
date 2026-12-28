@@ -20,6 +20,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// <root>/images/sha256/<manifest-hex>/{rootfs,meta}
 /// <root>/containers/<id>/{rootfs,meta}
 /// <root>/refs/sha256/<key>
+/// <root>/detached/<id>/
 /// ```
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -68,6 +69,11 @@ impl Store {
 
     pub fn container_dir(&self, id: &str) -> PathBuf {
         self.containers_dir().join(id)
+    }
+
+    /// Directory of detached container records. Created on the first detached start.
+    pub fn detached_dir(&self) -> PathBuf {
+        self.root.join("detached")
     }
 
     /// Directory of image reference mappings. Created on the first write.
@@ -201,6 +207,14 @@ mod tests {
         ));
         let store = Store::open(&root).unwrap();
         (root, store)
+    }
+
+    #[test]
+    fn detached_dir_is_not_created_on_open() {
+        let (root, store) = temp_store();
+        assert_eq!(store.detached_dir(), root.join("detached"));
+        assert!(!store.detached_dir().exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

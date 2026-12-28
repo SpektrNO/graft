@@ -2,7 +2,7 @@
 
 Userspace OCI container runner for unrooted Android (Termux, aarch64). Graft pulls `linux/arm64` images, unpacks them under Termux private storage, and runs them without root.
 
-`oci-core` can pull a `linux/arm64` image, anonymously or with credentials, into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. `graft run` connects these steps into one command, and `graft tui` drives the same steps from a terminal screen. The native ptrace backend is still a stub.
+`oci-core` can pull a `linux/arm64` image, anonymously or with credentials, into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. `graft run` connects these steps into one command, `graft tui` drives the same steps from a terminal screen, and `graft run -d` runs a container in the background. The native ptrace backend is still a stub.
 
 Graft is a compatibility shim, not a security sandbox. Containers share Android’s network namespace. v1 targets F-Droid or GitHub Termux (`targetSdkVersion` 28). Play Store Termux is out of scope until that host decision is reopened.
 
@@ -81,6 +81,14 @@ cargo test -p graft tui
 cargo test -p backend-proot --test signals
 ```
 
+The detached container tests cover background start, records, logs, rotation, stopping, stale cleanup, and the attached viewer with a fake `proot`:
+
+```bash
+cargo test -p graft detach
+cargo test -p graft --test detach
+cargo test -p backend-proot --test signals detached
+```
+
 To type-check the Android target from a Linux host with the Android NDK:
 
 ```bash
@@ -90,12 +98,13 @@ AR_aarch64_linux_android=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar 
 cargo check --workspace --all-targets --target aarch64-linux-android
 ```
 
-On a Termux phone, the ignored device tests pull `alpine:latest` and run it with the real `proot`. `device_proot` checks the backend library. `device_run` checks the Phase 1 exit through `graft run`: a `-v` bind, `apk add`, name resolution, and a TLS fetch.
+On a Termux phone, the ignored device tests pull an image and run it with the real `proot`. `device_proot` and `device_run` use `alpine:latest`. `device_proot` checks the backend library. `device_run` checks the Phase 1 exit through `graft run`: a `-v` bind, `apk add`, name resolution, and a TLS fetch. `device_detach` pulls `stefanprodan/podinfo:latest` and starts, lists, reads, stops, and cleans up a detached server on port 9898.
 
 ```bash
 pkg install proot
 cargo test -p graft --test device_proot -- --ignored --nocapture
 cargo test -p graft --test device_run -- --ignored --nocapture
+cargo test -p graft --test device_detach -- --ignored --nocapture
 ```
 
 ## Run an image
@@ -109,15 +118,15 @@ cargo build -p graft
 ```
 
 ```text
-graft [--backend proot] run [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
+graft [--backend proot] run [-d|--detach] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
 ```
 
 - Flags come before `IMAGE`. Everything after `IMAGE` is the guest command.
 - `-e KEY=VALUE` sets a guest variable, `-w DIR` sets the guest working directory, and `-v HOST:GUEST` binds an existing host path into the guest.
 - The first run pulls the image. Later runs reuse the stored image offline. `--pull` fetches it again.
 - The container is always removed when the run ends, so `--rm` is accepted and changes nothing. Keep files through a `-v` bind.
-- Stdin, stdout, and stderr are inherited. The host `TERM` is passed to the guest unless `-e TERM=...` overrides it.
-- `graft` exits with the guest’s status. Its own failures exit 125 with a `graft:` message on stderr.
+- In a foreground run, stdin, stdout, and stderr are inherited. The host `TERM` is passed to the guest unless `-e TERM=...` overrides it.
+- A foreground `graft run` exits with the guest’s status. Its own failures exit 125 with a `graft:` message on stderr.
 - `--backend proot` is the default. `--backend native` is not available yet.
 
 See [docs/decisions/005-cli-run.md](docs/decisions/005-cli-run.md).
@@ -160,11 +169,45 @@ cargo build -p graft
 - Enter an image such as `stefanprodan/podinfo` or `ghcr.io/stefanprodan/podinfo` and an optional tag, which defaults to `latest`. Username and password are optional as a pair and stay in memory only. Empty credential fields fall back to the `GRAFT_REGISTRY_*` variables.
 - Tab or the arrow keys move between fields and buttons. Enter starts or stops the container. Ctrl-C stops it, and a second stop kills it. PgUp and PgDn scroll the log. Ctrl-U clears a field.
 - Start reuses a stored image and runs its default command. Pull again fetches the image again and starts it.
-- The container stops when you quit or close the terminal. Files written inside it are discarded.
+- A container started on this screen stops when you quit or close the terminal. Files written inside it are discarded.
 - A server in the container is reachable at `127.0.0.1:<port>`. `stefanprodan/podinfo` serves JSON at `http://127.0.0.1:9898`. Use port 1024 or higher.
 - For longer sessions, run `termux-wake-lock` and exempt Termux from battery optimization.
 
 See [docs/decisions/007-graft-tui.md](docs/decisions/007-graft-tui.md).
+
+## Run a container in the background
+
+```bash
+cargo build -p graft
+termux-wake-lock
+id=$(./target/debug/graft run -d stefanprodan/podinfo:latest)
+./target/debug/graft ps
+curl http://127.0.0.1:9898
+./target/debug/graft logs "$id"
+./target/debug/graft tui --attach "$id"
+./target/debug/graft stop "$id"
+./target/debug/graft ps -a
+./target/debug/graft rm "$id"
+```
+
+- `-d` or `--detach` accepts every `graft run` flag. It prints a 12-character id once the container has started. Setup errors exit 125.
+- `graft ps` lists running containers. `graft ps -a` also lists finished ones with their exit status.
+- `graft logs ID` prints the combined stdout and stderr. `graft logs -f ID` keeps following until the container ends.
+- `graft stop ID` sends `SIGTERM` to the guest and kills it after 10 seconds. `graft rm ID` deletes a finished record.
+- `graft tui --attach ID` shows the log on the terminal screen. Quit leaves the container running, and Stop stops it.
+- Each log is capped at 10 MiB. When it fills, Graft keeps the newest 5 MiB and continues.
+- Records live in `<store>/detached/<id>/`. The container directory is removed when the container ends. A record left by a killed supervisor is removed with a warning by the next detached command.
+- Registry credentials stay with the command that started the container.
+- Graft does not manage wake locks. Run `termux-wake-lock` and exempt Termux from battery optimization. Android may still freeze or stop background processes, and killing Termux ends detached containers.
+
+### Manual phone checks
+
+1. Start a detached server, close that Termux session, open a new one, and confirm that `graft ps` lists it and the server answers.
+2. With `termux-wake-lock` held and Termux exempt from battery optimization, leave the phone idle with the screen off and check that the server still answers. Repeat without the wake lock and note whether it was frozen or killed. A frozen container still shows as running.
+3. On Android 12 and later, run a multi-process workload and note whether processes disappear. Many builds cap child processes at about 32, and each detached container uses at least three. Confirm that the next `graft ps` cleans up any stale record.
+4. Force-stop Termux while a detached server runs, reopen it, and confirm that `graft ps` removes the stale record and leaves no container directory.
+
+See [docs/decisions/008-cli-detach.md](docs/decisions/008-cli-detach.md).
 
 ## Contributing
 

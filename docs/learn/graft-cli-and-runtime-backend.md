@@ -2,10 +2,10 @@
 
 ## What this feature is
 
-`graft run` is the command a user types to start a container. One invocation finds or pulls an image, unpacks it, prepares a private copy, runs a program in that copy, removes the copy, and exits with the program’s status.
+`graft run` is the command a user types to start a container. One invocation finds or pulls an image, unpacks it, prepares a private copy, runs a program in that copy, removes the copy, and exits with the program’s status. This lesson covers that foreground run. `graft run -d` starts a container that keeps running after the command returns; see [Detached containers](cli-detach.md).
 
 ```text
-graft [--backend proot] run [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
+graft [--backend proot] run [-d|--detach] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
 ```
 
 The CLI coordinates work that other crates own. `oci-core` pulls, extracts, and prepares. `backend-proot` starts the guest. The CLI parses arguments, calls those pieces in order, and turns the outcome into an exit status.
@@ -91,9 +91,9 @@ shell ──► graft ──► proot ──► guest
   fd 0, 1, 2 are the same terminal or pipe all the way down
 ```
 
-`ProotBackend` starts `proot` without redirecting stdio, so the guest reads and writes the user’s terminal directly. That is why `-i` and `-t` are unnecessary. Graft allocates no pseudo-terminal of its own.
+In a foreground run, `ProotBackend` starts `proot` without redirecting stdio, so the guest reads and writes the user’s terminal directly. That is why `-i` and `-t` are unnecessary. Graft allocates no pseudo-terminal of its own.
 
-Because stdout is the guest’s output, Graft writes its own messages to stderr. A pipeline such as `graft run alpine cat /etc/os-release | grep VERSION` then sees only guest output. Help is the one thing Graft prints on stdout.
+Because stdout is the guest’s output, Graft writes its own messages to stderr. A pipeline such as `graft run alpine cat /etc/os-release | grep VERSION` then sees only guest output. In a foreground run, help is the one thing Graft prints on stdout. The detached commands print ids, the container list, and logs there.
 
 The guest environment is separate from the host environment. The one host variable Graft forwards is `TERM`, which tells programs what the terminal supports. It is inserted before the user’s `-e` values, so `-e TERM=dumb` wins.
 
@@ -119,7 +119,7 @@ A lookup succeeds only if the manifest, config, and every layer blob are still s
 
 ### Container lifetime
 
-The extracted image tree under `<store>/images/` is shared and stays unchanged. Each run copies it to `<store>/containers/<id>/` and deletes that copy when the guest ends. `--rm` is accepted for compatibility and changes nothing.
+The extracted image tree under `<store>/images/` is shared and stays unchanged. Each run copies it to `<store>/containers/<id>/` and deletes that copy when the guest ends. `--rm` is accepted for compatibility and changes nothing. A detached container follows the same rule, and its record and log stay under `<store>/detached/` until `graft rm`.
 
 To keep files, bind a host directory with `-v HOST:GUEST`. `proot` rewrites guest paths under `GUEST` to `HOST`, so writes land in the host directory and survive the container.
 

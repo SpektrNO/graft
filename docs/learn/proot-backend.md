@@ -124,7 +124,7 @@ When you press Ctrl-C, the terminal driver sends `SIGINT` to every process in th
 
 A handler can interrupt any code, including code that holds the allocator’s lock. It must be async-signal-safe. Graft’s handler only sets a bit with `AtomicU32::fetch_or`. The wait loop takes the bits with `swap(0)`, forwards them, and sleeps 10 ms. If the guest child does not exist yet, the bits go back.
 
-Signals that were already ignored stay ignored, so `nohup` keeps working. If Graft itself is killed with `SIGKILL`, `proot` and the guest keep running. `/proc/<pid>/status` lists caught signals in `SigCgt` and ignored ones in `SigIgn`, as hex bitmasks where bit `n - 1` is signal `n`.
+Signals that were already ignored stay ignored, so `nohup` keeps working. If Graft itself is killed with `SIGKILL`, `proot` and the guest keep running. Detached containers behave differently: their supervisor handles ignored signals too, and killing it also ends `proot`; see [Detached containers](cli-detach.md). `/proc/<pid>/status` lists caught signals in `SigCgt` and ignored ones in `SigIgn`, as hex bitmasks where bit `n - 1` is signal `n`.
 
 ### Unsafe code and the Drop guard
 

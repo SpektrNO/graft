@@ -42,6 +42,6 @@ Without `PROOT_L2S_DIR`, hard-link backing files sit next to the linked file. Re
 
 Signal forwarding has limits. A `kill` aimed at Graft’s whole process group reaches the guest twice. Ctrl-\ still sends `SIGQUIT` to `proot`, which kills every guest process and exits 255. Identical signals within one polling interval are forwarded once. If `/proc` cannot be read, no signal is forwarded.
 
-If Graft is killed by `SIGKILL` or by a fatal signal it does not forward, `proot` and the guest keep running. Killing `proot` itself does end the guest through `PTRACE_O_EXITKILL`. Tying `proot`’s lifetime to Graft would need `pre_exec`, which this backend does not use.
+If Graft is killed by `SIGKILL` or by a fatal signal it does not forward, `proot` and the guest keep running. Killing `proot` itself does end the guest through `PTRACE_O_EXITKILL`. Tying `proot`’s lifetime to Graft would need `pre_exec`, which `exec` and `exec_captured` do not use. Detached execution, `exec_detached`, does use it to set a parent-death signal; see [ADR 008](008-cli-detach.md).
 
 `graft run` calls `ProotBackend::default().exec(&spec)` and exits with the returned status ([ADR 005](005-cli-run.md)). Graft remains a compatibility shim. `proot` translates paths and does not isolate the guest.

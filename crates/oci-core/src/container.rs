@@ -178,14 +178,29 @@ pub fn prepare_container(
 
 /// Delete one container directory created by [`prepare_container`].
 pub fn remove_container(store: &Store, container: &PreparedContainer) -> Result<()> {
+    remove_container_dir(store, &container.dir)
+}
+
+/// Delete `<store>/containers/<id>/` for an id read back from disk.
+pub fn remove_container_id(store: &Store, id: &str) -> Result<()> {
+    let mut components = Path::new(id).components();
+    let single = matches!(components.next(), Some(Component::Normal(name)) if name == id)
+        && components.next().is_none();
+    if !single {
+        return Err(Error::container(format!("invalid container id `{id}`")));
+    }
+    remove_container_dir(store, &store.container_dir(id))
+}
+
+fn remove_container_dir(store: &Store, path: &Path) -> Result<()> {
     let containers = std::path::absolute(store.containers_dir())?;
-    let dir = std::path::absolute(&container.dir)?;
+    let dir = std::path::absolute(path)?;
     let direct_child = dir.parent() == Some(containers.as_path())
         && matches!(dir.components().next_back(), Some(Component::Normal(_)));
     if !direct_child {
         return Err(Error::container(format!(
             "{} is not a container directory under {}",
-            container.dir.display(),
+            path.display(),
             containers.display()
         )));
     }

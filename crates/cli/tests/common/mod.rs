@@ -137,7 +137,7 @@ fn entries(dir: &Path) -> usize {
 }
 
 /// Find a tool on the test process `PATH`, keeping its original name.
-fn tool(name: &str) -> PathBuf {
+pub fn tool(name: &str) -> PathBuf {
     let path = std::env::var_os("PATH").expect("PATH is set");
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
@@ -150,8 +150,44 @@ fn tool(name: &str) -> PathBuf {
 }
 
 /// Quote a path for use inside a shell script.
-fn quote(path: &Path) -> String {
+pub fn quote(path: &Path) -> String {
     format!("'{}'", path.to_str().unwrap().replace('\'', r"'\''"))
+}
+
+/// Set by `termux-exec` when it starts programs through Android's system linker.
+const LINKER_EXE: &str = "TERMUX_EXEC__PROC_SELF_EXE";
+const SYSTEM_LINKER: &str = if cfg!(target_pointer_width = "64") {
+    "/system/bin/linker64"
+} else {
+    "/system/bin/linker"
+};
+
+/// Shell command that starts `program` from a fake `proot`, which has no
+/// `LD_PRELOAD`. In system-linker mode the child goes through the system
+/// linker and names itself in `LINKER_EXE`, so `/proc/<pid>/exe` tells it apart.
+pub fn launch(program: &Path) -> String {
+    let path = quote(program);
+    if std::env::var_os(LINKER_EXE).is_some() {
+        format!("{LINKER_EXE}={path} {SYSTEM_LINKER} {path}")
+    } else {
+        path
+    }
+}
+
+/// A private copy of `sleep`, so a fake guest's executable differs from the
+/// fake `proot`'s even when `sh` and `sleep` are one multi-call binary.
+pub fn own_sleep(f: &Fixture) -> PathBuf {
+    let copy = f.path("sleep");
+    if !copy.exists() {
+        fs::copy(tool("sleep"), &copy).unwrap();
+    }
+    copy
+}
+
+pub fn fifo(path: &Path) {
+    let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
 }
 
 /// A one-layer `linux/arm64` image.

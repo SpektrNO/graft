@@ -92,6 +92,59 @@ impl ShutdownSignals {
     }
 }
 
+/// Counts stop signals sent to a detached supervisor. Handlers replace even
+/// ignored dispositions, so a child starts with the defaults. Dropping it
+/// restores the previous dispositions.
+pub struct SupervisorSignals {
+    _guard: sys::SignalGuard,
+}
+
+impl SupervisorSignals {
+    pub fn install() -> io::Result<Self> {
+        let stop = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT];
+        let ignored = [libc::SIGUSR1, libc::SIGUSR2];
+        Ok(Self {
+            _guard: sys::SignalGuard::install_supervisor(&stop, &ignored)?,
+        })
+    }
+
+    /// Number of stop signals received so far.
+    pub fn requests(&self) -> u32 {
+        sys::stop_requests()
+    }
+}
+
+/// Hooks for [`crate::ProotBackend::exec_detached`].
+pub struct DetachedRun<'a> {
+    /// Receives the combined stdout and stderr bytes in order.
+    pub output: &'a (dyn Fn(&[u8]) + Sync),
+    pub signals: &'a SupervisorSignals,
+    /// Called once with `proot`'s process id. An error kills `proot`.
+    pub spawned: &'a dyn Fn(u32) -> Result<(), String>,
+    /// How long the guest may take to exit after the first stop request.
+    pub grace: Duration,
+}
+
+/// Drain one pipe on its own thread while `wait` runs.
+pub(crate) fn drain_one_while<T>(
+    pipe: impl Read + AsFd + Send,
+    output: &(dyn Fn(&[u8]) + Sync),
+    wait: impl FnOnce() -> T,
+) -> T {
+    let release = AtomicBool::new(false);
+    let forward = |_: OutputStream, bytes: &[u8]| output(bytes);
+    thread::scope(|scope| {
+        let reader = scope.spawn(|| drain(pipe, OutputStream::Stdout, &forward, &release));
+        let result = wait();
+        let start = Instant::now();
+        while !reader.is_finished() && start.elapsed() < DRAIN_GRACE {
+            thread::sleep(Duration::from_millis(5));
+        }
+        release.store(true, Ordering::SeqCst);
+        result
+    })
+}
+
 /// Drain both pipes on their own threads while `wait` runs.
 pub(crate) fn drain_while<T>(
     stdout: impl Read + AsFd + Send,

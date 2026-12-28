@@ -16,6 +16,7 @@ pub use config::{
     load_image_config, merge_config, parse_bind, prepare_container, remove_container, Bind,
     HostContext, ImageConfig, MergedConfig, PreparedContainer, RunOptions,
 };
+pub use container::remove_container_id;
 pub use digest::Digest;
 pub use error::Error;
 pub use extract::{

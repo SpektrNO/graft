@@ -144,7 +144,7 @@ Android mounts `/proc` with `hidepid=2`. Can the Graft tracer read `/proc/<child
 
 Does `main` contain `selftest --probe` or an `aarch64-linux-android` release build?
 
-**Check.** No. `graft --help` lists only the `run` and `tui` commands. `ops-android-build` and `ptrace-device-probe` are backlog items, not shipped features.
+**Check.** No. `graft --help` lists `run`, `ps`, `logs`, `stop`, `rm`, and `tui`, and no `selftest` command. `ops-android-build` and `ptrace-device-probe` are backlog items, not shipped features.
 
 ## Scope
 

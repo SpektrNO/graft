@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use backend_proot::{OutputStream, ProotBackend, ShutdownSignals, StopHandle};
+use backend_proot::{
+    DetachedRun, OutputStream, ProotBackend, ShutdownSignals, StopHandle, SupervisorSignals,
+};
 use common::{quote, script_lock, tool, Fixture};
 use runtime_api::RuntimeBackend;
 
@@ -551,5 +553,115 @@ fn shutdown_signals_survive_a_captured_run() {
             drop(shutdown);
             assert_eq!(dispositions(), before);
         }
+    });
+}
+
+fn spawn_detached(
+    backend: ProotBackend,
+    spec: runtime_api::RuntimeSpec,
+    signals: &Arc<SupervisorSignals>,
+    grace: Duration,
+) -> JoinHandle<Result<i32, String>> {
+    let signals = signals.clone();
+    thread::spawn(move || {
+        backend.exec_detached(
+            &spec,
+            &DetachedRun {
+                output: &|_| {},
+                signals: &signals,
+                spawned: &|_| Ok(()),
+                grace,
+            },
+        )
+    })
+}
+
+#[test]
+fn supervisor_signals_count_stops_even_when_ignored() {
+    isolated("supervisor_signals_count_stops_even_when_ignored", || {
+        for signal in FORWARDED {
+            set_disposition(signal, libc::SIG_IGN);
+        }
+        let before = dispositions();
+        let signals = SupervisorSignals::install().unwrap();
+        let (caught, ignored) = dispositions();
+        for signal in FORWARDED {
+            assert_ne!(caught & bit(signal), 0, "signal {signal} is not caught");
+            assert_eq!(ignored & bit(signal), 0, "signal {signal} is ignored");
+        }
+        signal_self(libc::SIGUSR1);
+        signal_self(libc::SIGUSR2);
+        assert_eq!(signals.requests(), 0);
+        for (i, signal) in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT]
+            .into_iter()
+            .enumerate()
+        {
+            signal_self(signal);
+            let expected = i as u32 + 1;
+            wait_until("the stop request", || {
+                (signals.requests() == expected).then_some(())
+            });
+        }
+        drop(signals);
+        assert_eq!(dispositions(), before);
+    });
+}
+
+#[test]
+fn detached_guest_starts_with_default_dispositions_and_stops() {
+    isolated(
+        "detached_guest_starts_with_default_dispositions_and_stops",
+        || {
+            set_disposition(libc::SIGTERM, libc::SIG_IGN);
+            set_disposition(libc::SIGUSR1, libc::SIG_IGN);
+            let signals = Arc::new(SupervisorSignals::install().unwrap());
+            let fixture = Fixture::new();
+            let sleep = own_sleep(&fixture);
+            let backend = sleeping_proot(&fixture, &sleep, "");
+            let handle = spawn_detached(backend, fixture.spec.clone(), &signals, DEADLINE);
+            let (proot, guest) = captured_guest(&fixture, &sleep);
+            assert_eq!(process_group(proot), proot);
+            for pid in [proot, guest] {
+                let ignored = signal_mask(&pid.to_string(), "SigIgn");
+                // Shells such as bash ignore SIGQUIT on their own.
+                for signal in [libc::SIGTERM, libc::SIGUSR1] {
+                    assert_eq!(ignored & bit(signal), 0, "{pid} ignores signal {signal}");
+                }
+            }
+            signal_self(libc::SIGTERM);
+            assert_eq!(joined(handle), Ok(128 + libc::SIGTERM));
+        },
+    );
+}
+
+#[test]
+fn detached_guest_is_killed_after_the_grace_period() {
+    isolated("detached_guest_is_killed_after_the_grace_period", || {
+        let signals = Arc::new(SupervisorSignals::install().unwrap());
+        let fixture = Fixture::new();
+        let sleep = own_sleep(&fixture);
+        let backend = sleeping_proot(&fixture, &sleep, "trap '' TERM");
+        let grace = Duration::from_millis(200);
+        let handle = spawn_detached(backend, fixture.spec.clone(), &signals, grace);
+        captured_guest(&fixture, &sleep);
+        signal_self(libc::SIGHUP);
+        assert_eq!(joined(handle), Ok(128 + libc::SIGKILL));
+    });
+}
+
+#[test]
+fn detached_signal_before_start_spawns_nothing() {
+    isolated("detached_signal_before_start_spawns_nothing", || {
+        let signals = Arc::new(SupervisorSignals::install().unwrap());
+        let fixture = Fixture::new();
+        let ran = fixture.path("ran");
+        let backend = fixture.fake_proot(&format!("echo ran > {}", quote(&ran)));
+        signal_self(libc::SIGTERM);
+        wait_until("the stop request", || {
+            (signals.requests() > 0).then_some(())
+        });
+        let handle = spawn_detached(backend, fixture.spec.clone(), &signals, DEADLINE);
+        assert_eq!(joined(handle), Ok(128 + libc::SIGTERM));
+        assert!(!ran.exists());
     });
 }

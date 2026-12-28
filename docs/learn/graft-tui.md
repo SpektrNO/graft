@@ -2,7 +2,7 @@
 
 ## What this feature is
 
-`graft tui` opens a full-screen view in the terminal. You type an image such as `stefanprodan/podinfo`, an optional tag, and optional registry credentials, then press Enter. Graft runs the image in the background of the same process and shows its output in a log. The container stops when you stop it or close the screen.
+`graft tui` opens a full-screen view in the terminal. You type an image such as `stefanprodan/podinfo`, an optional tag, and optional registry credentials, then press Enter. Graft runs the image in the background of the same process and shows its output in a log. The container stops when you stop it or close the screen. To keep a container running after you close the screen, start it with `graft run -d` and watch it with `graft tui --attach ID`; see [Detached containers](cli-detach.md).
 
 ## Where it lives
 

@@ -292,6 +292,8 @@ dependencies = [
  "oci-core",
  "ratatui",
  "runtime-api",
+ "serde",
+ "serde_json",
  "tar",
 ]
 

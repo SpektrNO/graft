@@ -16,11 +16,12 @@
 - **Defaults.** A non-empty host `TERM` is passed before the user’s `-e` overrides. Fake root is always on. `GRAFT_DNS_FALLBACK` and `GRAFT_STORE` remain the only DNS and store overrides.
 - **Implementation.** The CLI uses a hand-written parser over `std::env::args_os()` and plain string errors, with no new runtime dependency. `RunContext` carries the store root, an optional registry URL, the host context, `TERM`, and the backend so tests can inject them.
 - **Architecture.** There is no architecture check. Host tests run the real binary on x86_64 against a fake `proot`.
+- **Detached runs.** [ADR 008](008-cli-detach.md) later added `graft run -d`. That mode returns once the container has started, writes guest output to a log, and does not pass the host `TERM`. The exit status, stdio, and `TERM` rules above describe foreground runs.
 
 ## Alternatives considered
 
 - Pulling on every run. Rejected: a phone should be able to rerun an image offline.
-- Keeping containers unless `--rm` is given. Rejected: Graft has no command to list, reuse, or delete a kept container.
+- Keeping containers unless `--rm` is given. Rejected: Graft had no command to list, reuse, or delete a kept container. [ADR 008](008-cli-detach.md) later added listing and removal of detached records, and container directories are still removed when the guest ends.
 - Naming mapping files after the reference text. Rejected: reference text is not validated for use as a path.
 - `lexopt` and `anyhow`. Rejected: this grammar and error flow do not need them.
 - A production setting for the registry URL. Rejected: tests inject it through `RunContext` or seed the store beforehand.
@@ -29,7 +30,7 @@
 
 A tag stays stale until the user passes `--pull`. Files the user wants to keep must go through a `-v` bind.
 
-Signals outside `exec` keep their default behavior. Ctrl-C during pull, extract, or preparation can leave a work directory under `<store>/tmp/`. A signal just before or after `exec`, or `SIGKILL` of `graft`, can leave a container directory. Leftovers are removed by hand. Two concurrent runs extracting the same image can race while publishing the image tree, and no lock prevents that.
+Signals outside `exec` keep their default behavior. Ctrl-C during pull, extract, or preparation can leave a work directory under `<store>/tmp/`. A signal just before or after `exec`, or `SIGKILL` of `graft`, can leave a container directory. Leftovers of foreground runs are removed by hand. Leftovers named by a stale detached record are cleaned up automatically ([ADR 008](008-cli-detach.md)). Two concurrent runs extracting the same image can race while publishing the image tree, and no lock prevents that.
 
 On a host other than aarch64, the run proceeds and `proot` fails to start the guest.
 

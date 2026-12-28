@@ -7,7 +7,7 @@ use std::process::{Child, ExitStatus};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::capture::StopHandle;
+use crate::capture::{StopHandle, SupervisorSignals};
 use crate::sys;
 
 /// Signals forwarded to the guest, in ascending order.
@@ -33,10 +33,22 @@ pub(crate) fn wait_forwarding(child: &mut Child) -> io::Result<ExitStatus> {
 
 /// Wait for a captured `proot`, delivering only the stop handle's `SIGTERM`.
 pub(crate) fn wait_captured(child: &mut Child, stop: &StopHandle) -> io::Result<ExitStatus> {
-    wait_with(child, Some(stop))
+    wait_with(child, Some((&|| u32::from(stop.requests()), stop.grace())))
 }
 
-fn wait_with(child: &mut Child, stop: Option<&StopHandle>) -> io::Result<ExitStatus> {
+/// Wait for a detached `proot`, turning each counted signal into a stop request.
+pub(crate) fn wait_detached(
+    child: &mut Child,
+    signals: &SupervisorSignals,
+    grace: Duration,
+) -> io::Result<ExitStatus> {
+    wait_with(child, Some((&|| signals.requests(), grace)))
+}
+
+/// Stop requests counted so far and the grace period before a kill.
+type Stop<'a> = (&'a dyn Fn() -> u32, Duration);
+
+fn wait_with(child: &mut Child, stop: Option<Stop<'_>>) -> io::Result<ExitStatus> {
     let mut stopping: Option<Instant> = None;
     let mut held = 0;
     loop {
@@ -45,14 +57,14 @@ fn wait_with(child: &mut Child, stop: Option<&StopHandle>) -> io::Result<ExitSta
         }
         let pending = match stop {
             None => sys::take_pending(),
-            Some(stop) => {
-                let requests = stop.requests();
+            Some((count, grace)) => {
+                let requests = count();
                 if requests > 0 && stopping.is_none() {
                     stopping = Some(Instant::now());
                     held = 1 << libc::SIGTERM;
                 }
                 if let Some(since) = stopping {
-                    if requests > 1 || since.elapsed() >= stop.grace() {
+                    if requests > 1 || since.elapsed() >= grace {
                         sys::kill_group(child.id());
                         let _ = child.kill();
                         return child.wait();

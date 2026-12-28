@@ -1,6 +1,7 @@
 //! `graft tui`: a full-screen view that runs one container at a time.
 
 mod app;
+mod attach;
 mod log;
 mod view;
 
@@ -21,6 +22,8 @@ use crossterm::terminal::{
 };
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
+
+pub(crate) use attach::run as attach;
 
 use crate::run::{run_captured, Capture, Outcome, RunContext, GRAFT_ERROR};
 use app::{Action, App, Key, StartRequest};
