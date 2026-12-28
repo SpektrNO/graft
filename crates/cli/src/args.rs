@@ -6,14 +6,18 @@ use std::fmt;
 use oci_core::RunOptions;
 
 pub(crate) const USAGE_HINT: &str =
-    "usage: graft [--backend proot] run [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]";
+    "usage: graft [--backend proot] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]";
 
 pub(crate) const HELP: &str = "\
 graft - userspace OCI runner for unrooted Android
 
 Usage:
-  graft [--backend proot] run [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
-  graft tui
+  graft [--backend proot] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
+  graft ps [-a]
+  graft logs [-f] ID
+  graft stop ID
+  graft rm ID
+  graft tui [--attach ID]
   graft --help
   graft run --help
 
@@ -22,11 +26,19 @@ Options:
   -b, --backend NAME  Runtime backend (proot)
 
 Run options:
+  -d, --detach        Run in the background and print the container id
   --rm                Accepted for compatibility; containers are always removed
   --pull              Pull the image again even if it is already stored
   -e KEY=VALUE        Set an environment variable in the guest (repeatable)
   -w DIR              Set the guest working directory
   -v HOST:GUEST       Bind a host path into the guest (repeatable)
+
+Detached containers:
+  ps [-a]             List running detached containers (-a includes finished ones)
+  logs [-f] ID        Print a container's log (-f follows it)
+  stop ID             Stop a detached container
+  rm ID               Remove a finished container's record
+  tui --attach ID     Watch a detached container's log on the terminal screen
 
 Environment:
   GRAFT_STORE             Store directory (default ~/.local/share/graft)
@@ -42,12 +54,70 @@ pub(crate) enum Invocation {
     Help,
     Run(RunRequest),
     Tui,
+    TuiAttach(String),
+    Ps { all: bool },
+    Logs { id: String, follow: bool },
+    Stop(String),
+    Rm(String),
+    Supervise(SuperviseRequest),
+}
+
+/// The internal command that starts a detached supervisor.
+pub(crate) const SUPERVISE: &str = "__supervise";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SuperviseRequest {
+    pub(crate) id: String,
+    pub(crate) digest: String,
+    pub(crate) run: RunRequest,
+}
+
+impl SuperviseRequest {
+    /// The arguments that [`parse`] reads back as this request.
+    pub(crate) fn to_args(&self) -> Vec<String> {
+        let mut args = vec![
+            SUPERVISE.to_string(),
+            self.id.clone(),
+            self.digest.clone(),
+            self.run.image.clone(),
+        ];
+        for env in &self.run.options.env {
+            args.extend(["-e".to_string(), env.clone()]);
+        }
+        if let Some(dir) = &self.run.options.workdir {
+            args.extend(["-w".to_string(), dir.clone()]);
+        }
+        for bind in &self.run.binds {
+            args.extend(["-v".to_string(), bind.clone()]);
+        }
+        if let Some(command) = &self.run.options.command {
+            args.push("--".to_string());
+            args.extend(command.iter().cloned());
+        }
+        args
+    }
+}
+
+/// Whether `id` is exactly 12 lowercase hexadecimal characters.
+pub(crate) fn is_id(id: &str) -> bool {
+    id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn id(value: String) -> Result<String, UsageError> {
+    if is_id(&value) {
+        Ok(value)
+    } else {
+        Err(usage(format!(
+            "invalid container id `{value}`; expected 12 lowercase hexadecimal characters"
+        )))
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RunRequest {
     pub(crate) image: String,
     pub(crate) pull: bool,
+    pub(crate) detach: bool,
     pub(crate) options: RunOptions,
     /// Raw `-v` values, parsed during validation.
     pub(crate) binds: Vec<String>,
@@ -80,6 +150,10 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut args = args.into_iter();
+    if args.as_slice().first().map(String::as_str) == Some(SUPERVISE) {
+        args.next();
+        return supervise(args).map(Invocation::Supervise);
+    }
 
     loop {
         let arg = args
@@ -97,8 +171,35 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
                 return match args.next().as_deref() {
                     None => Ok(Invocation::Tui),
                     Some("-h" | "--help") => Ok(Invocation::Help),
+                    Some("--attach") => {
+                        let target = id(value(&mut args, "--attach")?)?;
+                        match args.next().as_deref() {
+                            None => Ok(Invocation::TuiAttach(target)),
+                            Some("-h" | "--help") => Ok(Invocation::Help),
+                            Some(extra) => Err(usage(format!("unexpected argument `{extra}`"))),
+                        }
+                    }
                     Some(_) => Err(usage("`tui` takes no arguments")),
                 }
+            }
+            "ps" => {
+                let (all, _) = manage(&mut args, "ps", Some("-a"), false)?;
+                return Ok(all.map_or(Invocation::Help, |all| Invocation::Ps { all }));
+            }
+            "logs" => {
+                let (follow, target) = manage(&mut args, "logs", Some("-f"), true)?;
+                return Ok(match (follow, target) {
+                    (Some(follow), Some(id)) => Invocation::Logs { id, follow },
+                    _ => Invocation::Help,
+                });
+            }
+            "stop" => {
+                let (_, target) = manage(&mut args, "stop", None, true)?;
+                return Ok(target.map_or(Invocation::Help, Invocation::Stop));
+            }
+            "rm" => {
+                let (_, target) = manage(&mut args, "rm", None, true)?;
+                return Ok(target.map_or(Invocation::Help, Invocation::Rm));
             }
             flag if flag.starts_with('-') => return Err(usage(format!("unknown flag `{flag}`"))),
             other => return Err(usage(format!("unknown command `{other}`"))),
@@ -106,6 +207,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
     }
 
     let mut pull = false;
+    let mut detach = false;
     let mut options = RunOptions::default();
     let mut binds = Vec::new();
     let image = loop {
@@ -114,6 +216,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
             "-h" | "--help" => return Ok(Invocation::Help),
             "--rm" => {}
             "--pull" => pull = true,
+            "-d" | "--detach" => detach = true,
             "-e" => options.env.push(value(&mut args, &arg)?),
             "-w" => options.workdir = Some(value(&mut args, &arg)?),
             "-v" => binds.push(value(&mut args, &arg)?),
@@ -129,9 +232,74 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
     Ok(Invocation::Run(RunRequest {
         image,
         pull,
+        detach,
         options,
         binds,
     }))
+}
+
+/// Parse a management command. A `None` flag means help was requested.
+fn manage(
+    args: &mut impl Iterator<Item = String>,
+    command: &str,
+    flag: Option<&str>,
+    needs_id: bool,
+) -> Result<(Option<bool>, Option<String>), UsageError> {
+    let mut set = false;
+    let mut target = None;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok((None, None)),
+            given if Some(given) == flag => set = true,
+            given if given.starts_with('-') => {
+                return Err(usage(format!("unknown flag `{given}`")))
+            }
+            _ if needs_id && target.is_none() => target = Some(id(arg)?),
+            _ => return Err(usage(format!("unexpected argument `{arg}`"))),
+        }
+    }
+    if needs_id && target.is_none() {
+        return Err(usage(format!("`{command}` needs a container ID")));
+    }
+    Ok((Some(set), target))
+}
+
+fn supervise(mut args: impl Iterator<Item = String>) -> Result<SuperviseRequest, UsageError> {
+    let mut next = |name: &str| {
+        args.next()
+            .ok_or_else(|| usage(format!("`{SUPERVISE}` needs {name}")))
+    };
+    let target = id(next("an ID")?)?;
+    let digest = next("a DIGEST")?;
+    let image = next("an IMAGE")?;
+    let mut options = RunOptions::default();
+    let mut binds = Vec::new();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-e" => options.env.push(value(&mut args, &arg)?),
+            "-w" => options.workdir = Some(value(&mut args, &arg)?),
+            "-v" => binds.push(value(&mut args, &arg)?),
+            "--" => {
+                let command: Vec<String> = args.collect();
+                if !command.is_empty() {
+                    options.command = Some(command);
+                }
+                break;
+            }
+            other => return Err(usage(format!("unknown flag `{other}`"))),
+        }
+    }
+    Ok(SuperviseRequest {
+        id: target,
+        digest,
+        run: RunRequest {
+            image,
+            pull: false,
+            detach: true,
+            options,
+            binds,
+        },
+    })
 }
 
 fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, UsageError> {
@@ -250,6 +418,113 @@ mod tests {
             assert!(error(&["run", flag, "alpine"]).contains("unknown flag"));
         }
         assert!(error(&["--bogus"]).contains("unknown flag"));
+    }
+
+    const ID: &str = "3f9a1c0b7d2e";
+
+    #[test]
+    fn detach_flag() {
+        assert!(!request(&["run", "alpine"]).detach);
+        assert!(request(&["run", "-d", "alpine"]).detach);
+        assert!(request(&["run", "--rm", "--detach", "alpine"]).detach);
+        let r = request(&["run", "alpine", "-d"]);
+        assert!(!r.detach);
+        assert_eq!(r.options.command, Some(strings(&["-d"])));
+    }
+
+    #[test]
+    fn management_commands() {
+        let cases: [(&[&str], Invocation); 7] = [
+            (&["ps"], Invocation::Ps { all: false }),
+            (&["ps", "-a"], Invocation::Ps { all: true }),
+            (
+                &["logs", ID],
+                Invocation::Logs {
+                    id: ID.into(),
+                    follow: false,
+                },
+            ),
+            (
+                &["logs", "-f", ID],
+                Invocation::Logs {
+                    id: ID.into(),
+                    follow: true,
+                },
+            ),
+            (&["stop", ID], Invocation::Stop(ID.into())),
+            (&["rm", ID], Invocation::Rm(ID.into())),
+            (&["tui", "--attach", ID], Invocation::TuiAttach(ID.into())),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(parse_str(args).as_ref(), Ok(&expected), "{args:?}");
+            let with_backend: Vec<&str> =
+                ["--backend", "proot"].iter().chain(args).copied().collect();
+            assert_eq!(parse_str(&with_backend), Ok(expected), "{args:?}");
+            let native: Vec<&str> = ["--backend", "native"]
+                .iter()
+                .chain(args)
+                .copied()
+                .collect();
+            assert!(error(&native).contains("not available yet"));
+        }
+        for command in ["ps", "logs", "stop", "rm"] {
+            for help in ["-h", "--help"] {
+                assert_eq!(parse_str(&[command, help]), Ok(Invocation::Help));
+            }
+        }
+        assert!(!HELP.contains(SUPERVISE));
+        for command in [
+            "graft ps",
+            "graft logs",
+            "graft stop",
+            "graft rm",
+            "--attach",
+        ] {
+            assert!(HELP.contains(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn management_usage_errors() {
+        for command in ["logs", "stop", "rm"] {
+            assert!(error(&[command]).contains("needs a container ID"));
+            assert!(error(&[command, ID, ID]).contains("unexpected argument"));
+            for bad in [
+                "",
+                "3f9a1c0b7d2",
+                "3f9a1c0b7d2e0",
+                "3F9A1C0B7D2E",
+                "3f9a1c0b7d2g",
+                "../../etc/xx",
+            ] {
+                assert!(
+                    error(&[command, bad]).contains("invalid container id"),
+                    "{bad}"
+                );
+                assert!(error(&["tui", "--attach", bad]).contains("invalid container id"));
+            }
+        }
+        assert!(error(&["ps", ID]).contains("unexpected argument"));
+        assert!(error(&["ps", "-f"]).contains("unknown flag"));
+        assert!(error(&["stop", "-t", "1", ID]).contains("unknown flag"));
+        assert!(error(&["tui", "--attach"]).contains("needs a value"));
+        assert!(error(&["tui", "--attach", ID, "x"]).contains("unexpected argument"));
+    }
+
+    #[test]
+    fn supervisor_command_round_trips() {
+        let supervise = SuperviseRequest {
+            id: ID.into(),
+            digest: "sha256:abc".into(),
+            run: request(&[
+                "run", "-d", "-e", "A=1", "-w", "/w", "-v", "/h:/g", "alpine", "ls", "--", "-e",
+            ]),
+        };
+        let args = supervise.to_args();
+        let parsed = parse(args.iter().map(OsString::from));
+        assert_eq!(parsed, Ok(Invocation::Supervise(supervise)));
+        assert!(error(&["-b", "proot", SUPERVISE, ID, "d", "alpine"]).contains("unknown command"));
+        assert!(error(&[SUPERVISE, "bad", "d", "alpine"]).contains("invalid container id"));
     }
 
     #[test]

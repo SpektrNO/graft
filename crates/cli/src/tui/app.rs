@@ -238,6 +238,7 @@ impl App {
             request: RunRequest {
                 image: reference,
                 pull,
+                detach: false,
                 options: RunOptions::default(),
                 binds: Vec::new(),
             },

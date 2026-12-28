@@ -428,6 +428,7 @@ fn captured_runs_do_not_bind_the_terminal() {
     let request = crate::args::RunRequest {
         image: "alpine".into(),
         pull: false,
+        detach: false,
         options: RunOptions::default(),
         binds: Vec::new(),
     };
@@ -544,4 +545,186 @@ fn shutdown_cleans_up_a_running_container() {
     s.wait_for(State::Running);
     s.session.shutdown();
     assert_eq!(s.fixture.containers(), 0);
+}
+
+mod viewer {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Child, Command};
+
+    use oci_core::Store;
+
+    use super::super::attach::{draw, Viewer};
+    use super::*;
+    use crate::detach::log::LogWriter;
+    use crate::detach::records::tests::{publish, sample, ID};
+    use crate::detach::records::{self, Status};
+    use crate::run::common::tool;
+
+    /// A record whose supervisor is a `sleep` process.
+    struct Record {
+        fixture: Fixture,
+        dir: PathBuf,
+        state: records::State,
+        lock: Option<fs::File>,
+        log: LogWriter,
+        supervisor: Child,
+    }
+
+    impl Record {
+        fn new(cap: u64) -> Self {
+            let fixture = Fixture::new();
+            let store = Store::open(fixture.store()).unwrap();
+            let supervisor = Command::new(tool("sleep")).arg("30").spawn().unwrap();
+            let mut state = sample(ID);
+            state.supervisor_pid = supervisor.id();
+            state.supervisor_start = records::start_time(supervisor.id()).unwrap();
+            let (dir, lock) = publish(&store, &state);
+            let log = LogWriter::create(&dir, cap).unwrap();
+            Self {
+                fixture,
+                dir,
+                state,
+                lock: Some(lock),
+                log,
+                supervisor,
+            }
+        }
+
+        fn open(&self, cap: u64) -> Viewer {
+            Viewer::open(&self.fixture.store(), ID, cap).unwrap()
+        }
+
+        fn exit(&mut self, code: u8) {
+            self.state.status = Status::Exited;
+            self.state.exit_code = Some(code);
+            self.state.finished_at = Some(records::now());
+            records::write(&self.dir, &self.state).unwrap();
+            self.lock = None;
+        }
+    }
+
+    impl Drop for Record {
+        fn drop(&mut self) {
+            let _ = self.supervisor.kill();
+            let _ = self.supervisor.wait();
+        }
+    }
+
+    const CAP: u64 = crate::detach::LOG_CAP;
+
+    #[test]
+    fn viewer_tails_and_quits_without_stopping() {
+        let _lock = script_lock();
+        let mut r = Record::new(CAP);
+        r.log.append(b"before\n");
+        let mut v = r.open(CAP);
+        assert_eq!(v.state, State::Running);
+        assert_eq!(v.log.all(), ["before"]);
+        r.log.append(b"after\n");
+        v.poll();
+        assert_eq!(v.log.all(), ["before", "after"]);
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut v)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        for text in [ID, "alpine", "[ Stop ]", "[ Quit ]", "after", "[Running]"] {
+            assert!(screen.contains(text), "{text} missing from {screen}");
+        }
+        assert!(!screen.contains("Pull again") && !screen.contains("Password"));
+
+        v.key(Key::Next);
+        v.key(Key::Enter);
+        assert!(v.done);
+        drop(v);
+        assert!(r.supervisor.try_wait().unwrap().is_none());
+        assert!(records::is_held(&r.dir).unwrap());
+    }
+
+    #[test]
+    fn viewer_stop_signals_the_supervisor_and_shows_the_exit() {
+        let _lock = script_lock();
+        let mut r = Record::new(CAP);
+        let mut v = r.open(CAP);
+        v.key(Key::Interrupt);
+        assert_eq!(v.state, State::Stopping);
+        let status = r.supervisor.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        r.log.append(b"bye");
+        r.exit(143);
+        v.poll();
+        assert_eq!(v.state, State::Exited);
+        assert_eq!(
+            v.log.all(),
+            ["graft: stopping", "bye", "graft: exited with status 143"]
+        );
+
+        let again = r.open(CAP);
+        assert_eq!(again.state, State::Exited);
+        assert_eq!(again.log.all(), ["bye", "graft: exited with status 143"]);
+    }
+
+    #[test]
+    fn viewer_reports_errors_and_removed_records() {
+        let _lock = script_lock();
+        let mut r = Record::new(CAP);
+        r.state.error = Some("backend broke".into());
+        r.exit(125);
+        assert_eq!(r.open(CAP).log.all(), ["graft: backend broke"]);
+
+        let mut r = Record::new(CAP);
+        let mut v = r.open(CAP);
+        fs::remove_dir_all(&r.dir).unwrap();
+        r.lock = None;
+        v.poll();
+        assert_eq!(v.log.all(), [format!("graft: container {ID} is gone")]);
+        assert!(Viewer::open(&r.fixture.store(), ID, CAP).is_err());
+    }
+
+    #[test]
+    fn viewer_follows_rotations() {
+        let _lock = script_lock();
+        let r = Record::new(20);
+        r.log.append(b"one\nsp");
+        let mut v = r.open(20);
+        r.log.append(b"anning-line\ntwo\n");
+        assert_eq!(
+            fs::read_link(r.dir.join("log")).unwrap(),
+            PathBuf::from("log.1")
+        );
+        v.poll();
+        assert_eq!(v.log.all(), ["one", "spanning-line", "two"]);
+
+        r.log.append(b"partial");
+        v.poll();
+        r.log.append(&[b'x'; 40]);
+        r.log.append(b"\nend\n");
+        v.poll();
+        let lines = v.log.all();
+        assert!(lines[3].starts_with("partial"), "{lines:?}");
+        assert_eq!(lines[4], "graft: some log output was dropped");
+        assert_eq!(lines.last().unwrap(), "end");
+    }
+
+    #[test]
+    fn viewer_reads_only_the_last_mebibyte_on_open() {
+        let _lock = script_lock();
+        let r = Record::new(CAP);
+        r.log.append(b"old\n");
+        let line = format!("{}\n", "y".repeat(1023));
+        for _ in 0..1100 {
+            r.log.append(line.as_bytes());
+        }
+        r.log.append(b"new\n");
+        let v = r.open(CAP);
+        let lines = v.log.all();
+        assert!(!lines.contains(&"old".to_string()));
+        assert!(lines[..lines.len() - 1].iter().all(|l| l.len() == 1023));
+        assert_eq!(lines.last().unwrap(), "new");
+    }
 }
