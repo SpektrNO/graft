@@ -19,6 +19,7 @@
 - **HTTP timeouts.** Pulls allow 30 seconds for name resolution and 30 seconds to connect. Each wait for more response bytes is limited to 60 seconds. A transport wrapper enforces that per-read limit, because in `ureq` 3.2.1 `timeout_recv_response` also caps the whole body download.
 - **Toolkit.** `ratatui` 0.29 with only its `crossterm` backend, and `crossterm` 0.28. `Cargo.lock` holds `instability` at 0.3.10 so the tree builds with Rust 1.87. Screen state and key handling are plain Rust in `crates/cli/src/tui/app.rs`.
 - **Scope.** The screen has no environment or bind fields and no port remapping.
+- **Detached viewer.** `graft tui --attach ID` later added a viewer for a detached container that keeps running after Quit. See [ADR 008](008-cli-detach.md).
 
 ## Alternatives considered
 

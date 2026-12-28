@@ -1,9 +1,9 @@
 # Handoff: Detached containers with list, logs, and stop
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-28  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** complete
 
 The parent issue currently points Spec at `README.md`. The implementable contract is this handoff, plus the design sources named below. `graft run` and `graft tui` both run a container only for as long as their own process lives. No detached mode exists yet.
 
@@ -15,7 +15,7 @@ All decisions for this feature are in **Locked decisions**. No open decisions re
 |-------|-------|
 | Feature id | `cli-detach` |
 | Parent issue | #152 — https://github.com/SpektrNO/graft/issues/152 |
-| Open tasks | `spec` (#153), `runtime` (#154), `cli` (#155), `verify` (#156), `docs` (#157) |
+| Open tasks | Implementation complete. `spec` (#153), `runtime` (#154), `cli` (#155), `verify` (#156), and `docs` (#157) remain open because this environment’s GitHub token cannot write to issues. Close #153–#157 when a writer token is available. Parent #152 stays open until the PR merges. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -550,24 +550,28 @@ None. Every choice for this feature is in **Locked decisions** and **Behavior sp
 
 ## Implementation result
 
-*(Developer agent fills this section.)*
-
 ### Changes
 
--
+- `backend-proot` adds `ProotBackend::exec_detached`, `DetachedRun`, and `SupervisorSignals`. `proot` gets one shared output pipe, its own process group, and a `PR_SET_PDEATHSIG` of `SIGKILL`. The detached wait loop reuses the captured stop logic.
+- `oci-core` adds `remove_container_id` and `Store::detached_dir()`.
+- `graft` adds `-d`/`--detach`, `ps`, `logs`, `stop`, `rm`, `tui --attach`, and the private `__supervise` command. `src/detach/` holds the launcher, supervisor, records, log writer, and tail. `src/sys.rs` wraps `setsid`, `flock`, `kill`, and `dup2`. `src/tui/attach.rs` is the viewer. `run.rs` is split into `Setup` and `prepare`.
+- `crates/cli/tests/detach.rs` and the ignored `crates/cli/tests/device_detach.rs` cover the feature. `tests/common/mod.rs` gains the system-linker-aware `launch` helper.
+- README, ADR 008, notes in ADRs 004 and 007, and `docs/learn/cli-detach.md` describe the feature.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] How tested: on rustc 1.87.0, `cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo test --workspace --locked` (251 passed, 3 ignored device tests), and `cargo check --workspace --all-targets --target aarch64-linux-android` with the Android NDK compiler. The detach and signal tests also passed with `bash` as `sh`. `cargo tree -p oci-core` shows no `runtime-api` or backend dependency. `runtime-api` and `backend-ptrace` are unchanged. The lesson’s host examples were run.
+- [x] What remains manual: `cargo test -p graft --test device_detach -- --ignored --nocapture` on an aarch64 Termux phone, and the four manual phone checks for a closed session, Doze and battery throttling, the phantom process limit, and a killed Termux.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None in the locked decisions. Clarifications: the supervisor moves the startup channel to a close-on-exec duplicate and points its standard streams at `/dev/null` before preparation, so no child can inherit the channel. Every `GRAFT_REGISTRY_*` variable is removed from the supervisor’s environment. The grace-period kill is tested in `backend-proot` with a shortened grace, and the CLI test covers the second-stop kill. A record with an invalid `container_id` is treated as malformed.
 
 ### Follow-ups
 
--
+- Run the `device_detach` test and the manual phone checks on a phone.
+- Replace the 10 ms polling wait loop with a blocking wait to save battery.
+- Close task issues #153–#157 with a writer token.
 
 ---
 
