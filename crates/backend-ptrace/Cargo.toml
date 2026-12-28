@@ -10,4 +10,5 @@ repository.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+libc = "0.2"
 runtime-api = { path = "../runtime-api" }

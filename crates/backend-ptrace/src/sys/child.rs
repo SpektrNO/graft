@@ -1,0 +1,540 @@
+//! Forking a traced child and the handshake it runs before its body.
+
+use core::arch::asm;
+use std::cell::UnsafeCell;
+use std::fs::File;
+use std::io;
+use std::marker::PhantomData;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ptr;
+use std::time::Instant;
+
+use super::neutral::{fd_unused, kill_and_reap, wait_until};
+use super::uapi::{WaitStatus, PTRACE_TRACEME};
+
+/// Issue one raw syscall and return the kernel's result unchanged.
+///
+/// # Safety
+/// The arguments must be valid for syscall `nr`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(super) unsafe fn syscall(nr: i64, args: &[i64; 6]) -> i64 {
+    let &[a0, a1, a2, a3, a4, a5] = args;
+    let mut result = a0;
+    // SAFETY: the caller vouches for the arguments. `x0` is in-out and the
+    // block is not `nomem`, so changes a tracer makes while stopped are seen.
+    unsafe {
+        asm!(
+            "svc #0",
+            in("x8") nr,
+            inout("x0") result,
+            inlateout("x1") a1 => _,
+            inlateout("x2") a2 => _,
+            inlateout("x3") a3 => _,
+            inlateout("x4") a4 => _,
+            inlateout("x5") a5 => _,
+            options(nostack),
+        );
+    }
+    result
+}
+
+/// Issue one raw syscall and return the kernel's result unchanged.
+///
+/// # Safety
+/// The arguments must be valid for syscall `nr`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn syscall(nr: i64, args: &[i64; 6]) -> i64 {
+    let &[a0, a1, a2, a3, a4, a5] = args;
+    let mut result = nr;
+    // SAFETY: the caller vouches for the arguments. `rax` is in-out and the
+    // block is not `nomem`, so changes a tracer makes while stopped are seen.
+    unsafe {
+        asm!(
+            "syscall",
+            inout("rax") result,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            in("r8") a4,
+            in("r9") a5,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    result
+}
+
+/// A raw syscall with up to four arguments.
+///
+/// # Safety
+/// The arguments must be valid for syscall `nr`.
+#[inline(always)]
+pub(super) unsafe fn call(nr: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    // SAFETY: forwarded from the caller.
+    unsafe { syscall(nr, &[a0, a1, a2, a3, 0, 0]) }
+}
+
+#[inline(always)]
+pub(super) fn exit_group(code: i64) -> ! {
+    loop {
+        // SAFETY: exit_group takes a plain status.
+        unsafe { call(libc::SYS_exit_group, code, 0, 0, 0) };
+    }
+}
+
+/// Block forever without returning to normal code.
+#[cfg(test)]
+pub(super) fn hang() -> ! {
+    loop {
+        // SAFETY: ppoll with no descriptors and no timeout only sleeps.
+        unsafe { call(libc::SYS_ppoll, 0, 0, 0, 0) };
+    }
+}
+
+/// Buffers the tracer reads and writes in the child.
+#[repr(C, align(8))]
+pub(crate) struct Buffers {
+    read: UnsafeCell<[u64; 4]>,
+    write0: UnsafeCell<u64>,
+    write1: UnsafeCell<u64>,
+}
+
+impl Buffers {
+    pub(crate) fn read_addr(&self) -> u64 {
+        self.read.get() as u64
+    }
+
+    pub(crate) fn write0_addr(&self) -> u64 {
+        self.write0.get() as u64
+    }
+
+    pub(crate) fn write1_addr(&self) -> u64 {
+        self.write1.get() as u64
+    }
+
+    #[cfg(any(test, target_arch = "aarch64"))]
+    #[inline(always)]
+    pub(crate) fn load_write0(&self) -> u64 {
+        // SAFETY: the cell is valid and aligned.
+        unsafe { volatile_load(self.write0.get()) }
+    }
+
+    #[cfg(any(test, target_arch = "aarch64"))]
+    #[inline(always)]
+    pub(crate) fn load_write1(&self) -> u64 {
+        // SAFETY: the cell is valid and aligned.
+        unsafe { volatile_load(self.write1.get()) }
+    }
+}
+
+/// Load a word without letting the compiler reuse an earlier value.
+///
+/// An `asm!` load is used so that debug builds add no precondition checks to
+/// the child path.
+///
+/// # Safety
+/// `addr` must point to a valid, aligned `u64`.
+#[cfg(any(test, target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn volatile_load(addr: *const u64) -> u64 {
+    let value: u64;
+    // SAFETY: the caller guarantees `addr`.
+    unsafe {
+        #[cfg(target_arch = "aarch64")]
+        asm!("ldr {}, [{}]", out(reg) value, in(reg) addr, options(nostack, readonly, preserves_flags));
+        #[cfg(target_arch = "x86_64")]
+        asm!("mov {}, qword ptr [{}]", out(reg) value, in(reg) addr, options(nostack, readonly, preserves_flags));
+    }
+    value
+}
+
+/// What the child body may use.
+pub(crate) struct ChildContext {
+    pub buffers: Buffers,
+    pub known_fd: i32,
+    pub control_fd: i32,
+    pub target_fd: i32,
+}
+
+/// The code a forked child runs after the handshake.
+///
+/// # Safety
+/// Implementations may issue only raw syscalls. They must not allocate, lock,
+/// format, panic, or call into `std`.
+pub(crate) unsafe trait ChildBody {
+    /// Runs just before `PTRACE_TRACEME`.
+    #[cfg(test)]
+    fn before_traceme(&self) {}
+
+    fn run(&self, context: &ChildContext) -> !;
+}
+
+struct Shared<B> {
+    context: ChildContext,
+    body: B,
+    parent: i32,
+    pipe_write: i32,
+}
+
+/// A forked child owned by the thread that forked it. Dropping it kills and
+/// reaps a child that is still alive.
+pub(crate) struct Child<B> {
+    pid: i32,
+    alive: bool,
+    shared: Box<Shared<B>>,
+    _known: File,
+    #[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+    pipe_read: File,
+    _not_send: PhantomData<*const ()>,
+}
+
+fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for both descriptors.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: pipe2 returned two fresh descriptors that nothing else owns.
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+/// Two unused descriptor numbers above every open descriptor.
+fn spare_fds(floor: i32) -> io::Result<(i32, i32)> {
+    let mut highest = floor;
+    if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+        for entry in entries.flatten() {
+            if let Some(fd) = entry.file_name().to_str().and_then(|s| s.parse().ok()) {
+                highest = highest.max(fd);
+            }
+        }
+    }
+    let mut next = highest + 1;
+    let mut pick = || -> io::Result<i32> {
+        while !fd_unused(next)? {
+            next += 1;
+        }
+        next += 1;
+        Ok(next - 1)
+    };
+    Ok((pick()?, pick()?))
+}
+
+/// Fork a child that performs the tracing handshake and then runs `body`.
+pub(crate) fn spawn<B: ChildBody>(pattern: [u8; 32], body: B) -> io::Result<Child<B>> {
+    let known = File::open("/dev/null")?;
+    let (pipe_read, pipe_write) = pipe()?;
+    let known_fd = known.as_raw_fd();
+    let write_fd = pipe_write.as_raw_fd();
+    let floor = known_fd.max(write_fd).max(pipe_read.as_raw_fd());
+    let (control_fd, target_fd) = spare_fds(floor)?;
+
+    let mut words = [0u64; 4];
+    for (word, chunk) in words.iter_mut().zip(pattern.chunks_exact(8)) {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(chunk);
+        *word = u64::from_ne_bytes(bytes);
+    }
+    let shared = Box::new(Shared {
+        context: ChildContext {
+            buffers: Buffers {
+                read: UnsafeCell::new(words),
+                write0: UnsafeCell::new(0),
+                write1: UnsafeCell::new(0),
+            },
+            known_fd,
+            control_fd,
+            target_fd,
+        },
+        body,
+        parent: std::process::id() as i32,
+        pipe_write: write_fd,
+    });
+    let shared_ref: &Shared<B> = &shared;
+
+    // SAFETY: the child branch only runs the raw-syscall handshake and body.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: this is the forked child.
+        unsafe { handshake(shared_ref) }
+    }
+    drop(pipe_write);
+    Ok(Child {
+        pid,
+        alive: true,
+        shared,
+        _known: known,
+        pipe_read: File::from(pipe_read),
+        _not_send: PhantomData,
+    })
+}
+
+static ROOT: [u8; 2] = *b"/\0";
+
+/// # Safety
+/// Must run in the forked child.
+unsafe fn handshake<B: ChildBody>(shared: &Shared<B>) -> ! {
+    let context = &shared.context;
+    // SAFETY: every pointer below refers to live memory of the stated size.
+    unsafe {
+        call(
+            libc::SYS_prctl,
+            libc::PR_SET_PDEATHSIG as i64,
+            libc::SIGKILL as i64,
+            0,
+            0,
+        );
+        if call(libc::SYS_getppid, 0, 0, 0, 0) != shared.parent as i64 {
+            exit_group(1);
+        }
+
+        // An all-zero kernel `struct sigaction` is SIG_DFL.
+        let default_action = [0u64; 4];
+        call(
+            libc::SYS_rt_sigaction,
+            libc::SIGSYS as i64,
+            default_action.as_ptr() as i64,
+            0,
+            8,
+        );
+        let empty_mask = 0u64;
+        call(
+            libc::SYS_rt_sigprocmask,
+            libc::SIG_SETMASK as i64,
+            ptr::addr_of!(empty_mask) as i64,
+            0,
+            8,
+        );
+
+        call(libc::SYS_chdir, ROOT.as_ptr() as i64, 0, 0, 0);
+        call(libc::SYS_close, context.control_fd as i64, 0, 0, 0);
+        call(libc::SYS_close, context.target_fd as i64, 0, 0, 0);
+
+        #[cfg(test)]
+        shared.body.before_traceme();
+
+        let traced = call(libc::SYS_ptrace, PTRACE_TRACEME as i64, 0, 0, 0);
+        if traced < 0 {
+            call(
+                libc::SYS_write,
+                shared.pipe_write as i64,
+                ptr::addr_of!(traced) as i64,
+                8,
+                0,
+            );
+            exit_group(1);
+        }
+        call(libc::SYS_close, shared.pipe_write as i64, 0, 0, 0);
+
+        let pid = call(libc::SYS_getpid, 0, 0, 0, 0);
+        call(libc::SYS_tgkill, pid, pid, libc::SIGSTOP as i64, 0);
+    }
+    shared.body.run(context)
+}
+
+impl<B> Child<B> {
+    pub(crate) fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    pub(crate) fn context(&self) -> &ChildContext {
+        &self.shared.context
+    }
+
+    pub(crate) fn wait(&mut self, deadline: Instant) -> io::Result<WaitStatus> {
+        match wait_until(self.pid, deadline) {
+            Ok(status) => {
+                if !matches!(status, WaitStatus::Stopped(_)) {
+                    self.alive = false;
+                }
+                Ok(status)
+            }
+            Err(err) => {
+                if err.raw_os_error() == Some(libc::ECHILD) {
+                    self.alive = false;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// The errno the child reported when `PTRACE_TRACEME` failed.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn handshake_errno(&mut self) -> Option<i32> {
+        let mut bytes = [0; 8];
+        io::Read::read_exact(&mut self.pipe_read, &mut bytes).ok()?;
+        Some(-(i64::from_ne_bytes(bytes) as i32))
+    }
+
+    pub(crate) fn kill(&mut self) {
+        if self.alive {
+            let _ = kill_and_reap(self.pid);
+            self.alive = false;
+        }
+    }
+}
+
+impl<B> Drop for Child<B> {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mem::{self, Path};
+    use crate::procfs;
+    use crate::sys::neutral::*;
+    use crate::sys::uapi::*;
+    use std::time::Duration;
+
+    const PATTERN: [u8; 32] = [0xff; 32];
+
+    struct Once;
+    // SAFETY: only raw syscalls.
+    unsafe impl ChildBody for Once {
+        fn run(&self, _: &ChildContext) -> ! {
+            // SAFETY: getpid takes no arguments.
+            unsafe { call(libc::SYS_getpid, 0, 0, 0, 0) };
+            exit_group(0)
+        }
+    }
+
+    struct Forever;
+    // SAFETY: only raw syscalls.
+    unsafe impl ChildBody for Forever {
+        fn run(&self, _: &ChildContext) -> ! {
+            hang()
+        }
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+
+    fn stopped<B: ChildBody>(body: B) -> Child<B> {
+        let mut child = spawn(PATTERN, body).unwrap();
+        assert_eq!(child.wait(soon()).unwrap(), WaitStatus::Stopped(SIGSTOP));
+        set_options(child.pid(), PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL).unwrap();
+        child
+    }
+
+    #[test]
+    fn handshake_options_siginfo_and_resume() {
+        let mut child = stopped(Once);
+        assert_eq!(siginfo(child.pid()).unwrap().signo, SIGSTOP);
+        let mut stops = 0;
+        loop {
+            resume_syscall(child.pid(), 0).unwrap();
+            match child.wait(soon()).unwrap() {
+                WaitStatus::Stopped(signal) => {
+                    assert_eq!(signal, SYSCALL_STOP);
+                    stops += 1;
+                    assert!(stops < 10);
+                }
+                other => {
+                    assert_eq!(other, WaitStatus::Exited(0));
+                    break;
+                }
+            }
+        }
+        assert!(stops >= 2);
+    }
+
+    #[test]
+    fn memory_reads_and_writes() {
+        let child = stopped(Once);
+        let pid = child.pid();
+        let buffers = &child.context().buffers;
+        for path in [Path::ProcessVm, Path::Ptrace] {
+            let mut out = [0; 32];
+            assert_eq!(
+                mem::read(path, pid, buffers.read_addr(), &mut out).unwrap(),
+                32
+            );
+            assert_eq!(out, PATTERN);
+        }
+        assert_eq!(peek_word(pid, buffers.read_addr()).unwrap(), u64::MAX);
+
+        for (path, addr, value) in [
+            (
+                Path::ProcessVm,
+                buffers.write0_addr(),
+                0x1122_3344_5566_7788u64,
+            ),
+            (
+                Path::Ptrace,
+                buffers.write1_addr(),
+                0x0102_0304_0506_0708u64,
+            ),
+        ] {
+            assert_eq!(
+                mem::write(path, pid, addr, &value.to_ne_bytes()).unwrap(),
+                8
+            );
+            let mut back = [0; 8];
+            mem::read(path, pid, addr, &mut back).unwrap();
+            assert_eq!(u64::from_ne_bytes(back), value);
+        }
+        assert_eq!(buffers.load_write0(), 0);
+        assert_eq!(buffers.load_write1(), 0);
+    }
+
+    #[test]
+    fn procfs_of_child() {
+        let child = stopped(Once);
+        let context = child.context();
+        assert_eq!(procfs::cwd(child.pid()).unwrap(), std::path::Path::new("/"));
+        assert_eq!(
+            procfs::fd_path(child.pid(), context.known_fd).unwrap(),
+            std::path::Path::new("/dev/null")
+        );
+        assert!(procfs::fd_path(child.pid(), context.control_fd).is_err());
+    }
+
+    #[test]
+    fn bounded_wait_times_out() {
+        let mut child = stopped(Forever);
+        // Run into the blocking call: resume past any leading stops.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let start = Instant::now();
+        loop {
+            resume_syscall(child.pid(), 0).unwrap();
+            match child.wait(deadline) {
+                Ok(status) => assert_eq!(status, WaitStatus::Stopped(SYSCALL_STOP)),
+                Err(err) => {
+                    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+                    break;
+                }
+            }
+        }
+        assert!(start.elapsed() >= Duration::from_millis(150));
+    }
+
+    #[test]
+    fn kill_and_drop_reap_the_child() {
+        let mut child = stopped(Once);
+        let pid = child.pid();
+        child.kill();
+        assert!(child_is_gone(pid));
+
+        let child = stopped(Once);
+        let pid = child.pid();
+        drop(child);
+        assert!(child_is_gone(pid));
+    }
+
+    #[test]
+    fn host_facts() {
+        assert!(!kernel_release().unwrap().is_empty());
+        let size = page_size().unwrap();
+        assert!(size >= 4096 && size.is_power_of_two());
+    }
+}
