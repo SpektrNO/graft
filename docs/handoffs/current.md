@@ -7,7 +7,7 @@
 
 The parent issue currently points Spec at `README.md`. The `ptrace-path-slice` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Static absolute-path translation and per-TID scratch slots, no threads". The implementable contract is this handoff, plus the design sources named below. `PtraceBackend::exec` is still a stub. `scratch`, `tracer`, `syscalls`, `seccomp`, and `elf` are empty modules. `vfs_policy` implements extract-time containment only. `--backend native` is rejected.
 
-Proposed decisions are in **Proposed decisions**. Choices that still need the user's confirmation are in **Open decisions**. Implementation waits until those choices are accepted or replaced.
+The user accepted option A for open decisions 1–6 on 2026-12-28. Those choices are locked below. No open decisions remain.
 
 ## GitHub tracking
 
@@ -100,7 +100,7 @@ These are given and are not open:
 7. Phase 2 exit item 2: a static aarch64 binary opens a file inside the rootfs and cannot open `/system/bin/sh` by an absolute guest path that does not exist in the rootfs (Section 5.6).
 8. Unsafe ptrace code lives only in `backend-ptrace/src/sys/`. `oci-core` stays free of ptrace (Decision 5, Section 3).
 9. The native backend is a compatibility shim. Graft is one binary. Do not describe Graft as a security sandbox (Section 1).
-10. Hard-link emulation is required of the native backend, and the plan left the on-disk details to the `ptrace-vfs` and `ptrace-path-slice` specs (Open decision 4). This spec proposes deferring those details; see **Open decisions**.
+10. Hard-link emulation is required of the native backend, and the plan left the on-disk details to the `ptrace-vfs` and `ptrace-path-slice` specs (Open decision 4). Decision 2 locks deferral of those details to `ptrace-vfs`.
 
 ## Established behavior
 
@@ -112,20 +112,21 @@ These are given and are not open:
 6. Device tests live in `crates/cli/tests/device_*.rs`, are ignored by default, and refuse to run on a non-aarch64 host.
 7. Earlier features passed `verify` on host tests and recorded phone checks as manual when a phone run was required.
 
-## Proposed decisions
+## Locked decisions
 
-Recommended defaults. Implementation treats them as the contract unless the user replaces them.
+The user accepted D1–D6 as option A on 2026-12-28. Implement them as written. P2, P6, P9, P11–P15 remain as specified with the original proposal.
 
-- **P1. Invocation.** `PtraceBackend::exec` implements this slice. `graft run --backend native` stays rejected until `cli-backend-select`. The device test calls the backend with a constructed `RuntimeSpec`.
+- **D1. Invocation (was open decision 1, option A).** `PtraceBackend::exec` implements this slice. `graft run --backend native` stays rejected until `cli-backend-select`. The device test calls the backend with a constructed `RuntimeSpec`.
+- **D2. Hard-link emulation (was open decision 2, option A).** Hard-link emulation stays with `ptrace-vfs`. This slice does not invent an on-disk link format.
+- **D3. `chdir` (was open decision 3, option A).** Translate `chdir` and, on success, update the tracked guest cwd. Defer `getcwd` and `fchdir` to `ptrace-vfs`. The guest starts at `RuntimeSpec.cwd`, which must be an absolute guest path. The child `chdir`s to the translated host cwd before the first guest `execve`.
+- **D4. Guest `SIGSYS` (was open decision 4, option A).** This slice swallows only a `SIGSYS` caused by its own `-1` cancel. A guest `SIGSYS` from a trapped syscall is left for `ptrace-sigsys`. The device-test guest uses only syscalls this phone allows, plus `openat` and `newfstatat`.
+- **D5. Scratch injection (was open decision 5, option A).** At the first syscall stop after a successful exec, rewrite that syscall into `mmap` (222), run it, record the address, restore the original registers and `syscallno`, and replay the original syscall. Do not point `pc` at a separate `svc`. Stack scratch is not used unless injection fails on a later device.
+- **D6. Non-`AT_FDCWD` relative paths (was open decision 6, option A).** `openat` or `newfstatat` with a dirfd other than `AT_FDCWD` and a relative path is cancelled with `-ENOSYS`. Absolute paths ignore dirfd, matching the kernel.
+
 - **P2. Guests.** The initial image must be a statically linked aarch64 ELF (`ET_EXEC` or static `ET_DYN` with no `PT_INTERP`). A shebang, a dynamic interpreter, or a non-aarch64 file makes `exec` return an error before the guest runs. Shebang and `PT_INTERP` stay with `ptrace-loader-exec`.
-- **P3. Syscalls rewritten.** `openat` and `newfstatat` for absolute paths and for `AT_FDCWD`. `chdir` is translated and, on success, updates the tracked guest cwd. Other path-taking calls stay for later features.
-- **P4. Relative dirfds.** `openat` or `newfstatat` with a dirfd other than `AT_FDCWD` and a relative path is cancelled with `-ENOSYS`. Absolute paths ignore dirfd, matching the kernel.
-- **P5. Cwd.** The guest starts at `RuntimeSpec.cwd`, which must be an absolute guest path. `getcwd` and `fchdir` stay with `ptrace-vfs`. The child `chdir`s to the translated host cwd before the first guest `execve`.
+- **P3. Syscalls rewritten.** `openat` and `newfstatat` for absolute paths and for `AT_FDCWD`. Other path-taking calls stay for later features. `chdir` is covered by D3.
 - **P6. Resolver.** Runtime resolution lives in `oci-core` and follows Section 5.2, including symlink walk, `ELOOP` after 40 follows, and longest-prefix binds from `RuntimeSpec.binds`. Missing final components are allowed when the syscall may create or when the kernel itself should report `ENOENT`; the resolver returns the host path the kernel should see, or a guest errno.
-- **P7. Hard links.** Hard-link emulation stays with `ptrace-vfs`. This slice does not invent an on-disk link format.
-- **P8. Scratch injection.** At the first syscall stop after a successful exec, rewrite that syscall into `mmap` (222), run it, record the address, restore the original registers and `syscallno`, and replay the original syscall. Do not point `pc` at a separate `svc`. Stack scratch is not used unless injection fails on a later device.
 - **P9. One address space.** One TID. `PTRACE_O_TRACEEXEC` is set so a successful exec is visible. `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK` stay off. An unexpected extra process or thread ends `exec` with an error and kills the children.
-- **P10. SIGSYS.** This slice swallows only a `SIGSYS` caused by its own `-1` cancel. A guest `SIGSYS` from a trapped syscall is left for `ptrace-sigsys`. The device-test guest uses only syscalls this phone allows, plus `openat` and `newfstatat`.
 - **P11. Identity and metadata.** `fake_root` and `meta_db` have no effect in this slice. Stat results are the kernel's results for the translated host path.
 - **P12. `openat2`.** Cancel with `-ENOSYS`. Do not flatten it to `openat` in this slice.
 - **P13. Crate graph.** `backend-ptrace` depends on `oci-core` for the resolver. `runtime-api` types stay unchanged, so task #59 is a no-op.
@@ -137,7 +138,7 @@ Recommended defaults. Implementation treats them as the contract unless the user
 | Field | Value |
 |-------|-------|
 | Trigger | A caller invokes `PtraceBackend::exec` with a `RuntimeSpec` whose entrypoint is a static aarch64 guest. |
-| Inputs | `rootfs`, `entrypoint_argv`, `env`, `cwd`, and `binds`. No `proot`. `graft run` does not select this backend yet (P1, P14). |
+| Inputs | `rootfs`, `entrypoint_argv`, `env`, `cwd`, and `binds`. No `proot`. `graft run` does not select this backend yet (D1, P14). |
 | Outputs | The guest's exit status, or an error string. Guest stdio is inherited. |
 | Acceptance | See **Acceptance criteria**. Host tests and an aarch64 type-check are required for `verify`. The phone run is manual (P15). |
 
@@ -166,7 +167,7 @@ The guest program is `entrypoint_argv[0]`, resolved as an absolute guest path (a
 2. Fork. The child calls `PTRACE_TRACEME`, raises `SIGSTOP`, then waits to be resumed. Reuse the probe handshake where it still applies: `PR_SET_PDEATHSIG`, `SIGSYS` reset, `setsid`.
 3. Parent sets `PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL | PTRACE_O_TRACEEXEC`.
 4. Child `chdir`s to the translated host cwd, builds argv and env from the spec, and `execve`s the translated host program. `LD_PRELOAD`, `LD_LIBRARY_PATH`, and Termux hook libraries are not added; the spec env is the guest env.
-5. On `PTRACE_EVENT_EXEC`, drop any scratch mapping from the pre-exec image. The first syscall stop of the new address space injects scratch (P8), then the original syscall is handled.
+5. On `PTRACE_EVENT_EXEC`, drop any scratch mapping from the pre-exec image. The first syscall stop of the new address space injects scratch (D5), then the original syscall is handled.
 6. Resume with `PTRACE_SYSCALL` until the guest exits.
 
 The parent waits with `waitpid(..., __WALL)`. Syscall stops use `TRACESYSGOOD`. Prefer `PTRACE_GET_SYSCALL_INFO` to tell entry from exit; fall back to the probe classifier when that request fails.
@@ -221,13 +222,13 @@ Numbers on aarch64: `openat` 56, `newfstatat` 79, `chdir` 49, `mmap` 222, `opena
 
 **Cancel path.** Write `-1` through `NT_ARM_SYSTEM_CALL`, write the errno to `x0`, resume. If the next stop after the exit is `SIGSYS` with `si_code == SYS_SECCOMP` and `si_syscall == -1`, swallow it and write the intended `x0` again (recorded phone: cancel `SIGSYS` was raised).
 
-**Guest `SIGSYS`.** If a guest syscall is trapped, this slice does not repair it (P10). The device-test guest must not issue trapped calls.
+**Guest `SIGSYS`.** If a guest syscall is trapped, this slice does not repair it (D4). The device-test guest must not issue trapped calls.
 
 ### Scratch
 
 - One mapping, one slot, 8192 bytes, for the single TID (Decision 2, P9).
 - The host path written to the slot is at most `PATH_MAX` bytes plus NUL, which fits in 8 KiB.
-- Injection uses the guest's own syscall stop: save registers, set `x8` and `NT_ARM_SYSTEM_CALL` to 222, `x0 = 0`, `x1 = 8192`, `x2 = PROT_READ|PROT_WRITE` (3), `x3 = MAP_PRIVATE|MAP_ANONYMOUS` (0x22), `x4 = -1`, `x5 = 0`, resume, read the mapping address from `x0` at exit, restore the saved registers, and replay the original syscall (P8).
+- Injection uses the guest's own syscall stop: save registers, set `x8` and `NT_ARM_SYSTEM_CALL` to 222, `x0 = 0`, `x1 = 8192`, `x2 = PROT_READ|PROT_WRITE` (3), `x3 = MAP_PRIVATE|MAP_ANONYMOUS` (0x22), `x4 = -1`, `x5 = 0`, resume, read the mapping address from `x0` at exit, restore the saved registers, and replay the original syscall (D5).
 - A failed `mmap` (negative `x0`) makes `exec` return an error and kill the guest.
 - The slot is never the guest stack. `sp` is not changed.
 - On aarch64 the tracer clears the top byte of guest addresses, as the probe does for bionic heap tags.
@@ -444,14 +445,7 @@ Current state (do not pretend stubs work):
 
 ## Open decisions
 
-These need the user's choice before implementation. The recommendation is the proposed decision above.
-
-1. **Invocation (P1 / P14).** Options: (A) backend `exec` plus a device test, CLI still rejects native; (B) also enable `graft run --backend native` for this slice; (C) keep `exec` a stub and prove the slice only through an internal test API. Recommendation: A. `cli-backend-select` is a later backlog row.
-2. **Hard-link emulation (P7).** Options: (A) defer to `ptrace-vfs`; (B) choose the on-disk format and implement `linkat` now. Recommendation: A. This slice only opens, stats, and changes directory.
-3. **`chdir` in this slice (P3 / P5).** Options: (A) translate `chdir` and track cwd, defer `getcwd`; (B) initial cwd only, leave `chdir` untranslated; (C) also implement `getcwd` and `fchdir`. Recommendation: A. An untranslated `chdir` would move the guest onto a host path.
-4. **Guest `SIGSYS` (P10).** Options: (A) repair only cancel `SIGSYS`, and use a device guest that avoids trapped calls; (B) add unknown-trap → `-ENOSYS` now; (C) implement the full `ptrace-sigsys` table now. Recommendation: A. The next backlog row is the repair table.
-5. **Scratch injection method (P8).** Options: (A) rewrite the current syscall into `mmap` and replay; (B) point `pc` at a tracer-controlled `svc`; (C) adopt stack scratch first. Recommendation: A. The phone has not yet proven injection; if the first device run fails, stop and reopen this choice.
-6. **Non-`AT_FDCWD` relative paths (P4).** Options: (A) `-ENOSYS`; (B) `-EBADF`; (C) implement dirfd resolution now. Recommendation: A, until `ptrace-vfs`.
+None. The user accepted D1–D6 as option A on 2026-12-28.
 
 ---
 
@@ -484,4 +478,4 @@ These need the user's choice before implementation. The recommendation is the pr
 - Scratch is a remote anonymous mapping with one 8 KiB slot, injected by turning the first post-exec syscall into `mmap` and replaying the original call.
 - A guest path that is absent from the rootfs must not open the host file of the same name, including `/system/bin/sh`.
 - `--backend native` stays rejected. The phone proof is an ignored device test that calls the backend directly.
-- Phone gates are met: `device_run` passed, and the recorded probe is Android 17, 4 KB pages, cancel `SIGSYS` raised, order `entry,exit,sigsys`. Open decisions 1–6 need confirmation before implementation.
+- Phone gates are met: `device_run` passed, and the recorded probe is Android 17, 4 KB pages, cancel `SIGSYS` raised, order `entry,exit,sigsys`. D1–D6 are locked as option A.
