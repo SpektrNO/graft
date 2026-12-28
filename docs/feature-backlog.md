@@ -54,6 +54,9 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 |----|---------|--------|------|
 | `cli-backend-select` | `--backend proot\|native` selects the runtime implementation | ⬜ | `README.md` |
 | `cli-selftest` | Host and device selftest covering extract, path policy, and probe results | ⬜ | `README.md` |
+| `cli-detach` | Start a container in the background, write its PID and log under the store, and return; commands to list running containers, show their logs, and stop them; remove stale records after a crash or killed Termux session | ⬜ | `README.md` |
+
+**`cli-detach` limits:** Android may stop background processes. Detached mode is not a daemon that survives Termux being killed unless the user arranges that separately.
 
 ## D. Ops and device validation
 
@@ -71,6 +74,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | **P1** | `oci-registry-pull` → `oci-layer-extract` → `oci-runtime-spec` → `proot-backend` → `cli-run` | Phase 1 exit on Termux `proot` |
 | **P2a** | `ptrace-device-probe` → `ptrace-path-slice` → `ptrace-sigsys` | Device and seccomp failures before a large VFS |
 | **P2b** | `ptrace-loader-exec` → `ptrace-vfs` → `ptrace-fake-root` → `ptrace-threads` → `ptrace-unix-sockets` | Native backend after the probe slice |
+| **CLI** | `cli-detach` after P1 | Background containers on the existing `cli-run` path |
 | **Ops** | `ops-android-build` with P1; `ops-device-matrix` with `ptrace-device-probe` | Phone builds and recorded probe output |
 
 **Next to implement:** `ptrace-device-probe`, after the Phase 1 exit passes on a device.
