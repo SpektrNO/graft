@@ -17,7 +17,7 @@ use std::sync::Mutex;
 
 use runtime_api::{RuntimeBackend, RuntimeSpec};
 
-pub use capture::{OutputStream, ShutdownSignals, StopHandle};
+pub use capture::{DetachedRun, OutputStream, ShutdownSignals, StopHandle, SupervisorSignals};
 
 /// Signal dispositions are process-wide, so only one `exec` runs at a time.
 static EXEC_LOCK: Mutex<()> = Mutex::new(());
@@ -115,6 +115,49 @@ impl ProotBackend {
             let stderr = child.stderr.take().expect("stderr is piped");
             capture::drain_while(stdout, stderr, &output, || {
                 signals::wait_captured(&mut child, stop)
+            })
+            .map_err(|e| format!("cannot wait for proot: {e}"))?
+        };
+        exit_code(status)
+    }
+
+    /// Run `spec` for a detached supervisor.
+    ///
+    /// `proot` gets empty stdin, one pipe shared by stdout and stderr, and its
+    /// own process group. It is killed if the calling thread dies, so callers
+    /// must spawn and wait on the same long-lived thread. Each signal counted
+    /// by `run.signals` is a stop request. A signal received before the start
+    /// prevents the spawn and returns `128 + SIGTERM`.
+    pub fn exec_detached(&self, spec: &RuntimeSpec, run: &DetachedRun<'_>) -> Result<i32, String> {
+        let (program, mut process) = self.command(spec)?;
+        let pipe_error = |e: std::io::Error| format!("cannot create output pipe: {e}");
+        let (reader, writer) = std::io::pipe().map_err(pipe_error)?;
+        let error_writer = writer.try_clone().map_err(pipe_error)?;
+        process
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .stderr(error_writer)
+            .process_group(0);
+        sys::kill_with_parent(&mut process);
+
+        let status = {
+            let _lock = EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if run.signals.requests() > 0 {
+                return Ok(128 + libc::SIGTERM);
+            }
+            let mut child = process
+                .spawn()
+                .map_err(|e| format!("cannot spawn proot {}: {e}", program.display()))?;
+            // The command still holds the write ends, which would keep the pipe open.
+            drop(process);
+            if let Err(err) = (run.spawned)(child.id()) {
+                sys::kill_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+            capture::drain_one_while(reader, run.output, || {
+                signals::wait_detached(&mut child, run.signals, run.grace)
             })
             .map_err(|e| format!("cannot wait for proot: {e}"))?
         };

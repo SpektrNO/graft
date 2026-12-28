@@ -272,3 +272,83 @@ fn check_host_reports_missing_proot_and_bad_settings() {
     let err = backend.check_host().unwrap_err();
     assert!(err.contains("GRAFT_PROOT_NO_SECCOMP"), "{err}");
 }
+
+#[test]
+fn detached_run_combines_output_and_reports_the_spawn() {
+    use std::cell::Cell;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use backend_proot::{DetachedRun, SupervisorSignals};
+    use common::quote;
+
+    let _lock = script_lock();
+    let f = Fixture::new();
+    let backend = f.fake_proot(&format!(
+        "echo $$ > {}\n\
+         if read line; then echo stdin-open; else echo stdin-empty; fi\n\
+         echo out\n\
+         echo err >&2\n\
+         echo out-again\n\
+         exit 7",
+        quote(&f.path("pid"))
+    ));
+    let signals = SupervisorSignals::install().unwrap();
+    let seen = Mutex::new(Vec::new());
+    let pid = Cell::new(0);
+    let result = backend.exec_detached(
+        &f.spec,
+        &DetachedRun {
+            output: &|bytes| seen.lock().unwrap().extend_from_slice(bytes),
+            signals: &signals,
+            spawned: &|id| {
+                pid.set(id);
+                Ok(())
+            },
+            grace: Duration::from_secs(10),
+        },
+    );
+    assert_eq!(result, Ok(7));
+    assert_eq!(
+        String::from_utf8(seen.into_inner().unwrap()).unwrap(),
+        "stdin-empty\nout\nerr\nout-again\n"
+    );
+    assert_eq!(
+        fs::read_to_string(f.path("pid")).unwrap().trim(),
+        pid.get().to_string()
+    );
+
+    let result = backend.exec_detached(
+        &f.spec,
+        &DetachedRun {
+            output: &|_| {},
+            signals: &signals,
+            spawned: &|id| {
+                pid.set(id);
+                Err("cannot record".into())
+            },
+            grace: Duration::from_secs(10),
+        },
+    );
+    assert_eq!(result, Err("cannot record".into()));
+    assert!(!Path::new(&format!("/proc/{}", pid.get())).exists());
+
+    fs::write(f.path("proot"), "#!/nonexistent/interpreter\n").unwrap();
+    pid.set(0);
+    let err = backend
+        .exec_detached(
+            &f.spec,
+            &DetachedRun {
+                output: &|_| {},
+                signals: &signals,
+                spawned: &|id| {
+                    pid.set(id);
+                    Ok(())
+                },
+                grace: Duration::from_secs(10),
+            },
+        )
+        .unwrap_err();
+    assert!(err.contains("cannot spawn proot"), "{err}");
+    assert_eq!(pid.get(), 0);
+}

@@ -3,6 +3,8 @@
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::time::Duration;
@@ -11,6 +13,7 @@ use crate::signals::{should_forward, FORWARDED};
 
 static PENDING: AtomicU32 = AtomicU32::new(0);
 static SHUTDOWN: AtomicI32 = AtomicI32::new(0);
+static STOP_REQUESTS: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn record(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     // SAFETY: with SA_SIGINFO the kernel passes a valid siginfo_t.
@@ -23,6 +26,14 @@ extern "C" fn record(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut li
 extern "C" fn record_shutdown(signal: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
     let _ = SHUTDOWN.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
 }
+
+extern "C" fn count_stop(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    let _ = STOP_REQUESTS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+        Some(n.saturating_add(1))
+    });
+}
+
+extern "C" fn discard(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {}
 
 /// Installed handlers. Dropping the guard restores the previous dispositions.
 pub(crate) struct SignalGuard {
@@ -40,10 +51,31 @@ impl SignalGuard {
         Self::install_for(signals, record_shutdown as *const () as libc::sighandler_t)
     }
 
+    /// Count `stop` signals and discard `ignored` ones, replacing even `SIG_IGN`.
+    pub(crate) fn install_supervisor(stop: &[i32], ignored: &[i32]) -> io::Result<Self> {
+        STOP_REQUESTS.store(0, Ordering::SeqCst);
+        let mut guard = Self {
+            saved: Vec::with_capacity(stop.len() + ignored.len()),
+        };
+        guard.add(stop, count_stop as *const () as libc::sighandler_t, true)?;
+        guard.add(ignored, discard as *const () as libc::sighandler_t, true)?;
+        Ok(guard)
+    }
+
     fn install_for(signals: &[i32], handler: libc::sighandler_t) -> io::Result<Self> {
         let mut guard = Self {
             saved: Vec::with_capacity(signals.len()),
         };
+        guard.add(signals, handler, false)?;
+        Ok(guard)
+    }
+
+    fn add(
+        &mut self,
+        signals: &[i32],
+        handler: libc::sighandler_t,
+        replace_ignored: bool,
+    ) -> io::Result<()> {
         for &signal in signals {
             // SAFETY: an all-zero sigaction is a valid value to be filled in.
             let mut previous: libc::sigaction = unsafe { mem::zeroed() };
@@ -51,7 +83,7 @@ impl SignalGuard {
             if unsafe { libc::sigaction(signal, ptr::null(), &mut previous) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            if previous.sa_sigaction == libc::SIG_IGN {
+            if previous.sa_sigaction == libc::SIG_IGN && !replace_ignored {
                 continue;
             }
 
@@ -67,9 +99,9 @@ impl SignalGuard {
             if result != 0 {
                 return Err(io::Error::last_os_error());
             }
-            guard.saved.push((signal, previous));
+            self.saved.push((signal, previous));
         }
-        Ok(guard)
+        Ok(())
     }
 }
 
@@ -95,6 +127,29 @@ pub(crate) fn shutdown_signal() -> Option<i32> {
     match SHUTDOWN.load(Ordering::SeqCst) {
         0 => None,
         signal => Some(signal),
+    }
+}
+
+pub(crate) fn stop_requests() -> u32 {
+    STOP_REQUESTS.load(Ordering::SeqCst)
+}
+
+/// Have the child of `command` receive `SIGKILL` when the thread that spawns
+/// it dies. The child fails to start if this process died before that was set.
+pub(crate) fn kill_with_parent(command: &mut Command) {
+    let parent = std::process::id() as libc::pid_t;
+    // SAFETY: the closure runs between fork and exec and calls only prctl and
+    // getppid, which are async-signal-safe. `from_raw_os_error` does not allocate.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
     }
 }
 
