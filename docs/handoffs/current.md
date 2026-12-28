@@ -15,7 +15,7 @@ The user accepted option A for open decisions 1–6 on 2026-12-28. Those choices
 |-------|-------|
 | Feature id | `ptrace-path-slice` |
 | Parent issue | #56 — https://github.com/SpektrNO/graft/issues/56 |
-| Open tasks | none closed from this run; GitHub writes failed (`Resource not accessible by integration`) |
+| Open tasks | `spec` (#57), `oci` (#58), `runtime` (#59), `backend` (#60), `cli` (#61), `verify` (#62), `docs` (#63) could not be closed from this run (`Resource not accessible by integration`) |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
