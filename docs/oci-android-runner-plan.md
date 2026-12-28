@@ -63,7 +63,8 @@ Kernel behavior that matters (arm64 `el0_svc_common`, stable since the regset wa
 - Do not synthesize `-ERESTARTSYS` / `-ERESTARTNOINTR` / `-ERESTART_RESTARTBLOCK` (`-512` …) as a fake return. Those values are kernel-internal restart codes. If a real syscall exits with one of them, leave registers alone so the kernel can restart. Clobbering `x0` or `pc` at that exit stop breaks `SA_RESTART`.
 - `PTRACE_GET_SYSCALL_INFO` (Linux 5.3) is the clean way to tell entry from exit. It is missing on kernel 4.19, which still exists on some Android 12 upgrades. Implement a register fallback: `PTRACE_O_TRACESYSGOOD` plus a per-TID “expecting exit” bit. Use `GET_SYSCALL_INFO` when the probe succeeds.
 - `PTRACE_SYSEMU` on arm64 is also 5.3+. Do not require it.
-- seccomp and ptrace order flipped in Linux 4.8. Android app policy uses `SECCOMP_RET_TRAP`, which becomes `SIGSYS`, not a syscall-entry stop. Blocked calls never arrive as a normal entry stop. The tracer must handle `SIGSYS` (`si_code == SYS_SECCOMP`) as a first-class event: read `si_syscall`, emulate or return `-ENOSYS`, suppress the signal, set `x0`. An in-process `SIGSYS` handler cannot save glibc, because glibc issues `set_robust_list` and `rseq` with signals blocked. The ptrace stop still happens.
+- seccomp and ptrace order flipped in Linux 4.8. On Linux 4.8 and later, the ptrace syscall-entry stop happens before seccomp. Android app policy uses `SECCOMP_RET_TRAP`, which becomes `SIGSYS`. Under `PTRACE_SYSCALL`, a blocked call therefore produces an entry stop and then `SIGSYS`. The tracer must handle `SIGSYS` (`si_code == SYS_SECCOMP`) as a first-class event: read `si_syscall`, emulate or return `-ENOSYS`, suppress the signal, set `x0`. An in-process `SIGSYS` handler cannot save glibc, because glibc issues `set_robust_list` and `rseq` with signals blocked. The ptrace stop still happens.
+- Cancelling a syscall by setting its number to `-1` can itself raise `SIGSYS`, because seccomp runs after the entry stop and `-1` is not on Android’s allowlist. The tracer must swallow that signal. `SECCOMP_RET_TRAP` also rolls back `x0`, so the tracer must restore the intended result after swallowing it. The device probe must confirm both the entry-stop-then-`SIGSYS` order and whether a `-1` cancel raises `SIGSYS`.
 
 Order at a cancel:
 
@@ -72,6 +73,7 @@ Order at a cancel:
 3. Set `regs[0]` to the `i64` result (`0` or `-errno`).
 4. `SETREGSET NT_PRSTATUS`.
 5. `PTRACE_SYSCALL`.
+6. If the cancel raises `SIGSYS`, swallow the signal and write the intended result to `x0` again.
 
 Reading the syscall number at entry: prefer `GET_SYSCALL_INFO`, else `x8` from `NT_PRSTATUS` (it matches `syscallno` at entry if nothing has rewritten it yet). To *change* the number to a different real syscall, write `NT_ARM_SYSTEM_CALL` with the new number; writing `x8` alone is not sufficient.
 
@@ -85,7 +87,7 @@ Why a pure virtual table is the wrong default:
 
 - `SCM_RIGHTS` installs an fd in the receiver with no `open` syscall in that process. A table updated only on syscalls misses it.
 - `pidfd_getfd` does the same. Stub it with `ENOSYS` in v2 so the miss cannot happen; still treat procfs as authoritative.
-- `close_range` closes a span in one call. Emitting one virtual close per fd is extra state; `close_range` is also blocked on some Android 12 policies and arrives as `SIGSYS`.
+- `close_range` closes a span in one call. Emitting one virtual close per fd is extra state; `close_range` is also blocked on some Android 12 policies and raises `SIGSYS` after its entry stop.
 - `dup`, `dup3`, `fcntl(F_DUPFD*)` and `O_CLOEXEC` are easy to get subtly wrong. The kernel already tracks them.
 
 What procfs does not give:
@@ -133,11 +135,11 @@ Section 2c of the preliminary plan is a starting set, not a sufficient one. The 
 
 **Must translate or emulate (path or identity):**
 
-- `openat`, `openat2` (if it reaches the tracer; on many Android releases it is `SIGSYS` — emulate or `ENOSYS`)
+- `openat`, `openat2` (on many Android releases it raises `SIGSYS` after the entry stop — emulate or `ENOSYS`)
 - `newfstatat`, `statx`, `fstat`, `statfs`, `fstatfs`
 - `faccessat`, `faccessat2`
 - `readlinkat` (and detranslate the result when the target is a host path, especially `/proc/self/exe`, `/proc/self/cwd`, `/proc/self/fd/*`)
-- `mkdirat`, `unlinkat`, `renameat`, `renameat2`, `symlinkat`, `linkat`
+- `mkdirat`, `unlinkat`, `renameat`, `renameat2`, `symlinkat`, `linkat` (see hard-link emulation below)
 - `fchmodat`, `fchmodat2`, `fchmod`, `fchownat`, `fchown`, `utimensat`, `truncate`
 - `getcwd`, `chdir`, `fchdir`
 - `execve`, `execveat`
@@ -145,9 +147,18 @@ Section 2c of the preliminary plan is a starting set, not a sufficient one. The 
 - `getdents64` does not take a path, but `apk`/`dpkg` depend on the directory fd being the translated one
 - `bind`, `connect`, `sendto`, `sendmsg` for `AF_UNIX` pathnames; detranslate `getsockname`, `getpeername`, `accept`, `recvfrom`, `recvmsg`
 - `getuid`, `geteuid`, `getgid`, `getegid`, `getresuid`, `getresgid`, `getgroups`
-- `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setgroups`, `setfsuid`, `setfsgid` — these are on the Android app blocklist and arrive as `SIGSYS`. Update virtual creds and return 0. `setresuid` is allowed by the AOSP blocklist comment and may arrive as a normal syscall; handle both paths.
+- `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setgroups`, `setfsuid`, `setfsgid` — these are on the Android app blocklist and raise `SIGSYS` after the entry stop. Update virtual creds and return 0. `setresuid` is allowed by the AOSP blocklist comment and may run as a normal syscall; handle both paths.
 - `capget` / `capset`: report a fake full set for `capget` when `fake_root`; `capset` returns 0 in virtual state and does not change the real credentials
 - `mknodat`: record the node in the sidecar if the real call fails; do not require the device node to exist
+
+**Hard-link emulation:** The native backend must emulate hard links. Android refuses them for untrusted apps with `EACCES` or `EPERM`, Phase 1 relies on `proot --link2symlink`, and `dpkg` uses hard links. Translating the paths of `linkat` is not enough. To the guest, `linkat` must add another name for the same file: both names share content and inode, `stat` reports the linked file’s type and link count, and unlinking or renaming one name leaves the others intact. Path resolution must reach the shared file through any of its names. These calls need exit handling:
+
+- `linkat`: report the result of the emulated link.
+- `unlinkat`, `renameat`, `renameat2`: keep the emulated links and their count consistent when a name is removed, moved, or replaced.
+- `newfstatat`, `fstat`, `statx`: report the shared file’s type, inode, and link count.
+- `getdents64`: hide any emulation bookkeeping entries and report the shared file’s type.
+
+The exact emulation details, including the on-disk representation and how each call is handled, are a decision for the `ptrace-vfs` and `ptrace-path-slice` specs.
 
 **Must `ENOSYS` or `EPERM` so the guest falls back (never let Android `SIGSYS` kill the process):**
 
@@ -182,9 +193,9 @@ Phase 1 stays first and keeps the same exit criteria, with the extraction and DN
 
 Phase 2 order:
 
-1. **Device probe binary** (`selftest --probe`): `PTRACE_TRACEME`, `GETREGSET`, cancel one syscall with `NT_ARM_SYSTEM_CALL`, `process_vm_readv`, read `/proc/<child>/cwd`, `SIGSYS` from a blocked syscall (`set_robust_list` or `rseq`). Run on the phone before writing the VFS.
+1. **Device probe binary** (`selftest --probe`): `PTRACE_TRACEME`, `GETREGSET`, cancel one syscall with `NT_ARM_SYSTEM_CALL`, `process_vm_readv`, read `/proc/<child>/cwd`, `SIGSYS` from a blocked syscall (`set_robust_list` or `rseq`). The probe must confirm that the blocked call’s entry stop comes before `SIGSYS`, and whether cancelling with `-1` raises `SIGSYS`. Run on the phone before writing the VFS.
 2. **Static absolute-path slice:** one statically linked `aarch64` binary, `openat`/`newfstatat` of absolute paths only, `AT_FDCWD` relative paths against a tracked cwd, no threads. Prove rootfs translation and scratch slots.
-3. **`SIGSYS` bridge:** blocked syscalls return `-ENOSYS` or the virtual result. Without this, the next dynamic milestone dies on glibc and can die on newer musl.
+3. **`SIGSYS` bridge:** blocked syscalls return `-ENOSYS` or the virtual result, and a `SIGSYS` caused by a `-1` cancel is swallowed. Without this, the next dynamic milestone dies on glibc and can die on newer musl.
 4. **Loader exec:** shebang, then `PT_INTERP` rewrite to the guest loader with `--argv0`, then `/proc/self/exe` readlink. musl first, glibc second.
 5. **dirfd + procfs resolver, `chdir`/`getcwd`, `dup3`/`close_range`.**
 6. **Fake root, sidecar stat patch, `chown`/`mknod` emulation.**
@@ -192,7 +203,7 @@ Phase 2 order:
 8. **Unix sockets, `SCM_RIGHTS`, `openat2` emulation if a guest needs `RESOLVE_IN_ROOT`.**
 9. **Optional seccomp acceleration**, only after correctness, and only if `SECCOMP_RET_TRACE` stacks with Android’s filter on the device. Default remains off.
 
-Phase 2 exit criteria stay, with one addition: the probe binary’s results are recorded for each test device (Android version, kernel, page size, `NT_ARM_SYSTEM_CALL`, `GET_SYSCALL_INFO`, `process_vm_readv`, `/proc/<child>/fd`).
+Phase 2 exit criteria stay, with one addition: the probe binary’s results are recorded for each test device (Android version, kernel, page size, `NT_ARM_SYSTEM_CALL`, `GET_SYSCALL_INFO`, `process_vm_readv`, `/proc/<child>/fd`, entry-stop and `SIGSYS` order, `SIGSYS` on `-1` cancel).
 
 ---
 
@@ -298,7 +309,7 @@ Merge image `Entrypoint`, `Cmd`, `Env`, `WorkingDir` with `-e`, `-w`, `-v`, and 
 
 ### 4.4 proot backend
 
-Invoke Termux `proot` with `-0`, `-r`, `-w`, and one `-b` per bind. Pass a cleaned environment. If the device needs it, set `PROOT_NO_SECCOMP=1` rather than inventing a second tracer. Forward signals. Return the child status.
+Invoke Termux `proot` with `-0`, `-r`, `-w`, `--link2symlink` so guests can create hard links, and one `-b` per bind. Pass a cleaned environment. If the device needs it, set `PROOT_NO_SECCOMP=1` rather than inventing a second tracer. Forward signals. Return the child status.
 
 Phase 1 does not need to reimplement proot’s seccomp bridge. proot already turns Android `SIGSYS` into `ENOSYS` for many calls. If `apk` dies with `Bad system call`, the bug is the invocation or the Termux proot build, and Phase 1 stops until that is understood.
 
@@ -334,6 +345,8 @@ Finality matters and must be explicit in the resolver API:
 
 `..` must not climb above a bind root or guest `/`.
 
+Resolution must also account for emulated hard links (Decision 6). How the resolver recognizes and follows them is decided in the `ptrace-vfs` and `ptrace-path-slice` specs.
+
 ### 5.3 exec
 
 Kernel `execve` of a guest dynamic binary asks the kernel to open `PT_INTERP` in the **host** namespace. `/lib/ld-musl-aarch64.so.1` is not the host path. Rewrite:
@@ -360,6 +373,8 @@ When `fake_root` is set, credential getters return the virtual ids (initially 0)
 
 `seccomp.rs` owns a table from syscall number to action: `Enosys`, `VirtualCred`, `EmulateOpenat`, `Eperm`. On `SIGSYS`:
 
+- If the tracer cancelled this syscall with `-1`, swallow the signal and restore the intended result. Do not treat it as an unknown trapped syscall.
+
 - If the action needs a path, the faulting registers still hold the arguments; translate, then either re-issue a safe syscall (`faccessat` instead of `faccessat2`, `openat` instead of `openat2`) or perform the check in the tracer.
 - `openat2` with `RESOLVE_IN_ROOT` or `RESOLVE_BENEATH` must not be flattened carelessly. If emulation is incomplete, return `ENOSYS` and let libc use `openat`.
 - Suppress `SIGSYS`. Do not deliver it to the guest.
@@ -380,7 +395,7 @@ Unknown trapped syscalls become `ENOSYS`, and the number is logged once. A guest
 
 | Risk | What to do |
 | --- | --- |
-| Android `SIGSYS` kills glibc before any syscall-entry handler runs | `SIGSYS` repair is milestone 3, before Alpine is required to pass on the native backend. Phase 1 relies on proot’s existing repair. |
+| Android `SIGSYS` kills glibc, and a `-1` cancel can raise `SIGSYS` itself | `SIGSYS` repair is milestone 3, before Alpine is required to pass on the native backend. Phase 1 relies on proot’s existing repair. |
 | Syscall rewrite misses `openat2`, `io_uring`, `name_to_handle_at` | Default those to `ENOSYS`. Add emulation only when a named guest binary needs the call. |
 | Loader rewrite breaks `argv[0]`, `AT_EXECFN`, `/proc/self/exe` | musl BusyBox test before glibc. Keep proot as the reference for the same rootfs. |
 | Scratch below `sp` corrupted by a signal | Per-TID mmap slots. Stack scratch only as a probed fallback. |
@@ -409,3 +424,4 @@ Unknown trapped syscalls become `ENOSYS`, and the number is logged once. A guest
 1. **Play Store Termux.** Recommendation: unsupported in v1. Supporting it means every guest `execve` goes through `/system/bin/linker64`, which changes `PT_INTERP` handling and `/proc/self/exe`. Revisit only if Play builds are a stated requirement.
 2. **Userspace ELF mapper.** Recommendation: do not schedule it. Add it only if the 16 KB probe shows stock `linux/arm64` images fail `execve` with `ENOEXEC` while the interpreter is present. If that probe fails, the mapper becomes mandatory for Phase 2 on those devices, and proot remains the backend that already maps guest ELFs itself.
 3. **Fallback DNS resolver** when Termux has no `resolv.conf` and `getprop` is empty. Recommendation: `1.1.1.1` and `8.8.8.8`, documented, overridable with a config key. This is a product choice, not a technical constraint.
+4. **Hard-link emulation details.** The native backend must emulate hard links (Decision 6). The on-disk representation and the per-call handling are left to the `ptrace-vfs` and `ptrace-path-slice` specs.
