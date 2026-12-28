@@ -12,7 +12,7 @@
 - **Start and Pull again.** Start runs the image's `Entrypoint` and `Cmd` and reuses a stored image, like `graft run`. Pull again does the same with `--pull`. Pull again is disabled while a run is active.
 - **Worker thread.** The `graft run` sequence runs on a worker thread in the same process. `run.rs` sends its `graft:` messages to a callback that defaults to stderr.
 - **Captured execution.** `ProotBackend::exec_captured` gives `proot` an empty stdin, pipes for stdout and stderr, and its own process group. `RuntimeBackend` and `RuntimeSpec` are unchanged. The captured path in `run.rs` drops the host `TERM` and the `/dev/pts/<n>` bind.
-- **Stopping.** The first `StopHandle::stop` queues `SIGTERM` for the guest through the existing forwarding loop. After 10 seconds, or on a second stop, Graft kills `proot`'s process group. Captured execution does not install the forwarding signal handlers, so the screen keeps ownership of `SIGHUP`, `SIGINT`, and `SIGTERM`. `ShutdownSignals` records those signals; the screen then stops the guest, removes the container, and exits with `128 + signal`. Terminal input is read on a separate thread, because `crossterm` 0.28 can spin forever after the terminal hangs up.
+- **Stopping.** The first `StopHandle::stop` queues `SIGTERM` for the guest through the existing forwarding loop. After 10 seconds, or on a second stop, Graft kills `proot`'s process group. Captured execution does not install the forwarding signal handlers, so the screen keeps ownership of `SIGHUP`, `SIGINT`, and `SIGTERM`. `ShutdownSignals` records those signals; the screen then stops the guest, removes the container, and exits with `128 + signal`. `ShutdownSignals` catches `SIGHUP` even when it was inherited as ignored, because Android's zygote ignores `SIGHUP` and Termux passes that disposition to every program it starts. An ignored `SIGINT` or `SIGTERM` stays ignored. Terminal input is read on a separate thread, because `crossterm` 0.28 can spin forever after the terminal hangs up.
 - **States.** Idle, Starting, Running, Stopping, and Exited. Stop during Starting takes effect after preparation and before the guest starts.
 - **Log.** Two reader threads drain the pipes. Lines are interleaved as they arrive, stderr lines are marked `ERR`, and escape sequences and control characters are removed. The log keeps the last 2000 lines and splits lines longer than 4 KiB. Long lines wrap to the screen width, and scrolling moves by wrapped rows. It follows new output unless the user has scrolled up. The exit status is logged.
 - **Lifetime.** A container started from the screen lives only while the screen is open. Quit stops it first.
@@ -29,6 +29,7 @@
 - Pulling on every Start. Rejected: slower and fails offline.
 - `ureq`'s phase timeouts for reading. Rejected: they would fail long layer downloads on slow networks.
 - `ratatui` 0.30. Rejected: its current releases need Rust 1.88.
+- Leaving an inherited ignored `SIGHUP` ignored, as `graft run` does. Rejected: on Termux the screen would then ignore `SIGHUP`, and a closed terminal would surface as a terminal error with exit status 125. The screen cannot be used without its terminal, so `nohup` has no purpose for it.
 
 ## Consequences
 
@@ -36,6 +37,7 @@
 - Data written inside the container is discarded when it stops.
 - A program that buffers stdout when writing to a pipe may show output late.
 - A slow but progressing pull cannot be cancelled midway. Quit during Starting waits for preparation to finish.
+- `proot` started from the screen gets the default `SIGHUP` disposition, because `exec` resets a handled signal. The pseudo-terminal tests start `graft tui` with `SIGHUP` ignored to match Termux.
 - `SIGKILL` of `graft tui` still leaves `proot`, the guest, and the container directory behind.
 - The guest runs as the same user and could inspect Graft's memory. Only trusted images should run with credentials.
 - `cli` now depends on terminal crates. A `cargo update` may pull an `instability` release that needs a newer compiler.

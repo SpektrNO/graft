@@ -73,7 +73,9 @@ impl StopHandle {
 }
 
 /// Records `SIGHUP`, `SIGINT`, and `SIGTERM` sent to this process instead of
-/// letting them end it. Dropping it restores the previous dispositions.
+/// letting them end it. `SIGHUP` is recorded even when it was ignored, as it
+/// is in Termux. An ignored `SIGINT` or `SIGTERM` stays ignored. Dropping it
+/// restores the previous dispositions.
 pub struct ShutdownSignals {
     _guard: sys::SignalGuard,
 }

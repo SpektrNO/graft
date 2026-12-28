@@ -40,7 +40,9 @@ The kernel groups related processes. A terminal sends Ctrl-C and hangup signals 
 
 `SIGTERM` asks a process to exit and can be handled or ignored. `SIGKILL` cannot be caught. `StopHandle` sends `SIGTERM` first and escalates to `SIGKILL` after 10 seconds or on a second request. `kill(-pgid, SIGKILL)` signals the whole group.
 
-Signal handlers are process-wide. The normal `exec` installs handlers that forward signals to the guest. Captured execution leaves them alone, so `ShutdownSignals` can notice `SIGHUP` when the terminal closes and let the screen clean up.
+Signal handlers are process-wide. The normal `exec` installs handlers that forward signals to the guest. Captured execution leaves them alone, so `ShutdownSignals` can notice `SIGHUP` when the terminal closes and let the screen clean up. The screen then exits with `128 + signal`, which is 129 for `SIGHUP`.
+
+A signal can be ignored with `SIG_IGN`, and `execve` keeps that setting. Android's zygote, the parent of every app, ignores `SIGHUP`, and Termux starts its shell without resetting it. Programs in Termux therefore usually start with `SIGHUP` ignored. `ShutdownSignals` installs its `SIGHUP` handler anyway, so a closed Termux session still reaches the screen. An ignored `SIGINT` or `SIGTERM` stays ignored.
 
 ### Escape sequences
 
@@ -84,6 +86,15 @@ Descriptor 1 is a pipe.
 stty -a | head -5
 stty raw -echo; stty sane
 ```
+
+### See an inherited ignored signal
+
+```bash
+grep SigIgn /proc/self/status
+(trap '' HUP; grep SigIgn /proc/self/status)
+```
+
+`SigIgn` is a hexadecimal mask of ignored signals. Its lowest bit is `SIGHUP`, so an odd last digit means `SIGHUP` is ignored. On a Termux phone the first line usually already shows that bit.
 
 ### Escape sequences
 
@@ -249,3 +260,9 @@ termux-wake-lock
 Enter `stefanprodan/podinfo` in the Image field and press Enter. Open `http://127.0.0.1:9898` in the phone's browser, or run `curl http://127.0.0.1:9898` in another Termux session. Return to the screen, press Ctrl-C to stop the container, and choose Quit.
 
 **Check.** The response is podinfo's JSON, the log shows its output, and `ls ~/.local/share/graft/containers` is empty afterwards.
+
+### 11. Ignored hangup
+
+Why does `ShutdownSignals` replace an inherited `SIG_IGN` for `SIGHUP`, and what would happen on Termux if it did not?
+
+**Check.** Termux passes on Android's ignored `SIGHUP`. Without the handler, `SIGHUP` would do nothing, and closing the terminal would end the screen with a terminal error and status 125 instead of 129.

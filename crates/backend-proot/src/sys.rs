@@ -46,9 +46,21 @@ impl SignalGuard {
         Self::install_for(&FORWARDED, record as *const () as libc::sighandler_t)
     }
 
+    /// Record `signals`. An inherited `SIG_IGN` for `SIGHUP` is replaced,
+    /// because Android's zygote ignores `SIGHUP` and Termux passes that on.
     pub(crate) fn install_shutdown(signals: &[i32]) -> io::Result<Self> {
         SHUTDOWN.store(0, Ordering::SeqCst);
-        Self::install_for(signals, record_shutdown as *const () as libc::sighandler_t)
+        let mut guard = Self {
+            saved: Vec::with_capacity(signals.len()),
+        };
+        for &signal in signals {
+            guard.add(
+                &[signal],
+                record_shutdown as *const () as libc::sighandler_t,
+                signal == libc::SIGHUP,
+            )?;
+        }
+        Ok(guard)
     }
 
     /// Count `stop` signals and discard `ignored` ones, replacing even `SIG_IGN`.

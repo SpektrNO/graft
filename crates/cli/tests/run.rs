@@ -367,9 +367,12 @@ impl Pty {
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave);
-        // SAFETY: setsid and ioctl are async-signal-safe.
+        // SAFETY: signal, setsid, and ioctl are async-signal-safe.
         unsafe {
             command.pre_exec(|| {
+                // Termux starts every program with SIGHUP ignored.
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
                 libc::setsid();
                 libc::ioctl(0, libc::TIOCSCTTY as _, 0);
                 Ok(())
