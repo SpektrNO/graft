@@ -170,6 +170,64 @@ fn timed_out() -> io::Error {
 /// How long cleanup waits for a killed child to exit.
 const REAP_LIMIT: Duration = Duration::from_secs(2);
 
+/// Send `SIGKILL` to `pid` and to its process group.
+pub(crate) fn kill_tree(pid: i32) {
+    // SAFETY: SIGKILL of a child this tracer owns, and of that child's group.
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+        libc::kill(pid, libc::SIGKILL);
+    }
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(other) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            if other == pid {
+                continue;
+            }
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{other}/stat")) {
+                if stat_ppid(&stat) == Some(pid) {
+                    // SAFETY: SIGKILL of a child of the traced guest.
+                    unsafe {
+                        libc::kill(other, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn stat_ppid(stat: &str) -> Option<i32> {
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Count threads of `pid` plus other processes whose parent is `pid`.
+pub(crate) fn descendant_count(pid: i32) -> usize {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .map(|entries| entries.count())
+        .unwrap_or(1);
+    let mut children = 0usize;
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(other) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else {
+                continue;
+            };
+            if other == pid {
+                continue;
+            }
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{other}/stat")) {
+                if stat_ppid(&stat) == Some(pid) {
+                    children += 1;
+                }
+            }
+        }
+    }
+    tasks + children
+}
+
 /// Send `SIGKILL` to `pid` and reap it, waiting at most [`REAP_LIMIT`].
 pub(crate) fn kill_and_reap(pid: i32) -> io::Result<()> {
     // SAFETY: plain signal delivery to a child this process owns.

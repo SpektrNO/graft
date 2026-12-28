@@ -3,11 +3,13 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use backend_ptrace::PtraceBackend;
 use runtime_api::{RuntimeBackend, RuntimeSpec};
+
+/// Static aarch64 ET_DYN guest with no PT_INTERP, built for the phone.
+const GUEST: &[u8] = include_bytes!("fixtures/path_slice_guest");
 
 struct Fixture(PathBuf);
 
@@ -17,7 +19,10 @@ impl Fixture {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!(
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let base = home.join(format!(
             "graft-device-path-slice-{}-{nanos}",
             std::process::id()
         ));
@@ -32,52 +37,21 @@ impl Drop for Fixture {
     }
 }
 
-const GUEST_C: &str = r#"
-#define _GNU_SOURCE
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/stat.h>
-static void wr(const char *s, unsigned n) { (void)!write(1, s, n); }
-int main(void) {
-    char buf[64];
-    int fd = openat(AT_FDCWD, "/etc/hostname", O_RDONLY);
-    if (fd < 0) { wr("open-fail\n", 10); return 2; }
-    int n = (int)read(fd, buf, sizeof buf);
-    if (n > 0) wr(buf, (unsigned)n);
-    close(fd);
-    if (chdir("/etc") != 0) { wr("chdir-fail\n", 11); return 3; }
-    fd = openat(AT_FDCWD, "hostname", O_RDONLY);
-    if (fd < 0) { wr("rel-fail\n", 9); return 4; }
-    close(fd);
-    struct stat st;
-    if (fstatat(AT_FDCWD, "/etc/hostname", &st, 0) != 0) { wr("stat-fail\n", 10); return 5; }
-    fd = openat(AT_FDCWD, "/system/bin/sh", O_RDONLY);
-    if (fd >= 0) { wr("escaped\n", 8); return 6; }
-    wr("ok\n", 3);
-    return 0;
-}
-"#;
-
-fn build_guest(rootfs: &Path) -> PathBuf {
-    let src = rootfs.join("guest.c");
-    let out = rootfs.join("bin/guest");
+fn install_guest(rootfs: &Path) {
     fs::create_dir_all(rootfs.join("bin")).unwrap();
-    fs::write(&src, GUEST_C).unwrap();
-    let status = Command::new("cc")
-        .args(["-static", "-O2", "-o"])
-        .arg(&out)
-        .arg(&src)
-        .status()
-        .expect("cc is required to build the static guest");
-    assert!(status.success(), "static guest compile failed");
+    let out = rootfs.join("bin/guest");
+    fs::write(&out, GUEST).unwrap();
     fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
-    out
 }
 
-fn spec(rootfs: &Path) -> RuntimeSpec {
+fn spec(rootfs: &Path, arg: Option<&str>) -> RuntimeSpec {
+    let mut argv = vec!["/bin/guest".into()];
+    if let Some(arg) = arg {
+        argv.push(arg.into());
+    }
     RuntimeSpec {
         rootfs: rootfs.to_path_buf(),
-        entrypoint_argv: vec!["/bin/guest".into()],
+        entrypoint_argv: argv,
         env: vec![("PATH".into(), "/bin".into())],
         cwd: "/".into(),
         binds: Vec::new(),
@@ -97,10 +71,17 @@ fn device_path_slice() {
     fs::create_dir(&rootfs).unwrap();
     fs::create_dir(rootfs.join("etc")).unwrap();
     fs::write(rootfs.join("etc/hostname"), b"graft-device\n").unwrap();
-    build_guest(&rootfs);
+    install_guest(&rootfs);
 
     let status = PtraceBackend
-        .exec(&spec(&rootfs))
+        .exec(&spec(&rootfs, None))
         .unwrap_or_else(|err| panic!("native exec failed: {err}"));
+    println!("path exec status={status}");
     assert_eq!(status, 0);
+
+    let escape = PtraceBackend
+        .exec(&spec(&rootfs, Some("escape")))
+        .unwrap_or_else(|err| panic!("containment exec failed: {err}"));
+    println!("containment exec status={escape}");
+    assert_eq!(escape, 0);
 }

@@ -467,7 +467,7 @@ None. The user accepted D1–D6 as option A on 2026-12-28.
 - [x] `cargo test --workspace` (device tests ignored)
 - [x] `cargo test -p oci-core --lib runtime_path` and `cargo test -p backend-ptrace --lib`
 - [x] `cargo check -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu`
-- [x] aarch64 Linux 6.12 under `qemu-system-aarch64`: static guest printed `graft-host` and `ok`, exit 0
+- [x] aarch64 Linux 6.12 under `qemu-system-aarch64`: path guest `graft-host`/`ok` exit 0; raw 32-bit `AT_FDCWD` guest `atfdcwd-ok` exit 0; clone guest failed `exec` with `unexpected extra process or thread`
 - [ ] `cargo check -p backend-ptrace --target aarch64-linux-android` needs the NDK because `oci-core` pulls `ring`
 - [ ] Manual: `cargo test -p graft --test device_path_slice -- --ignored --nocapture` on a phone
 

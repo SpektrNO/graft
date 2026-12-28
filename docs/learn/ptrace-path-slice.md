@@ -36,6 +36,8 @@ A path can contain `.` and `..` and can pass through symlinks. The resolver appl
 
 `openat` without `O_NOFOLLOW` and `newfstatat` without `AT_SYMLINK_NOFOLLOW` follow the last symlink. With those flags, the last symlink is left unfollowed.
 
+aarch64 `int` arguments are defined only in the low 32 bits. `AT_FDCWD` is `-100`, which can arrive as `0xffffff9c` rather than a sign-extended 64-bit value. The tracer sign-extends that register before comparing it with `AT_FDCWD`.
+
 Binds match by longest guest prefix. `/dev/null` wins over a shorter `/dev` bind.
 
 ### Why the rewritten path lives in the tracee

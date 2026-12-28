@@ -131,7 +131,7 @@ impl RuntimePath {
                 }
                 let target = fs::read_link(&host).map_err(|_| libc_errno::EIO)?;
                 current.pop();
-                prepend_target(&mut current, &target, &mut pending)?;
+                self.prepend_target(&mut current, &target, &mut pending)?;
             }
         }
         Ok(join_guest(&current))
@@ -249,35 +249,38 @@ fn normalize_guest(path: &str) -> Result<String, i32> {
     Ok(join_guest(&parts))
 }
 
-fn prepend_target(
-    current: &mut Vec<String>,
-    target: &Path,
-    pending: &mut VecDeque<String>,
-) -> Result<(), i32> {
-    let bytes = target.as_os_str().as_bytes();
-    if bytes.is_empty() {
-        return Err(libc_errno::ENOENT);
-    }
-    let target = std::str::from_utf8(bytes).map_err(|_| libc_errno::ENOENT)?;
-    let mut prefix = VecDeque::new();
-    if target.starts_with('/') {
-        current.clear();
-    }
-    for part in target.split('/') {
-        if part.is_empty() || part == "." {
-            continue;
+impl RuntimePath {
+    fn prepend_target(
+        &self,
+        current: &mut Vec<String>,
+        target: &Path,
+        pending: &mut VecDeque<String>,
+    ) -> Result<(), i32> {
+        let bytes = target.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            return Err(libc_errno::ENOENT);
         }
-        if part == ".." {
-            current.pop();
-            continue;
+        let target = std::str::from_utf8(bytes).map_err(|_| libc_errno::ENOENT)?;
+        let mut prefix = VecDeque::new();
+        if target.starts_with('/') {
+            current.clear();
         }
-        prefix.push_back(part.to_string());
+        for part in target.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                self.pop_dotdot(current);
+                continue;
+            }
+            prefix.push_back(part.to_string());
+        }
+        while let Some(rest) = pending.pop_front() {
+            prefix.push_back(rest);
+        }
+        *pending = prefix;
+        Ok(())
     }
-    while let Some(rest) = pending.pop_front() {
-        prefix.push_back(rest);
-    }
-    *pending = prefix;
-    Ok(())
 }
 
 /// Linux errno numbers used by the resolver. Kept numeric so this crate does
@@ -430,5 +433,43 @@ mod tests {
             resolver.resolve(b"", Follow::FollowLast).unwrap_err(),
             libc_errno::ENOENT
         );
+    }
+
+    #[test]
+    fn lexical_dotdot_cannot_escape_the_rootfs() {
+        let fixture = Fixture::new();
+        let resolver = fixture.resolver("/");
+        let resolved = resolver
+            .resolve(b"/../../etc/hostname", Follow::FollowLast)
+            .unwrap();
+        assert_eq!(resolved.host, fixture.0.join("etc/hostname"));
+        assert!(resolved.host.starts_with(&fixture.0));
+    }
+
+    #[test]
+    fn bind_root_dotdot_stops_for_paths_and_symlink_targets() {
+        let fixture = Fixture::new();
+        let bind_host = fixture.0.join("bindhost");
+        fs::create_dir(&bind_host).unwrap();
+        fs::write(bind_host.join("note"), b"bind\n").unwrap();
+        symlink("../etc/hostname", bind_host.join("escape.link")).unwrap();
+        let resolver = RuntimePath::new(
+            fixture.0.clone(),
+            vec![BindSpec {
+                host: bind_host.clone(),
+                guest: "/mnt".into(),
+            }],
+            "/".into(),
+        )
+        .unwrap();
+        let walked = resolver
+            .resolve(b"/mnt/../etc/hostname", Follow::FollowLast)
+            .unwrap();
+        assert_eq!(walked.guest, "/mnt/etc/hostname");
+        let linked = resolver
+            .resolve(b"/mnt/escape.link", Follow::FollowLast)
+            .unwrap();
+        assert_eq!(linked.guest, "/mnt/etc/hostname");
+        assert_eq!(linked.host, bind_host.join("etc/hostname"));
     }
 }

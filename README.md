@@ -129,7 +129,7 @@ cargo test -p graft --test device_detach -- --ignored --nocapture
 cargo test -p graft --test device_probe -- --ignored --nocapture
 ```
 
-`device_path_slice` builds a static aarch64 guest and runs it with `PtraceBackend::exec`. It needs an aarch64 host, a C compiler that can link `-static`, and neither `proot` nor network access.
+`device_path_slice` installs a static aarch64 `ET_DYN` guest and runs it with `PtraceBackend::exec`. It needs an aarch64 host and neither `proot`, network access, nor `cc -static`.
 
 ```bash
 cargo test -p graft --test device_path_slice -- --ignored --nocapture

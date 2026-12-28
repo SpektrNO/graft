@@ -21,7 +21,7 @@ Plan Section 5.1 is the spec. The first Phase 2 slice, `ptrace-device-probe`, ch
 | --- | --- |
 | Crate | `backend-ptrace`, modules `tracer` and `sys` |
 | Plan | Section 5.1 Tracer core; Phase 2 milestone 1 |
-| Status | The probe’s `sys` wrappers exist. `tracer` and `PtraceBackend::exec` are stubs. |
+| Status | The probe’s `sys` wrappers exist. `tracer` and `PtraceBackend::exec` run the static path slice. |
 | Device | Syscall rewriting for Graft is **aarch64 Android**. A host exercise can trace a child on a normal Linux machine to learn the stop/continue loop. |
 
 ## Concepts
@@ -201,7 +201,7 @@ At syscall entry on aarch64, which register holds the syscall number, and which 
 
 List the modules declared by `crates/backend-ptrace/src/lib.rs`, name the ones that contain code, and quote what `PtraceBackend::exec` returns.
 
-**Check.** `elf`, `mem`, `probe`, `procfs`, `scratch`, `seccomp`, `sys`, `syscalls`, `tracer`. `mem`, `probe`, `procfs`, and `sys` contain the device probe’s code. `exec` returns `Err("backend-ptrace is a scaffold stub")`.
+**Check.** `elf`, `mem`, `probe`, `procfs`, `scratch`, `seccomp`, `sys`, `syscalls`, `tracer`. `exec` runs one static aarch64 guest. `seccomp` is still a stub.
 
 ### 5. Probe before VFS
 

@@ -14,7 +14,7 @@ That translation is the virtual filesystem policy. It canonicalizes the path in 
 | --- | --- |
 | Crate | `oci-core`, module `vfs_policy` |
 | Plan | Section 5.2 Path policy; Phase 2 milestones 2 and 5 |
-| Status | Extract-time containment is implemented. Runtime bind matching and dirfd resolution remain later features. |
+| Status | Extract-time containment and runtime bind matching are implemented. Dirfd resolution remains a later feature. |
 | Tests | Host unit tests. The tracer only consumes the host path the policy returns. |
 
 ## Concepts
@@ -205,7 +205,7 @@ Guest cwd is `/`. The process opens `../../etc/hostname`. After clamping `..` at
 
 What does `vfs_policy.rs` contain on `main`, and why is it in `oci-core` rather than `backend-ptrace`?
 
-**Check.** It is a stub comment. Path canonicalization and bind matching are host-testable and must stay free of ptrace. The tracer writes the resulting host path into scratch memory; it does not own the policy.
+**Check.** `RuntimePath::resolve` canonicalizes in guest space and matches binds. Path policy stays free of ptrace. The tracer writes the resulting host path into scratch memory; it does not own the policy.
 
 ## Phone note
 

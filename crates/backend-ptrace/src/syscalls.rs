@@ -15,6 +15,11 @@ pub(crate) const NR_OPENAT: u64 = 56;
 pub(crate) const NR_NEWFSTATAT: u64 = 79;
 pub(crate) const NR_OPENAT2: u64 = 437;
 pub(crate) const AT_FDCWD: i64 = -100;
+
+/// aarch64 `int` arguments are defined only in the low 32 bits.
+pub(crate) fn dirfd_arg(reg: u64) -> i64 {
+    i64::from(reg as i32)
+}
 pub(crate) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 pub(crate) const O_NOFOLLOW: u64 = 0o400000;
 
@@ -154,5 +159,17 @@ mod tests {
             }
         );
         assert_eq!(classify_entry(64, 0, 0, false), EntryAction::Pass);
+    }
+
+    #[test]
+    fn thirty_two_bit_at_fdcwd_is_sign_extended() {
+        assert_eq!(dirfd_arg(0xffff_ff9c), AT_FDCWD);
+        assert_eq!(
+            classify_entry(NR_OPENAT, dirfd_arg(0xffff_ff9c), 0, false),
+            EntryAction::Rewrite {
+                path_reg: 1,
+                follow: Follow::FollowLast
+            }
+        );
     }
 }
