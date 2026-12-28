@@ -1,8 +1,8 @@
 //! Extract-time path containment.
 //!
-//! Runtime bind matching, dirfd resolution, and guest `ELOOP` policy stay later
-//! features. These helpers keep unpack writes and whiteout deletes inside the
-//! destination root.
+//! Runtime bind matching lives in [`crate::runtime_path`]. Dirfd resolution and
+//! the rest of guest `ELOOP` policy stay later features. These helpers keep
+//! unpack writes and whiteout deletes inside the destination root.
 
 use std::collections::VecDeque;
 use std::fs;
