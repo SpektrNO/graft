@@ -142,10 +142,10 @@ Recommendation: **A**. The probe reports what the device does, and an aarch64 Li
 | Option | Behavior |
 |--------|----------|
 | **A (recommended)** | Record the page size only. Leave the guest `execve` check to `ops-device-matrix`. |
-| B | Add an optional flag that takes a guest binary and reports whether `execve` of it returns `ENOEXEC`. |
+| B | Add an optional flag that takes a guest loader or a static guest binary and reports whether `execve` of it returns `ENOEXEC`. |
 | C | Pull `alpine:latest` and try to execute its loader. |
 
-Recommendation: **A**. The probe then needs no image, store, or network. C would also fail on any device because the loader’s `PT_INTERP` path is resolved on the host.
+Recommendation: **A**. The probe then needs no image, store, or network.
 
 ### D7. The traced child and how it reports
 
@@ -288,20 +288,23 @@ Before forking, the parent prepares everything the child will use:
 - A 32-byte, 8-aligned read buffer holding a fixed pattern.
 - Two 8-byte write buffers, initially zero.
 - A descriptor opened on `/dev/null`. Its number is `known_fd`.
-- Two unused descriptor numbers above every open descriptor, `control_fd` and `target_fd`, confirmed unused with `fcntl(F_GETFD)`.
 - A close-on-exec pipe used only to report a handshake failure.
+- Two descriptor numbers chosen after that pipe is created, above every open descriptor, `control_fd` and `target_fd`, confirmed unused with `fcntl(F_GETFD)`.
 - The fixed syscall script described below.
 
 The parent then calls `fork`. The child branch lives in `sys/` and never returns. It issues only raw syscalls through an inline `svc #0` that returns the kernel’s `i64` result unchanged. It does not allocate, lock, format, panic, or call into `std`.
+
+In that `asm!` block, `x0` is declared as an in-out operand, so the compiler reads the result the tracer wrote. The block is not marked `nomem`, `pure`, or `readonly`, so the compiler also observes memory the tracer wrote while the child was stopped.
 
 Handshake in the child:
 
 1. `prctl(PR_SET_PDEATHSIG, SIGKILL)`, then `getppid`. Exit if the parent has changed.
 2. Reset `SIGSYS` to `SIG_DFL` with `rt_sigaction` and clear the signal mask with `rt_sigprocmask`.
 3. `chdir("/")`.
-4. `ptrace(PTRACE_TRACEME)`. On failure, write the negative errno to the handshake pipe and `exit_group(1)`.
-5. Close the write end of the handshake pipe.
-6. `tgkill(pid, pid, SIGSTOP)`.
+4. `close(control_fd)` and `close(target_fd)`, ignoring `-EBADF`. Another thread in the parent, such as one in the cargo test harness, may have opened either number before `fork`, and the child would otherwise inherit it.
+5. `ptrace(PTRACE_TRACEME)`. On failure, write the negative errno to the handshake pipe and `exit_group(1)`.
+6. Close the write end of the handshake pipe.
+7. `tgkill(pid, pid, SIGSTOP)`.
 
 The parent closes its copy of the pipe’s write end and waits for the child. A `SIGSTOP` stop means tracing works. If the child exits instead, the parent reads the errno from the pipe.
 
@@ -407,6 +410,8 @@ The tracer resumes and expects the `tgkill` exit, then the entry and exit of scr
 
 - `syscall_stops`: `pass` when the entry has `x8 == 172` and the exit has `x0 == child pid`. `fail` otherwise.
 - `syscall_info`: `info ok` when `PTRACE_GET_SYSCALL_INFO` reports entry with `nr == 172` and `arch == AUDIT_ARCH_AARCH64`, and exit with `rval == child pid`. `info unavailable` with the errno when the request fails. `fail` when the request succeeds but reports the wrong operation or values.
+
+When `syscall_info` is `fail`, the tracer stops using `PTRACE_GET_SYSCALL_INFO` and classifies stops with the fallback classifier. The remaining checks still run, and the probe result is `fail`.
 
 #### 7. `cancel`
 
@@ -631,7 +636,7 @@ On every host:
 On aarch64 hosts only, `#[cfg(target_arch = "aarch64")]` tests in `backend-ptrace` run the real probe:
 
 - A normal run passes `traceme`, `regsets`, `syscall_stops`, `memory_read`, `memory_write`, `proc_cwd`, `proc_fd`, and `cancel`.
-- A test-only option makes the child install a seccomp filter before `PTRACE_TRACEME` that traps `set_robust_list` and `-1` with `SECCOMP_RET_TRAP`. The test expects `sigsys.set_robust_list=trapped`, `sigsys_order=pass`, and `cancel=pass`. `cancel_sigsys` may be `raised` or `not_raised` depending on the kernel.
+- A test-only option makes the child call `prctl(PR_SET_NO_NEW_PRIVS, 1)` and then install a seccomp filter before `PTRACE_TRACEME` that traps `set_robust_list` and `-1` with `SECCOMP_RET_TRAP`. The test expects `sigsys.set_robust_list=trapped`, `sigsys_order=pass`, and `cancel=pass`. `cancel_sigsys` may be `raised` or `not_raised` depending on the kernel.
 - A test-only option makes the child hang, and a shortened deadline produces a `timeout` failure with no child left behind.
 
 The test-only options are compiled only under `#[cfg(test)]`. Real-probe tests assume the host allows tracing a child.
