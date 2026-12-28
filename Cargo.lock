@@ -27,6 +27,7 @@ name = "backend-ptrace"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "oci-core",
  "runtime-api",
 ]
 

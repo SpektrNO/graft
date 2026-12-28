@@ -2,7 +2,7 @@
 
 Userspace OCI container runner for unrooted Android (Termux, aarch64). Graft pulls `linux/arm64` images, unpacks them under Termux private storage, and runs them without root.
 
-`oci-core` can pull a `linux/arm64` image, anonymously or with credentials, into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. `graft run` connects these steps into one command, `graft tui` drives the same steps from a terminal screen, and `graft run -d` runs a container in the background. `graft selftest --probe` checks whether a device supports the tracing the native ptrace backend needs. The native backend's `exec` is still a stub.
+`oci-core` can pull a `linux/arm64` image, anonymously or with credentials, into a content-addressable store, unpack gzip or zstd layers into one contained rootfs plus a sidecar, and prepare a per-container copy with merged image config and guest DNS files. `backend-proot` can run a prepared container with Termux `proot`. `graft run` connects these steps into one command, `graft tui` drives the same steps from a terminal screen, and `graft run -d` runs a container in the background. `graft selftest --probe` checks whether a device supports the tracing the native ptrace backend needs. `PtraceBackend::exec` can run one static aarch64 guest and translate its absolute and `AT_FDCWD` paths. `graft run --backend native` is still rejected.
 
 Graft is a compatibility shim, not a security sandbox. Containers share Android’s network namespace. v1 targets F-Droid or GitHub Termux (`targetSdkVersion` 28). Play Store Termux is out of scope until that host decision is reopened.
 
@@ -127,6 +127,12 @@ cargo test -p graft --test device_detach -- --ignored --nocapture
 
 ```bash
 cargo test -p graft --test device_probe -- --ignored --nocapture
+```
+
+`device_path_slice` installs a static aarch64 `ET_DYN` guest and runs it with `PtraceBackend::exec`. It needs an aarch64 host and neither `proot`, network access, nor `cc -static`.
+
+```bash
+cargo test -p graft --test device_path_slice -- --ignored --nocapture
 ```
 
 ## Run an image

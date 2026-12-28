@@ -9,6 +9,7 @@ pub mod error;
 pub mod extract;
 pub mod reference;
 pub mod registry;
+pub mod runtime_path;
 pub mod store;
 pub mod vfs_policy;
 
@@ -28,4 +29,5 @@ pub use registry::{
     cached_image, pull, pull_and_record, LayerDescriptor, PullOptions, PullResult,
     RegistryCredentials,
 };
+pub use runtime_path::{BindSpec, Follow, ResolvedPath, RuntimePath};
 pub use store::{default_store_root, Store};

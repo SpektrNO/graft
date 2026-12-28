@@ -427,6 +427,279 @@ impl<B> Drop for Child<B> {
     }
 }
 
+/// Host paths and argv/env prepared before the guest is forked.
+#[cfg_attr(
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )),
+    allow(dead_code)
+)]
+pub(crate) struct GuestImage {
+    cwd: Vec<u8>,
+    prog: Vec<u8>,
+    argv_store: Vec<Vec<u8>>,
+    env_store: Vec<Vec<u8>>,
+    argv_ptrs: Vec<u64>,
+    env_ptrs: Vec<u64>,
+}
+
+#[cfg_attr(
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )),
+    allow(dead_code)
+)]
+impl GuestImage {
+    pub(crate) fn new(
+        cwd: &[u8],
+        prog: &[u8],
+        argv: &[Vec<u8>],
+        env: &[Vec<u8>],
+    ) -> io::Result<Self> {
+        fn z(bytes: &[u8]) -> io::Result<Vec<u8>> {
+            if bytes.contains(&0) {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            let mut out = bytes.to_vec();
+            out.push(0);
+            Ok(out)
+        }
+        Ok(Self {
+            cwd: z(cwd)?,
+            prog: z(prog)?,
+            argv_store: argv.iter().map(|a| z(a)).collect::<io::Result<_>>()?,
+            env_store: env.iter().map(|e| z(e)).collect::<io::Result<_>>()?,
+            argv_ptrs: Vec::new(),
+            env_ptrs: Vec::new(),
+        })
+    }
+
+    fn seal_ptrs(&mut self) {
+        self.argv_ptrs = self
+            .argv_store
+            .iter()
+            .map(|s| s.as_ptr() as u64)
+            .chain(std::iter::once(0))
+            .collect();
+        self.env_ptrs = self
+            .env_store
+            .iter()
+            .map(|s| s.as_ptr() as u64)
+            .chain(std::iter::once(0))
+            .collect();
+    }
+}
+
+#[cfg_attr(
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )),
+    allow(dead_code)
+)]
+struct GuestShared {
+    image: GuestImage,
+    parent: i32,
+    pipe_write: i32,
+}
+
+/// A traced guest child.
+#[cfg_attr(
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )),
+    allow(dead_code)
+)]
+pub(crate) struct GuestChild {
+    pid: i32,
+    alive: bool,
+    #[allow(dead_code)]
+    shared: Box<GuestShared>,
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    pipe_read: File,
+    _not_send: PhantomData<*const ()>,
+}
+
+/// Fork a child that performs the tracing handshake, then `chdir` and `execve`.
+#[cfg_attr(
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn spawn_guest(image: GuestImage) -> io::Result<GuestChild> {
+    let (pipe_read, pipe_write) = pipe()?;
+    let mut shared = Box::new(GuestShared {
+        image,
+        parent: std::process::id() as i32,
+        pipe_write: pipe_write.as_raw_fd(),
+    });
+    shared.image.seal_ptrs();
+    let shared_ref: &GuestShared = &shared;
+    // SAFETY: the child branch only runs the raw-syscall handshake and exec.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        // SAFETY: this is the forked child.
+        unsafe { guest_handshake(shared_ref) }
+    }
+    drop(pipe_write);
+    Ok(GuestChild {
+        pid,
+        alive: true,
+        shared,
+        pipe_read: File::from(pipe_read),
+        _not_send: PhantomData,
+    })
+}
+
+/// # Safety
+/// Must run in the forked child.
+#[cfg_attr(
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )),
+    allow(dead_code)
+)]
+unsafe fn guest_handshake(shared: &GuestShared) -> ! {
+    unsafe {
+        call(
+            libc::SYS_prctl,
+            libc::PR_SET_PDEATHSIG as i64,
+            libc::SIGKILL as i64,
+            0,
+            0,
+        );
+        if call(libc::SYS_getppid, 0, 0, 0, 0) != shared.parent as i64 {
+            exit_group(1);
+        }
+        let default_action = [0u64; 4];
+        call(
+            libc::SYS_rt_sigaction,
+            libc::SIGSYS as i64,
+            default_action.as_ptr() as i64,
+            0,
+            8,
+        );
+        let empty_mask = 0u64;
+        call(
+            libc::SYS_rt_sigprocmask,
+            libc::SIG_SETMASK as i64,
+            ptr::addr_of!(empty_mask) as i64,
+            0,
+            8,
+        );
+        call(libc::SYS_setsid, 0, 0, 0, 0);
+        let traced = call(libc::SYS_ptrace, PTRACE_TRACEME as i64, 0, 0, 0);
+        if traced < 0 {
+            call(
+                libc::SYS_write,
+                shared.pipe_write as i64,
+                ptr::addr_of!(traced) as i64,
+                8,
+                0,
+            );
+            exit_group(1);
+        }
+        call(libc::SYS_close, shared.pipe_write as i64, 0, 0, 0);
+        let pid = call(libc::SYS_getpid, 0, 0, 0, 0);
+        call(libc::SYS_tgkill, pid, pid, libc::SIGSTOP as i64, 0);
+
+        let image = &shared.image;
+        call(libc::SYS_chdir, image.cwd.as_ptr() as i64, 0, 0, 0);
+        let executed = syscall(
+            libc::SYS_execve,
+            &[
+                image.prog.as_ptr() as i64,
+                image.argv_ptrs.as_ptr() as i64,
+                image.env_ptrs.as_ptr() as i64,
+                0,
+                0,
+                0,
+            ],
+        );
+        exit_group(if executed < 0 { 127 } else { 0 });
+    }
+}
+
+#[cfg_attr(
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )),
+    allow(dead_code)
+)]
+impl GuestChild {
+    pub(crate) fn pid(&self) -> i32 {
+        self.pid
+    }
+
+    pub(crate) fn remote(&self) -> io::Result<RemotePid<'_>> {
+        if !self.alive {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        // SAFETY: the child is unreaped, and the handle borrows `self`.
+        Ok(unsafe { RemotePid::new(self.pid) })
+    }
+
+    pub(crate) fn wait(&mut self) -> io::Result<(WaitStatus, i32)> {
+        loop {
+            let mut raw = 0;
+            // SAFETY: `raw` is a valid out pointer.
+            let result = unsafe { libc::waitpid(self.pid, &mut raw, libc::__WALL) };
+            if result == self.pid {
+                let status = WaitStatus::decode(raw);
+                if !matches!(status, WaitStatus::Stopped(_)) {
+                    self.alive = false;
+                }
+                let event = if raw & 0x7f == 0x7f {
+                    (raw >> 16) & 0xff
+                } else {
+                    0
+                };
+                return Ok((status, event));
+            }
+            if result < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ECHILD) {
+                    self.alive = false;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn handshake_errno(&mut self) -> Option<i32> {
+        let mut bytes = [0; 8];
+        io::Read::read_exact(&mut self.pipe_read, &mut bytes).ok()?;
+        Some(-(i64::from_ne_bytes(bytes) as i32))
+    }
+
+    pub(crate) fn kill(&mut self) {
+        if self.alive {
+            let _ = kill_and_reap(self.pid);
+            self.alive = false;
+        }
+    }
+}
+
+impl Drop for GuestChild {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

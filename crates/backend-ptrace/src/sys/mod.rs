@@ -36,4 +36,26 @@ pub(crate) mod neutral;
     all(target_arch = "x86_64", target_os = "linux")
 ))]
 #[cfg_attr(all(target_arch = "x86_64", not(test)), allow(dead_code))]
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
+#[cfg_attr(
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )),
+    allow(unused_imports)
+)]
+pub(crate) use child::{spawn_guest, GuestChild, GuestImage};
+#[cfg(any(
+    all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    ),
+    all(target_arch = "x86_64", target_os = "linux")
+))]
 pub(crate) use neutral::*;

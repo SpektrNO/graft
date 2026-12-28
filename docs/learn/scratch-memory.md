@@ -6,7 +6,7 @@ When the guest calls `openat("/etc/hostname", ...)`, the path string lives in th
 
 That temporary buffer is **scratch memory**. The plan’s choice: inject one anonymous mapping per address space, and give each live thread a private slot inside it. The rewritten path is written into that slot, and the syscall’s path argument is pointed at the slot. The guest’s original string stays untouched.
 
-`crates/backend-ptrace/src/scratch.rs` is still a stub. `src/mem.rs` reads and writes tracee memory for the device probe ([The device probe](ptrace-device-probe.md)). Plan Decision 2 is the spec. Backlog id `ptrace-path-slice` includes per-TID scratch slots for the first static absolute-path milestone.
+`crates/backend-ptrace/src/scratch.rs` holds the 8 KiB slot layout. `src/tracer.rs` injects the mapping after exec. `src/mem.rs` reads and writes tracee memory. See [Static path slice](ptrace-path-slice.md). Plan Decision 2 is the spec.
 
 ## Where it lives
 
@@ -14,8 +14,8 @@ That temporary buffer is **scratch memory**. The plan’s choice: inject one ano
 | --- | --- |
 | Crate | `backend-ptrace`, modules `scratch` and `mem` |
 | Plan | Decision 2, Scratch memory; Phase 2 milestone 2 |
-| Status | `mem` has the read and write helpers the probe uses. `scratch` is a stub. |
-| Device | Remote `mmap` injection is proven on the phone. The memory ideas below can be practiced on a Linux host. |
+| Status | `scratch` sizes the slot. The tracer injects one mapping after `PTRACE_EVENT_EXEC`. |
+| Device | Remote `mmap` injection ran on aarch64 Linux under qemu. The phone run is the ignored `device_path_slice` test. |
 
 ## Concepts
 

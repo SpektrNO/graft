@@ -38,7 +38,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | ID | Feature | Status | Spec |
 |----|---------|--------|------|
 | `ptrace-device-probe` | `selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` order after the entry stop and on a `-1` cancel | ✅ | `docs/decisions/009-ptrace-device-probe.md` |
-| `ptrace-path-slice` | Static absolute-path translation and per-TID scratch slots, no threads | ⬜ | `README.md` |
+| `ptrace-path-slice` | Static absolute-path translation and per-TID scratch slots, no threads | ✅ | `README.md` |
 | `ptrace-sigsys` | Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel | ⬜ | `README.md` |
 | `ptrace-loader-exec` | Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe` | ⬜ | `README.md` |
 | `ptrace-vfs` | dirfd + procfs resolver, `chdir` / `getcwd`, `dup3` / `close_range`, hard-link emulation | ⬜ | `README.md` |
