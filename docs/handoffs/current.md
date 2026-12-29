@@ -7,7 +7,7 @@
 
 The parent issue currently points Spec at `README.md`. The `ptrace-loader-exec` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe`". The implementable contract is this handoff, plus the design sources named below. `PtraceBackend::exec` already runs one static aarch64 guest, rewrites absolute and `AT_FDCWD` paths, and repairs Android seccomp `SIGSYS`. `elf.rs` accepts a static aarch64 ELF and rejects `PT_INTERP`. A shebang entrypoint is rejected as not ELF. Guest `execve` is not intercepted. `readlinkat` is not rewritten. `--backend native` is rejected.
 
-Open decisions D1–D12 are listed at the end. Implementation waits until those choices are locked. Recommendations below are proposals, not silent picks.
+The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, D8 A, D9 A, D10 A, D11 A, and D12 A on 2026-12-29. Those choices are locked below. No open decisions remain.
 
 ## GitHub tracking
 
@@ -88,7 +88,7 @@ These are given and are not open:
 5. Detranslate `AT_EXECFN` only if a guest test shows the auxv path is what the runtime uses. Add that patch when a test fails, not before (Section 5.3).
 6. Shebang: cap recursion, resolve the interpreter in guest space, then apply the ELF rule to that interpreter (Section 5.3).
 7. A static binary: exec the translated host path directly. Static guests still need `/proc/self/exe` if they look themselves up (Section 5.3).
-8. After a successful exec, the scratch mapping is gone and is allocated again. Failed exec keeps the old mapping (Decision 2). Grow the slot by remapping if `execve` argv exceeds the slot (Decision 2). The exact grow rule is D7 if the user wants a smaller slice.
+8. After a successful exec, the scratch mapping is gone and is allocated again. Failed exec keeps the old mapping (Decision 2). Grow the slot by remapping if `execve` argv exceeds the slot (Decision 2, D7).
 9. `execve` replaces the address space. Drop the mapping on `PTRACE_EVENT_EXEC` and allocate again at the next stop (Decision 2). A userspace start still signals start with `SIGSTOP`, as ADR 010 records.
 10. Unsafe ptrace code lives only in `backend-ptrace/src/sys/`. `elf.rs` stays host-testable and free of ptrace. `oci-core` stays free of ptrace.
 11. The native backend is a compatibility shim. Do not describe Graft as a security sandbox.
@@ -122,9 +122,9 @@ Do not reopen these. They stay as locked by `ptrace-path-slice` and `ptrace-sigs
 - Repair Decision 6 stubs only on `SIGSYS`. An allowed call keeps the kernel result.
 - One TID. Threads stay with `ptrace-threads`.
 
-Path-slice P2 said a shebang, a dynamic interpreter, or a non-aarch64 file makes `exec` return an error before the guest runs. That restriction ends with this feature, once D1–D12 are locked.
+Path-slice P2 said a shebang, a dynamic interpreter, or a non-aarch64 file makes `exec` return an error before the guest runs. That restriction ends with this feature.
 
-## Proposed rewrite (pending locks)
+## Locked rewrite
 
 The plan’s sketch is:
 
@@ -134,24 +134,34 @@ execve(host_path_of_guest_loader,
        env)
 ```
 
-The path slice already rewrites the guest’s absolute `openat`. After the loader starts, it opens the program and its libraries with `openat`. Those opens are guest paths. D3 asks whether the program path in argv stays a guest path so that rewrite still finds the file. The `execve` pathname itself must be a host path, because the kernel opens that file before the new image runs.
+D3 and D4 lock the argv this slice actually writes. The path slice already rewrites the guest’s absolute `openat`. After the loader starts, it opens the program and its libraries with `openat`. Those opens are guest paths. The program path in argv is therefore the guest path, so that rewrite still finds the file. The `execve` pathname itself is a host path, because the kernel opens that file before the new image runs. argv[0] of the rewritten exec is the guest interpreter path.
 
-Until D1–D12 are locked, the implementer must not treat the recommendations as the contract.
+Locked vector:
+
+```text
+execve(host_path_of_guest_loader,
+       [guest_interpreter_path, "--argv0", original_argv0, guest_path_of_program, args...],
+       env)
+```
+
+Keep the original remaining args. `env` stays the guest env.
 
 ### Classification order
 
 For a resolved host file:
 
-1. If the first two bytes are `#!`, parse a shebang (D5), resolve the interpreter in guest space, and repeat. Recursion uses the cap in D5.
-2. If the file is a 64-bit little-endian aarch64 ELF with `PT_INTERP`, read that interpreter path, resolve it in guest space with `Follow::FollowLast`, and rewrite (D3, D4).
+1. If the first two bytes are `#!`, parse a shebang (D5), resolve the interpreter in guest space, and repeat. Recursion cap is 4. Overflow is `ELOOP`.
+2. If the file is a 64-bit little-endian aarch64 ELF with `PT_INTERP`, read that interpreter path, resolve it in guest space with `Follow::FollowLast`, and rewrite with the locked vector.
 3. If the file is a static aarch64 ELF with no `PT_INTERP`, exec the translated host path directly and record the guest path (D8).
 4. Otherwise the exec fails with the errno the kernel would use: `ENOENT` if missing, `ENOEXEC` if the format is unknown, `EACCES` if the mode has no execute bit.
 
 A missing interpreter is `ENOENT` for a guest `execve`. Initial start of a missing entrypoint still makes `PtraceBackend::exec` return an error and start no guest, matching the current spec checks.
 
+A relative `execve` path, including a relative shebang interpreter, is resolved against tracked guest cwd (D5, D12).
+
 ### `/proc/self/exe`
 
-The remembered path is the guest path of the ELF that was executed, after shebang resolution (D6). `readlinkat` of the names in D6 writes that guest path into the caller’s buffer, truncated to the buffer size, and returns the byte count, matching the kernel. A buffer pointer fault is `EFAULT`. Other `readlinkat` paths stay with `ptrace-vfs` unless D6 says otherwise.
+The remembered path is the guest path of the ELF that was executed, after shebang resolution (D6, D8). `readlinkat` of `/proc/self/exe`, `/proc/<guest-pid>/exe`, `/proc/thread-self/exe`, and `/proc/<guest-pid>/task/<tid>/exe` writes that guest path into the caller’s buffer, truncated to the buffer size, and returns the byte count, matching the kernel. A buffer pointer fault is `EFAULT`. Other `readlinkat` paths stay with `ptrace-vfs`.
 
 Do not patch `AT_EXECFN` in this slice unless a named guest test fails (plan requirement 5).
 
@@ -174,30 +184,32 @@ Do not patch `AT_EXECFN` in this slice unless a named guest test fails (plan req
 
 ### Spec checks before tracing
 
-Unchanged: missing rootfs, empty argv, non-absolute cwd, or a missing bind host make `exec` return an error and start no guest. The static-only entrypoint check is replaced by the classification order above, after D1 is locked.
+Unchanged: missing rootfs, empty argv, non-absolute cwd, or a missing bind host make `exec` return an error and start no guest. The static-only entrypoint check is replaced by the classification order above. The parent classifies the resolved file. For a dynamic ELF it builds the rewritten argv and the child execs the host path of the guest loader (D1).
 
 A relative `entrypoint_argv[0]` is still joined to `RuntimeSpec.cwd` before resolve, matching the path slice.
 
 ### Process start and path slice
 
-Fork, handshake, `PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL | PTRACE_O_TRACEEXEC`, translated cwd, scratch inject, path rewrite, tracked cwd, and `SIGSYS` repair stay. After `PTRACE_EVENT_EXEC`, scratch is cleared and injected again. The remembered guest ELF path is updated only after a successful exec (D6).
+Fork, handshake, `PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL | PTRACE_O_TRACEEXEC`, translated cwd, scratch inject, path rewrite, tracked cwd, and `SIGSYS` repair stay. After `PTRACE_EVENT_EXEC`, scratch is cleared and injected again. Grow the mapping when the rewritten paths or argv do not fit 8 KiB (D7). The remembered guest ELF path is updated only after a successful exec (D6).
+
+Initial start: on `EACCES`, if the file the child was told to exec has no `PT_INTERP` and an execute bit, reuse the userspace start (D9). A userspace start still signals start with `SIGSTOP`.
 
 ### Guest `execve`
 
-aarch64 `execve` is 221. At entry the tracer reads the path and the argv pointers from the tracee. It resolves the path with `Follow::FollowLast`, classifies the host file, and either:
+aarch64 `execve` is 221. At entry the tracer reads the path and the argv pointers from the tracee. It resolves the path with `Follow::FollowLast` (relative paths against tracked guest cwd, D12), classifies the host file, and either:
 
-- rewrites the pathname register to a scratch host path and, for a dynamic ELF, rewrites argv (D3, D4), or
+- rewrites the pathname register to a scratch host path and, for a dynamic ELF, rewrites argv with the locked vector, or
 - cancels with the guest errno.
 
 `execve` of a path the guest cannot see must not run a host binary of the same name. Containment for `/system/bin/sh` stays.
 
-D2 decides `execveat`.
+aarch64 `execveat` is 281. Cancel it with `-ENOSYS` (D2). Add `execveat` when a named guest needs it.
 
 ### Failed exec
 
 A failed `execve` returns to the guest. The old image, scratch mapping, cwd, and remembered `/proc/self/exe` stay. Initial start that never reaches a successful exec still makes `PtraceBackend::exec` return an error.
 
-D9 decides `EACCES` on a rewritten exec.
+Later guest `execve`: if the rewritten call returns `EACCES`, return `EACCES` to the guest (D9). A phone that denies `execve` cannot yet exec a second program. Document that limit.
 
 ### Exit status of `exec`
 
@@ -215,7 +227,7 @@ Exact internal names may vary. The public entry points below must exist.
 
 ### `oci-core`
 
-No resolver change is required for absolute exec paths. `RuntimePath::resolve` already follows the last symlink. Task #74 is a no-op unless a locked decision needs a new helper. `oci-core` stays free of ptrace.
+No resolver change is required. `RuntimePath::resolve` already follows the last symlink and already resolves a relative path against tracked cwd. Task #74 is a no-op. `oci-core` stays free of ptrace.
 
 ### `runtime-api`
 
@@ -230,9 +242,9 @@ No change. `RuntimeSpec` already has the fields this slice reads. Task #75 is a 
 | `inspect` or equivalent | function | `elf` | Classify bytes or a host path. |
 | `rewrite_argv` or equivalent | function | tracer | Build the `--argv0` vector. Host-testable. |
 | `tracer` | module | `exec` | Existing loop plus `execve`, shebang, and `/proc/self/exe`. |
-| `syscalls` | module | tracer | Path-slice entry rules plus `execve` and `readlinkat`. |
+| `syscalls` | module | tracer | Path-slice entry rules plus `execve`, `execveat` cancel, and `readlinkat` of the D6 names. |
 
-`unsafe` remains denied outside `sys/`. `sys/load.rs` may gain a start path for a loader with no `PT_INTERP` if D9 locks that fallback. It must still refuse a file that itself has `PT_INTERP`.
+`unsafe` remains denied outside `sys/`. `sys/load.rs` reuses the userspace start for a loader with no `PT_INTERP` when initial `execve` returns `EACCES` (D9). It must still refuse a file that itself has `PT_INTERP`.
 
 `elf.rs` must not call ptrace. The tracer applies the rewrite.
 
@@ -256,11 +268,14 @@ On every host, in `backend-ptrace`:
 - A header with `PT_INTERP` returns that interpreter string.
 - A non-aarch64 ELF is rejected.
 - Shebang parse returns the interpreter and the optional argument. A missing newline or an empty interpreter is an error.
-- Recursion past the locked cap fails.
-- Argv rewrite inserts `--argv0` and the original `argv[0]`. BusyBox-style `argv[0] = "sh"` is preserved.
+- Recursion past cap 4 fails with `ELOOP`.
+- Argv rewrite inserts `--argv0` and the original `argv[0]`. BusyBox-style `argv[0] = "sh"` is preserved. The program path in the rewritten argv is the guest path.
 - A scripted dynamic `execve` points the pathname register at the host path of the guest loader.
 - A scripted static `execve` still points at the translated host path and does not insert `--argv0`.
+- A scripted relative `execve` resolves against tracked guest cwd.
+- `execveat` is cancelled with `-ENOSYS`.
 - A scripted `readlinkat` of `/proc/self/exe` returns the remembered guest path.
+- A scripted `readlinkat` of `/proc/<pid>/exe`, `/proc/thread-self/exe`, and `/proc/<pid>/task/<tid>/exe` returns the same guest path.
 - A scripted `readlinkat` of another path is not answered as `/proc/self/exe`.
 - Path-slice rewrite of `openat` still points the path register at the scratch slot.
 - `openat2` is still cancelled with `-ENOSYS`.
@@ -269,7 +284,7 @@ On every host, in `backend-ptrace`:
 On aarch64 hosts only, a real `exec` of a small guest:
 
 - The path-slice static guest still opens `/etc/hostname` and cannot open a missing `/system/bin/sh`.
-- A dynamic guest, or a shebang that names one, starts when D10's fixture is present, prints the original `argv[0]`, and exits 0.
+- The checked-in dynamic musl guest, and a shebang that names it, start, print the original `argv[0]`, and exit 0.
 
 Because the development machine is x86_64, `verify` also type-checks:
 
@@ -289,27 +304,27 @@ File: `crates/cli/tests/device_loader_exec.rs`. One test named `device_loader_ex
 cargo test -p graft --test device_loader_exec -- --ignored --nocapture
 ```
 
-Steps inside the test, after D10 and D11 are locked:
+Steps inside the test:
 
 1. Fail immediately unless `cfg!(target_arch = "aarch64")`.
-2. Create a temporary rootfs with `/etc/hostname` containing a known string, the fixture guest, and any loader D10 requires. Bind host `/proc` at guest `/proc` so `readlinkat` of `/proc/self/exe` reaches the kernel link. Do not use `proot` or `--backend native`.
+2. Create a temporary rootfs with `/etc/hostname` containing a known string, the checked-in dynamic musl guest, and the musl loader it names (D10). Bind host `/proc` at guest `/proc` so `readlinkat` of `/proc/self/exe` reaches the kernel link. Do not use `proot` or `--backend native`.
 3. Call `PtraceBackend::exec` with a dynamic entrypoint. The guest writes the original `argv[0]`, the `readlinkat` result for `/proc/self/exe`, and the hostname, then exits 0. `argv[0]` must not be the loader path.
-4. A second `exec` starts a shebang script whose interpreter is that dynamic guest, or `/bin/sh` if D11 chooses Alpine. The script must run.
+4. A second `exec` starts a shebang script whose interpreter is that dynamic guest. The script must run.
 5. A third `exec` runs the existing path-slice containment check: opening `/system/bin/sh` must observe `ENOENT` when that path is absent from the rootfs.
 6. Print `device.page_size` from `getconf PAGE_SIZE` or the probe helper. If loader `execve` returns `ENOEXEC`, fail and save that output. Do not add a mapper.
 7. Assert the results. Print enough to save.
 
-The test needs neither network access nor a pulled image unless D11 chooses Alpine. Keep `device_path_slice` and `device_sigsys` as regressions.
+The test needs neither network access nor a pulled image. Alpine `sh` and glibc stay later gates (D11). Keep `device_path_slice` and `device_sigsys` as regressions. The docs task records the musl license and rebuild commands for the vendored loader.
 
 ## Acceptance criteria
 
-Host tests must cover at least the following, once D1–D12 are locked.
+Host tests must cover at least the following.
 
 1. **Inspect:** static aarch64, `PT_INTERP` path, shebang interpreter, and non-aarch64 rejection.
 2. **Rewrite:** dynamic exec runs the guest loader host path and keeps original `argv[0]` through `--argv0`.
 3. **Shebang:** interpreter is resolved in guest space; recursion past the cap fails; the host `/bin/sh` is not used.
 4. **`/proc/self/exe`:** `readlinkat` returns the remembered guest ELF path.
-5. **Static:** a static guest still starts, and `readlinkat` of `/proc/self/exe` returns that guest path if D8 locks that.
+5. **Static:** a static guest still starts, and `readlinkat` of `/proc/self/exe` returns that guest path.
 6. **Containment:** a missing guest `/system/bin/sh` does not exec the host binary.
 7. **Path slice and SIGSYS:** `openat` rewrite, `openat2` cancel, and trapped-call repair still hold.
 8. **CLI:** `--backend native` is still rejected; `graft run` still uses `proot`.
@@ -322,13 +337,13 @@ Manual device acceptance: on a phone, `cargo test -p graft --test device_loader_
 
 `ptrace-device-probe` measured the phone. `ptrace-path-slice` proved rootfs translation for one static guest. `ptrace-sigsys` repairs Android traps. This feature is Phase 2 milestone 4. `ptrace-vfs` adds dirfds, `getcwd`, and hard-link emulation. `ptrace-fake-root` adds virtual credentials. `ptrace-threads` adds clone. `ptrace-unix-sockets` adds `accept` repair and `openat2` emulation if a guest needs it. `cli-backend-select` lets `graft run --backend native` call this `exec`.
 
-Alpine `sh` and Debian `python3` are later gates. They need this rewrite. They may also need later VFS calls. D11 decides whether this slice's device test stops at a musl fixture or already runs Alpine `sh`.
+Alpine `sh` and Debian `python3` are later gates. They need this rewrite. They may also need later VFS calls. This slice's device test stops at the musl fixture (D11).
 
 ## Layer ownership
 
 | Task | Issue | This feature |
 |------|-------|----------------|
-| `oci` | #74 | **No-op**, unless a locked decision needs a resolver helper. Path resolution already lives in `oci-core`. |
+| `oci` | #74 | **No-op.** Path resolution already lives in `oci-core`, including relative paths against tracked cwd. |
 | `runtime` | #75 | **No-op.** `RuntimeSpec` already has the fields this slice reads. |
 | `backend` | #76 | **Implement** shebang, `PT_INTERP` rewrite, guest `execve`, and `/proc/self/exe` in `backend-ptrace`. |
 | `cli` | #77 | **Add** `device_loader_exec`. Leave `--backend native` rejected. |
@@ -369,7 +384,7 @@ The `docs` task also:
 
 ## Touchpoints
 
-- Likely edits: `crates/backend-ptrace/src/elf.rs`, `src/syscalls.rs`, `src/tracer.rs`, `src/lib.rs`, `src/sys/child.rs`, `src/sys/load.rs` if D9 needs it, host tests in those modules, and new `crates/cli/tests/device_loader_exec.rs` plus fixtures D10 names.
+- Likely edits: `crates/backend-ptrace/src/elf.rs`, `src/syscalls.rs`, `src/tracer.rs`, `src/lib.rs`, `src/sys/child.rs`, `src/sys/load.rs`, host tests in those modules, and new `crates/cli/tests/device_loader_exec.rs` plus the checked-in dynamic musl guest and loader.
 - Docs edits: `README.md`, new `docs/decisions/012-ptrace-loader-exec.md`, new `docs/learn/ptrace-loader-exec.md`, and the lessons listed under **Teaching**.
 - Host tests vs device tests: inspect, shebang, and argv rewrite run on any host. Real `exec` runs on aarch64. Android `EACCES` and page size are observed on a phone.
 - Must not contradict [README.md](../../README.md) workspace boundaries (`oci-core` stays free of ptrace).
@@ -387,9 +402,8 @@ Current state (do not pretend stubs work):
 ## Risks
 
 - The x86_64 development machine type-checks aarch64 tracer code and runs the scripted tests. Real dynamic exec needs an aarch64 host or the phone.
-- The recorded phone returned `EACCES` for static app-data `execve`. A rewritten exec of the guest loader can hit the same denial. D9 has to say what happens then.
-- Passing the plan's `host_path_of_program` in argv can break the loader's later `openat`, because the path slice treats an absolute path as a guest path. D3 has to settle that.
-- An 8 KiB scratch slot can be too small for a rewritten argv. Decision 2 says grow the mapping. D7 can keep a smaller rule for this slice.
+- The recorded phone returned `EACCES` for static app-data `execve`. A rewritten exec of the guest loader can hit the same denial. D9 reuses the userspace start for the initial loader. A later guest `execve` that returns `EACCES` is returned to the guest, so a second program may fail on that phone.
+- The rewritten argv passes the guest path of the program (D3), so the loader's later `openat` still goes through the path-slice rewrite.
 - `device_path_slice` and `device_sigsys` on the recorded phone are still remaining manual work. This feature's device test depends on the same start and scratch path.
 - A 16 KB kernel can reject a guest ELF with `ENOEXEC`. That result has not been recorded. This slice reports it and does not add a mapper.
 - `ops-android-build` is not done, so a phone run uses a native Termux build.
@@ -410,126 +424,24 @@ Current state (do not pretend stubs work):
 - Full Decision 6 path translation (`faccessat`, `mkdirat`, `readlinkat` of ordinary paths, and the rest), except the `/proc/self/exe` names this feature answers
 - Marking `ptrace-loader-exec` implemented or ✅ in the backlog during spec
 
-## Open decisions
+## Locked decisions
 
-Implementation waits until the user locks each item. Recommendations are proposals.
+The user accepted these on 2026-12-29. Implement them as written.
 
-### D1. Initial start of a dynamic or shebang entrypoint
+- **D1. Initial start of a dynamic or shebang entrypoint (option A).** The parent classifies the resolved file. For a dynamic ELF it builds the rewritten argv and the child execs the host path of the guest loader. Later guest `execve` uses the same classifier.
+- **D2. `execveat` (option A).** Handle `execve` in this slice. Cancel `execveat` with `-ENOSYS`. Add `execveat` when a named guest needs it.
+- **D3. Program path placed in the rewritten argv (option A).** `execve` pathname is the host path of the guest loader. The program path in argv is the guest path, so the existing `openat` rewrite finds the file. argv[0] of the rewritten exec is the guest interpreter path.
+- **D4. `--argv0` vector (option A).** Use `[guest_interpreter_path, "--argv0", original_argv0, guest_path_of_program, args...]`. Keep the original remaining args. `env` stays the guest env.
+- **D5. Shebang parse and recursion cap (option A).** Follow Linux: optional spaces after `#!`, interpreter token, one optional argument (the rest of the line), interpreter resolved in guest space, relative interpreter resolved against guest cwd, recursion cap 4, overflow `ELOOP`.
+- **D6. Which `/proc` names get the remembered path (option A).** Remember the guest path of the ELF that ran, after shebang. Answer `readlinkat` of `/proc/self/exe`, `/proc/<guest-pid>/exe`, `/proc/thread-self/exe`, and `/proc/<guest-pid>/task/<tid>/exe`. Bind host `/proc` in the device test. Other `readlinkat` paths stay with `ptrace-vfs`.
+- **D7. Scratch size for rewritten argv (option A).** Grow the mapping when the rewritten paths or argv do not fit.
+- **D8. Static guests and `/proc/self/exe` (option A).** Record the guest path for a static start too, and answer the D6 names.
+- **D9. `execve` `EACCES` on Android app storage (option A).** Initial start: on `EACCES`, if the file the child was told to exec has no `PT_INTERP` and an execute bit, reuse the userspace start. Later guest `execve`: if the rewritten call returns `EACCES`, return `EACCES` to the guest. Document that a phone which denies `execve` cannot yet exec a second program.
+- **D10. Device-test fixture (option A).** Check in a small dynamic aarch64 guest and the musl loader it names, with the license recorded. The device test installs both. No network.
+- **D11. How far the device test goes (option A).** Device proof is the D10 musl fixture: dynamic start, original `argv[0]`, `/proc/self/exe`, shebang to that guest, and static containment. Host tests still build the same rewrite for a glibc `PT_INTERP` string. Alpine `sh` and glibc stay later gates.
+- **D12. Guest `execve` of a relative path (option A).** Resolve a relative `execve` path against tracked guest cwd, matching `AT_FDCWD` `openat`.
 
-Today the parent requires a static ELF and the child `execve`s that host path after the first `SIGSTOP`. Those pre-exec calls are not rewritten as guest syscalls.
-
-- **A.** The parent classifies the resolved file. For a dynamic ELF it builds the rewritten argv and the child execs the host path of the guest loader. Later guest `execve` uses the same classifier. (Recommended.)
-- **B.** The child still `execve`s the guest program host path. The tracer intercepts that first `execve` and rewrites it.
-- **C.** The initial entrypoint stays static. Shebang and `PT_INTERP` apply only to later guest `execve`.
-
-B needs the first `execve` to be a rewritten syscall stop. The current handshake execs before the session treats stops as guest syscalls. C cannot start Alpine `sh` as the entrypoint.
-
-### D2. `execveat`
-
-musl and BusyBox usually call `execve`. glibc `posix_spawn` can use `execveat`. Dirfd resolution is `ptrace-vfs`.
-
-- **A.** Handle `execve` in this slice. Cancel `execveat` with `-ENOSYS`. Add `execveat` when a named guest needs it. (Recommended.)
-- **B.** Implement `execveat` now for absolute paths and `AT_FDCWD`. A relative path with another dirfd returns `-ENOSYS`.
-- **C.** Leave `execveat` as a pass-through.
-
-C can exec a host path. B is closer to a later glibc spawn, and it still cannot resolve a real dirfd.
-
-### D3. Program path placed in the rewritten argv
-
-The plan writes `host_path_of_program`. After the loader starts, its `openat` of an absolute path is rewritten as a guest path.
-
-- **A.** `execve` pathname is the host path of the guest loader. The program path in argv is the guest path, so the existing `openat` rewrite finds the file. argv[0] of the rewritten exec is the guest interpreter path. (Recommended.)
-- **B.** Follow the plan text and pass the host path of the program. Then `openat` of that host path must pass through, or the host path must be visible as a guest path.
-
-B exposes host layout to the loader and fights containment. A matches the path slice that already exists.
-
-### D4. `--argv0` vector
-
-The plan's vector is `[loader, "--argv0", original_argv0, host_path_of_program, args...]`.
-
-- **A.** Use that shape, with the program path chosen by D3. Keep the original remaining args. `env` stays the guest env. (Recommended.)
-- **B.** Exec the loader with the original argv only, and rely on the loader to keep `argv[0]`.
-
-B is what breaks BusyBox. musl and glibc document `--argv0`.
-
-### D5. Shebang parse and recursion cap
-
-Linux caps nested shebang at 4. The interpreter is the path on the `#!` line. Linux does not search `PATH`.
-
-- **A.** Follow Linux: optional spaces after `#!`, interpreter token, one optional argument (the rest of the line), interpreter resolved in guest space, relative interpreter resolved against guest cwd, recursion cap 4, overflow `ELOOP`. (Recommended.)
-- **B.** Require an absolute interpreter path. Cap remains 4.
-- **C.** Cap at 8.
-
-B rejects a relative shebang Linux would run. C is looser than the kernel.
-
-### D6. Which `/proc` names get the remembered path
-
-Section 5.3 names `/proc/self/exe` and `/proc/<pid>/exe`. Decision 4 also stores guest `/proc/self/exe` in the side table.
-
-- **A.** Remember the guest path of the ELF that ran, after shebang. Answer `readlinkat` of `/proc/self/exe`, `/proc/<guest-pid>/exe`, `/proc/thread-self/exe`, and `/proc/<pid>/task/<tid>/exe`. Bind host `/proc` in the device test. Other `readlinkat` paths stay with `ptrace-vfs`. (Recommended.)
-- **B.** Answer only the two names in Section 5.3.
-- **C.** Defer all `/proc/self/exe` handling to `ptrace-vfs`.
-
-C contradicts the backlog row. B misses names libc and runtimes also read.
-
-### D7. Scratch size for rewritten argv
-
-Decision 2: slot is 8 KiB, enough for two `PATH_MAX` strings plus a small argv rewrite. Grow by remapping if `execve` argv exceeds the slot.
-
-- **A.** Grow the mapping when the rewritten paths or argv do not fit. (Recommended.)
-- **B.** Fail the exec with `-E2BIG` if the rewrite does not fit 8 KiB.
-
-B is smaller. A long guest command line would fail even when the kernel would accept it.
-
-### D8. Static guests and `/proc/self/exe`
-
-Section 5.3: static Go and Rust binaries still need `/proc/self/exe` if they look themselves up.
-
-- **A.** Record the guest path for a static start too, and answer the D6 names. (Recommended.)
-- **B.** Record the path only after a loader rewrite.
-
-B leaves a static guest seeing the host path of its rootfs file.
-
-### D9. `execve` `EACCES` on Android app storage
-
-ADR 010: the phone returned `EACCES` for a static guest, and the child maps a static ELF with no `PT_INTERP`. A musl or glibc loader is usually an ET_DYN with no `PT_INTERP`. After the loader starts, a later guest `execve` of another program uses kernel `execve` again.
-
-- **A.** Initial start: on `EACCES`, if the file the child was told to exec has no `PT_INTERP` and an execute bit, reuse the userspace start. Later guest `execve`: if the rewritten call returns `EACCES`, return `EACCES` to the guest. Document that a phone which denies `execve` cannot yet exec a second program. (Recommended for this milestone.)
-- **B.** Initial start uses the same userspace fallback. A later rewritten `execve` that fails `EACCES` maps the new no-`PT_INTERP` image inside the tracee.
-- **C.** Dynamic start requires kernel `execve` to succeed. No userspace fallback.
-
-C can fail on the same phone that needed ADR 010. B is the path Alpine `sh` needs on that phone, and it is a larger tracer change. A can prove loader start and `/proc/self/exe` without a second exec.
-
-### D10. Device-test fixture
-
-Current ptrace device tests install a checked-in freestanding static guest. A dynamic guest needs a `PT_INTERP` and that loader in the temporary rootfs.
-
-- **A.** Check in a small dynamic aarch64 guest and the musl loader it names, with the license recorded. The device test installs both. No network. (Recommended.)
-- **B.** Build the dynamic guest on the device when a musl toolchain is present. Skip otherwise.
-- **C.** Do not add a dynamic fixture. The device test only re-runs the static guests.
-
-B is not reproducible on a stock Termux image. C does not prove this feature on the phone. Vendoring a musl loader adds binary blobs; the docs task must record the license and rebuild commands.
-
-### D11. How far the device test goes
-
-The plan says musl first, glibc second. Phase 2 exit later runs Alpine `sh` and Debian `python3`. Those shells may need `ptrace-vfs`.
-
-- **A.** Device proof is the D10 musl fixture: dynamic start, original `argv[0]`, `/proc/self/exe`, shebang to that guest, and static containment. Host tests still build the same rewrite for a glibc `PT_INTERP` string. Alpine `sh` and glibc stay later gates. (Recommended.)
-- **B.** The device test also runs unpacked Alpine `sh` if a rootfs is already present. It does not pull.
-- **C.** The device test pulls `alpine:latest` and runs `sh`.
-
-C needs network and may fail on VFS gaps outside this feature. B is useful if an Alpine rootfs is already on the phone, and it can fail for reasons this slice does not own.
-
-### D12. Guest `execve` of a relative path
-
-The path slice joins a relative `openat` against tracked cwd when dirfd is `AT_FDCWD`. `execve` has no dirfd.
-
-- **A.** Resolve a relative `execve` path against tracked guest cwd, matching `AT_FDCWD` `openat`. (Recommended.)
-- **B.** Cancel a relative `execve` with `-ENOSYS`.
-
-B breaks `execve("./prog")` and some `PATH` searches that pass a relative path. Absolute guest paths still work under B.
-
-No decisions are locked. Implementation starts after the user chooses.
+No open decisions remain.
 
 ---
 
@@ -559,7 +471,7 @@ No decisions are locked. Implementation starts after the user chooses.
 ## Handoff summary
 
 - Start a shebang or dynamic aarch64 guest under `PtraceBackend::exec`: exec the guest loader from the rootfs, keep original `argv[0]` with `--argv0`, and answer `/proc/self/exe` with the guest ELF path.
-- `elf.rs` becomes the host-testable inspector for static, `PT_INTERP`, and shebang. `oci-core` and `runtime-api` stay unchanged unless a locked decision needs a helper. `--backend native` stays rejected.
-- Open decisions D1–D12 must be locked before implementation. Guest-visible choices include the argv program path, `execveat`, `EACCES` fallback, and how far the device test goes.
+- `elf.rs` becomes the host-testable inspector for static, `PT_INTERP`, and shebang. `oci-core` and `runtime-api` stay unchanged. `--backend native` stays rejected.
+- D1–D12 are locked as option A: parent classifies and the child execs the guest loader; `execveat` returns `-ENOSYS`; argv carries the guest program path and `--argv0`; shebang follows Linux with cap 4; `/proc/self/exe` and the related names return the guest ELF path; scratch grows; initial `EACCES` reuses the userspace start; later `EACCES` returns to the guest; the device test uses a checked-in musl fixture.
 - Plan requirements that are already given: musl first, no auxv patch until a test fails, no 16 KB mapper, Play Store Termux unsupported, Graft is not a sandbox.
 - The docs task writes `docs/learn/ptrace-loader-exec.md`. Phone proof is ignored `device_loader_exec`.
