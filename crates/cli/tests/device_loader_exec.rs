@@ -78,18 +78,32 @@ fn spec(rootfs: &Path, argv: Vec<String>) -> RuntimeSpec {
 }
 
 fn run(rootfs: &Path, argv: Vec<String>) -> i32 {
+    let _ = fs::remove_file(rootfs.join("graft-start.log"));
     match PtraceBackend.exec(&spec(rootfs, argv)) {
         Ok(status) => {
             println!("loader-exec status={status}");
+            dump_guest_files(rootfs);
             status
         }
         Err(err) => {
             println!("loader-exec error={err}");
+            dump_guest_files(rootfs);
             if err.contains("ENOEXEC") || err.contains("errno 8") {
                 panic!("loader execve returned ENOEXEC: {err}");
             }
             panic!("native exec failed: {err}");
         }
+    }
+}
+
+fn dump_guest_files(rootfs: &Path) {
+    match fs::read_to_string(rootfs.join("graft-start.log")) {
+        Ok(text) => println!("start log:\n{text}"),
+        Err(_) => println!("start log: missing (kernel exec or fallback did not run)"),
+    }
+    match fs::read_to_string(rootfs.join("result")) {
+        Ok(text) => println!("guest result:\n{text}"),
+        Err(_) => println!("guest result: missing"),
     }
 }
 
@@ -123,9 +137,17 @@ fn device_loader_exec() {
     fs::write(rootfs.join("etc/hostname"), b"graft-device\n").unwrap();
     fs::create_dir(rootfs.join("proc")).unwrap();
 
-    install(&rootfs, "/bin/guest", GUEST);
     install(&rootfs, "/lib/ld-musl-aarch64.so.1", LOADER);
 
+    // Static start first: if this also dies with 139, the userspace mapper
+    // itself is faulting. If it exits 0, the crash is in the musl loader path.
+    install(&rootfs, "/bin/guest", PATH_GUEST);
+    let static_status = run(&rootfs, vec!["/bin/guest".into()]);
+    println!("static start status={static_status}");
+    assert_eq!(static_status, 0, "static userspace/kernel start failed");
+
+    install(&rootfs, "/bin/guest", GUEST);
+    let _ = fs::remove_file(rootfs.join("result"));
     let status = run(&rootfs, vec!["/bin/guest".into()]);
     assert_eq!(status, 0);
     let dynamic = fs::read_to_string(rootfs.join("result")).unwrap();

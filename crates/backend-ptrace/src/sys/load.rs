@@ -127,20 +127,33 @@ unsafe fn load_and_jump(
     envp: *const u64,
     pipe_write: i32,
 ) -> i64 {
+    unsafe { note(b"userspace-start\n") };
     let image = match unsafe { read_image(fd) } {
         Ok(image) => image,
-        Err(errno) => return errno,
+        Err(errno) => {
+            unsafe { note(b"read-image-failed\n") };
+            return errno;
+        }
     };
+    unsafe { note(b"read-image-ok\n") };
     let mapped = match unsafe { map_image(fd, &image, page) } {
         Ok(mapped) => mapped,
-        Err(errno) => return errno,
+        Err(errno) => {
+            unsafe { note(b"map-image-failed\n") };
+            return errno;
+        }
     };
+    unsafe { note_hex(b"mapped bias=", mapped.bias) };
     if let Err(errno) = unsafe { apply_relative(&image, mapped.bias) } {
+        unsafe { note(b"reloc-failed\n") };
         return errno;
     }
+    unsafe { note(b"reloc-ok\n") };
     if let Err(errno) = unsafe { protect_segments(&image, mapped.bias, page) } {
+        unsafe { note(b"mprotect-failed\n") };
         return errno;
     }
+    unsafe { note(b"mprotect-ok\n") };
     let stack = unsafe {
         syscall(
             libc::SYS_mmap,
@@ -162,11 +175,61 @@ unsafe fn load_and_jump(
         Err(errno) => return errno,
     };
     let entry = image.entry.wrapping_add(mapped.bias);
+    unsafe { note_hex(b"stack sp=", sp) };
+    unsafe { note_hex(b"jump entry=", entry) };
     // Match a successful `execve`: the handshake pipe is close-on-exec.
     unsafe { call(libc::SYS_close, pipe_write as i64, 0, 0, 0) };
     unsafe { sync_icache(mapped.bias, &image) };
+    unsafe { note(b"jumping\n") };
     unsafe { stop_for_tracer() };
     unsafe { jump(entry, sp) }
+}
+
+const O_WRONLY: i64 = 1;
+const O_CREAT: i64 = 0x40;
+const O_APPEND: i64 = 0x400;
+
+unsafe fn note(msg: &[u8]) {
+    let path = b"graft-start.log\0";
+    let fd = unsafe {
+        call(
+            libc::SYS_openat,
+            AT_FDCWD,
+            path.as_ptr() as i64,
+            O_WRONLY | O_CREAT | O_APPEND,
+            0o644,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    unsafe {
+        call(
+            libc::SYS_write,
+            fd,
+            msg.as_ptr() as i64,
+            msg.len() as i64,
+            0,
+        )
+    };
+    unsafe { call(libc::SYS_close, fd, 0, 0, 0) };
+}
+
+unsafe fn note_hex(label: &[u8], value: u64) {
+    unsafe { note(label) };
+    let mut buf = [0u8; 17];
+    let mut n = value;
+    for i in (0..16).rev() {
+        let digit = (n & 0xf) as u8;
+        buf[i] = if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + (digit - 10)
+        };
+        n >>= 4;
+    }
+    buf[16] = b'\n';
+    unsafe { note(&buf) };
 }
 
 struct Mapped {

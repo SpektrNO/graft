@@ -74,6 +74,8 @@ pub(crate) struct Session<T: SliceTracee> {
     exe_guest: Vec<u8>,
     pending_exe: Option<Vec<u8>>,
     pending_execve: bool,
+    last_syscall: u64,
+    syscall_stops: u32,
 }
 
 impl<T: SliceTracee> Session<T> {
@@ -93,6 +95,8 @@ impl<T: SliceTracee> Session<T> {
             exe_guest: Vec::new(),
             pending_exe: None,
             pending_execve: false,
+            last_syscall: 0,
+            syscall_stops: 0,
         }
     }
 
@@ -137,11 +141,15 @@ impl<T: SliceTracee> Session<T> {
             self.pending_cancel = None;
         }
         if sig == SYSCALL_STOP {
+            self.syscall_stops = self.syscall_stops.saturating_add(1);
             if !self.guest_started {
                 self.expecting_exit = !self.expecting_exit;
                 return self.tracee.resume(0);
             }
             return self.on_syscall();
+        }
+        if sig == 11 {
+            self.dump_fault();
         }
         // A userspace start cannot raise PTRACE_EVENT_EXEC. The child stops
         // itself with SIGSTOP once the static image is mapped, then jumps.
@@ -159,6 +167,9 @@ impl<T: SliceTracee> Session<T> {
 
     fn on_syscall(&mut self) -> Result<(), String> {
         if self.is_entry()? {
+            if let Ok(regs) = self.tracee.get_regs() {
+                self.last_syscall = regs.x8();
+            }
             if self.inject_next_entry {
                 self.inject_next_entry = false;
                 return self.inject_mmap();
@@ -166,6 +177,31 @@ impl<T: SliceTracee> Session<T> {
             self.on_entry()
         } else {
             self.on_exit()
+        }
+    }
+
+    fn dump_fault(&mut self) {
+        let pid = self.tracee.pid();
+        match self.tracee.get_regs() {
+            Ok(regs) => eprintln!(
+                "graft-ptrace: SIGSEGV pid={pid} pc={:#x} sp={:#x} x0={:#x} x8={} last_syscall={} stops={} started={}",
+                regs.pc,
+                regs.sp,
+                regs.regs[0],
+                regs.x8(),
+                self.last_syscall,
+                self.syscall_stops,
+                self.guest_started
+            ),
+            Err(err) => eprintln!("graft-ptrace: SIGSEGV pid={pid} regs unreadable: {err}"),
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/maps")) {
+            Ok(maps) => {
+                eprintln!("graft-ptrace: maps begin");
+                eprint!("{maps}");
+                eprintln!("graft-ptrace: maps end");
+            }
+            Err(err) => eprintln!("graft-ptrace: maps unreadable: {err}"),
         }
     }
 
