@@ -3,7 +3,9 @@
 //! Android can deny `execve` of an app-data file even when the mode bits allow
 //! execute. Mapping the image and jumping to its entry does not use `execve`.
 //! The child may use only raw syscalls here. A rewritten dynamic start execs
-//! the guest loader, which itself has no `PT_INTERP`; this mapper still refuses
+//! the guest loader, which itself has no `PT_INTERP`. That loader is a
+//! self-contained static-pie with `R_AARCH64_RELATIVE`, `GLOB_DAT`, and
+//! `JUMP_SLOT` relocations. This mapper applies those types and still refuses
 //! a file that names an interpreter.
 
 use core::arch::asm;
@@ -29,15 +31,25 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_AARCH64: u16 = 183;
 const DT_NULL: u64 = 0;
+const DT_PLTRELSZ: u64 = 2;
+const DT_STRTAB: u64 = 5;
+const DT_SYMTAB: u64 = 6;
 const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
 const DT_RELAENT: u64 = 9;
+const DT_SYMENT: u64 = 11;
+const DT_JMPREL: u64 = 23;
+const R_AARCH64_ABS64: u32 = 257;
+const R_AARCH64_GLOB_DAT: u32 = 1025;
+const R_AARCH64_JUMP_SLOT: u32 = 1026;
 const R_AARCH64_RELATIVE: u32 = 1027;
+const SHN_UNDEF: u16 = 0;
 const AT_NULL: u64 = 0;
 const AT_PAGESZ: u64 = 6;
 const AT_PHDR: u64 = 3;
 const AT_PHENT: u64 = 4;
 const AT_PHNUM: u64 = 5;
+const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
 const AT_RANDOM: u64 = 25;
 const STACK_LEN: u64 = 256 * 1024;
@@ -285,6 +297,11 @@ unsafe fn apply_relative(image: &Image, bias: u64) -> Result<(), i64> {
     let mut rela = 0u64;
     let mut relasz = 0u64;
     let mut relaent = 24u64;
+    let mut jmprel = 0u64;
+    let mut pltrelsz = 0u64;
+    let mut symtab = 0u64;
+    let mut strtab = 0u64;
+    let mut syment = 24u64;
     let mut off = 0u64;
     while off + 16 <= dyn_size {
         let tag = unsafe { read_u64(dyn_vaddr + bias + off) };
@@ -294,31 +311,78 @@ unsafe fn apply_relative(image: &Image, bias: u64) -> Result<(), i64> {
             DT_RELA => rela = val,
             DT_RELASZ => relasz = val,
             DT_RELAENT => relaent = val,
+            DT_JMPREL => jmprel = val,
+            DT_PLTRELSZ => pltrelsz = val,
+            DT_SYMTAB => symtab = val,
+            DT_STRTAB => strtab = val,
+            DT_SYMENT => syment = val,
             _ => {}
         }
         off += 16;
     }
-    if rela == 0 || relasz == 0 {
-        return Ok(());
-    }
-    if relaent != 24 {
+    if relaent != 24 || (syment != 0 && syment != 24) {
         return Err(-libc::ENOEXEC as i64);
     }
+    let dynsym = DynSym {
+        symtab,
+        strtab,
+        bias,
+    };
+    if rela != 0 && relasz != 0 {
+        unsafe { apply_rela_table(rela, relasz, bias, &dynsym) }?;
+    }
+    if jmprel != 0 && pltrelsz != 0 {
+        unsafe { apply_rela_table(jmprel, pltrelsz, bias, &dynsym) }?;
+    }
+    Ok(())
+}
+
+struct DynSym {
+    symtab: u64,
+    strtab: u64,
+    bias: u64,
+}
+
+unsafe fn apply_rela_table(table: u64, size: u64, bias: u64, dynsym: &DynSym) -> Result<(), i64> {
     // Dynamic tags store virtual addresses for a linked image.
     let mut cursor = 0u64;
-    while cursor + 24 <= relasz {
-        let entry = rela + bias + cursor;
+    while cursor + 24 <= size {
+        let entry = table + bias + cursor;
         let r_offset = unsafe { read_u64(entry) };
         let r_info = unsafe { read_u64(entry + 8) };
         let r_addend = unsafe { read_u64(entry + 16) };
         let r_type = (r_info & 0xffff_ffff) as u32;
-        if r_type != R_AARCH64_RELATIVE {
-            return Err(-libc::ENOEXEC as i64);
-        }
-        unsafe { write_u64(r_offset + bias, bias.wrapping_add(r_addend)) };
+        let value = match r_type {
+            R_AARCH64_RELATIVE => bias.wrapping_add(r_addend),
+            R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT | R_AARCH64_ABS64 => {
+                let sym = (r_info >> 32) as u32;
+                unsafe { symbol_value(dynsym, sym) }?.wrapping_add(r_addend)
+            }
+            _ => return Err(-libc::ENOEXEC as i64),
+        };
+        unsafe { write_u64(r_offset + bias, value) };
         cursor += 24;
     }
     Ok(())
+}
+
+unsafe fn symbol_value(dynsym: &DynSym, index: u32) -> Result<u64, i64> {
+    if dynsym.symtab == 0 {
+        return Err(-libc::ENOEXEC as i64);
+    }
+    if dynsym.strtab > dynsym.symtab {
+        let nsyms = (dynsym.strtab - dynsym.symtab) / 24;
+        if u64::from(index) >= nsyms {
+            return Err(-libc::ENOEXEC as i64);
+        }
+    }
+    let entry = dynsym.symtab + dynsym.bias + u64::from(index) * 24;
+    let st_shndx = unsafe { read_u16(entry + 6) };
+    let st_value = unsafe { read_u64(entry + 8) };
+    if st_shndx == SHN_UNDEF {
+        return Err(-libc::ENOEXEC as i64);
+    }
+    Ok(st_value.wrapping_add(dynsym.bias))
 }
 
 unsafe fn protect_segments(image: &Image, bias: u64, page: u64) -> Result<(), i64> {
@@ -397,7 +461,7 @@ unsafe fn build_stack(
         env_store[i] = copied;
     }
     cursor &= !0xf;
-    let words = 1 + argc + 1 + envc + 1 + 16;
+    let words = 1 + argc + 1 + envc + 1 + 18;
     let table_bytes = (words * 8) as u64;
     if cursor < stack_base + table_bytes {
         return Err(-libc::ENOMEM as i64);
@@ -425,6 +489,7 @@ unsafe fn build_stack(
         (AT_PHDR, phdr),
         (AT_PHENT, image.phentsize as u64),
         (AT_PHNUM, image.phnum as u64),
+        (AT_BASE, bias),
         (AT_ENTRY, image.entry.wrapping_add(bias)),
         (AT_RANDOM, random),
         (AT_NULL, 0),
@@ -613,6 +678,10 @@ fn align_down(value: u64, page: u64) -> u64 {
 
 fn align_up(value: u64, page: u64) -> u64 {
     (value + page - 1) & !(page - 1)
+}
+
+unsafe fn read_u16(addr: u64) -> u16 {
+    unsafe { ptr::read_unaligned(addr as *const u16) }
 }
 
 unsafe fn read_u64(addr: u64) -> u64 {

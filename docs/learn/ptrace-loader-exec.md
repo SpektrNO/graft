@@ -65,7 +65,7 @@ After the rewrite, the process image the kernel started is the loader. `readlink
 
 A 16 KB kernel can reject a guest ELF whose `PT_LOAD` alignment is 4 KB. That result is a probe, not a mapper, in this slice. If loader `execve` returns `ENOEXEC`, Graft reports it and stops.
 
-The recorded phone returned `EACCES` for `execve` of a mode `755` file under Termux app storage. The initial start reuses the userspace mapper when the file the child was told to exec has no `PT_INTERP`. A later guest `execve` that returns `EACCES` is returned to the guest, so a second program may fail on that phone.
+The recorded phone returned `EACCES` for `execve` of a mode `755` file under Termux app storage. The initial start reuses the userspace mapper when the file the child was told to exec has no `PT_INTERP`. For a dynamic guest that file is the musl loader. The mapper must apply the loader’s `GLOB_DAT` and `JUMP_SLOT` relocations as well as `RELATIVE`; otherwise the start fails and the original `EACCES` is what the parent sees. A later guest `execve` that returns `EACCES` is returned to the guest, so a second program may fail on that phone.
 
 ## Examples you can run on a Linux host
 
