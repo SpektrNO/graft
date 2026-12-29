@@ -1,14 +1,23 @@
-//! Tracer loop and per-TID state for the static path slice and `SIGSYS` repair.
+//! Tracer loop and per-TID state for path rewrite, `SIGSYS` repair, and loader exec.
+
+#![cfg_attr(
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )),
+    allow(dead_code)
+)]
 
 use std::os::unix::ffi::OsStrExt;
 
 use oci_core::RuntimePath;
 use runtime_api::RuntimeSpec;
 
+use crate::exec::prepare_exec;
 use crate::sys::uapi::{UserPtRegs, WaitStatus};
 use crate::syscalls::{
-    classify_entry, dirfd_arg, resolve_guest, EntryAction, AT_FDCWD, EFAULT, ENAMETOOLONG, ENOENT,
-    NR_CHDIR, NR_NEWFSTATAT, NR_OPENAT,
+    classify_entry, dirfd_arg, resolve_guest, EntryAction, AT_FDCWD, EFAULT, EINVAL, ENAMETOOLONG,
+    ENOENT, NR_CHDIR, NR_EXECVE, NR_NEWFSTATAT, NR_OPENAT, NR_READLINKAT,
 };
 
 const PATH_MAX: usize = 4096;
@@ -54,6 +63,7 @@ pub(crate) struct Session<T: SliceTracee> {
     pub(crate) tracee: T,
     pub(crate) paths: RuntimePath,
     pub(crate) scratch: Option<u64>,
+    scratch_len: u64,
     expecting_exit: bool,
     pending_chdir: Option<String>,
     pending_cancel: Option<i64>,
@@ -61,6 +71,9 @@ pub(crate) struct Session<T: SliceTracee> {
     inject_next_entry: bool,
     logged_unknown: Vec<i32>,
     pub(crate) guest_started: bool,
+    exe_guest: Vec<u8>,
+    pending_exe: Option<Vec<u8>>,
+    pending_execve: bool,
 }
 
 impl<T: SliceTracee> Session<T> {
@@ -69,6 +82,7 @@ impl<T: SliceTracee> Session<T> {
             tracee,
             paths,
             scratch: None,
+            scratch_len: 0,
             expecting_exit: false,
             pending_chdir: None,
             pending_cancel: None,
@@ -76,7 +90,14 @@ impl<T: SliceTracee> Session<T> {
             inject_next_entry: false,
             logged_unknown: Vec::new(),
             guest_started: false,
+            exe_guest: Vec::new(),
+            pending_exe: None,
+            pending_execve: false,
         }
+    }
+
+    pub(crate) fn set_exe_guest(&mut self, guest: impl Into<Vec<u8>>) {
+        self.exe_guest = guest.into();
     }
 
     pub(crate) fn run(&mut self) -> Result<i32, String> {
@@ -97,10 +118,15 @@ impl<T: SliceTracee> Session<T> {
         }
         if event == PTRACE_EVENT_EXEC {
             self.scratch = None;
+            self.scratch_len = 0;
             self.guest_started = true;
             self.inject_next_entry = true;
             self.expecting_exit = false;
             self.pending_cancel = None;
+            self.pending_execve = false;
+            if let Some(guest) = self.pending_exe.take() {
+                self.exe_guest = guest;
+            }
             return self.tracee.resume(0);
         }
         if sig == SIGSYS {
@@ -121,6 +147,7 @@ impl<T: SliceTracee> Session<T> {
         // itself with SIGSTOP once the static image is mapped, then jumps.
         if sig == SIGSTOP && !self.guest_started {
             self.scratch = None;
+            self.scratch_len = 0;
             self.guest_started = true;
             self.inject_next_entry = true;
             self.expecting_exit = false;
@@ -160,14 +187,18 @@ impl<T: SliceTracee> Session<T> {
     }
 
     fn inject_mmap(&mut self) -> Result<(), String> {
-        use crate::scratch::{slot_addr, MAP_LEN, MAP_PRIVATE_ANON, NR_MMAP, PROT_READ_WRITE};
+        self.inject_mmap_len(crate::scratch::MAP_LEN)
+    }
+
+    fn inject_mmap_len(&mut self, map_len: u64) -> Result<(), String> {
+        use crate::scratch::{slot_addr, MAP_PRIVATE_ANON, NR_MMAP, PROT_READ_WRITE};
         use crate::sys::uapi::{SIGSYS, SYSCALL_STOP};
         let saved = self.tracee.get_regs()?;
         let saved_nr = self.tracee.get_syscallno()?;
         let saved_sp = saved.sp;
         let mut regs = saved;
         regs.regs[0] = 0;
-        regs.regs[1] = MAP_LEN;
+        regs.regs[1] = map_len;
         regs.regs[2] = PROT_READ_WRITE;
         regs.regs[3] = MAP_PRIVATE_ANON;
         regs.regs[4] = u64::MAX;
@@ -211,6 +242,7 @@ impl<T: SliceTracee> Session<T> {
             return Err("scratch mmap changed sp".into());
         }
         self.scratch = Some(slot_addr(mapped as u64));
+        self.scratch_len = map_len;
         let mut replay = saved;
         replay.pc = saved.pc.wrapping_sub(4);
         self.tracee.set_regs(&replay)?;
@@ -222,6 +254,12 @@ impl<T: SliceTracee> Session<T> {
     fn on_entry(&mut self) -> Result<(), String> {
         let regs = self.tracee.get_regs()?;
         let nr = regs.x8();
+        if nr == NR_EXECVE {
+            return self.on_execve();
+        }
+        if nr == NR_READLINKAT {
+            return self.on_readlinkat();
+        }
         let path_reg = if nr == NR_CHDIR { 0 } else { 1 };
         if matches!(nr, NR_OPENAT | NR_NEWFSTATAT | NR_CHDIR) {
             match self.peek_first(regs.regs[path_reg]) {
@@ -253,6 +291,99 @@ impl<T: SliceTracee> Session<T> {
                 self.rewrite(path_reg, follow, nr == NR_CHDIR)
             }
         }
+    }
+
+    fn on_execve(&mut self) -> Result<(), String> {
+        let mut regs = self.tracee.get_regs()?;
+        let path = match self.read_path(untag(regs.regs[0])) {
+            Ok(path) => path,
+            Err(errno) => return self.cancel(-errno),
+        };
+        let argv = match self.read_argv(untag(regs.regs[1])) {
+            Ok(argv) => argv,
+            Err(errno) => return self.cancel(-errno),
+        };
+        match prepare_exec(&self.paths, &path, &argv) {
+            Err(errno) => self.cancel(errno),
+            Ok(prepared) => {
+                let mut host = prepared.host_prog.as_os_str().as_bytes().to_vec();
+                if host.len() >= PATH_MAX {
+                    return self.cancel(-ENAMETOOLONG);
+                }
+                host.push(0);
+                let argv_bytes = packed_argv_len(&prepared.argv);
+                let need = align8(host.len() as u64) + argv_bytes as u64;
+                if self.scratch.is_none() || need > self.scratch_len {
+                    // Inject mmap and replay this execve entry once the slot fits.
+                    return self.grow_scratch(need.max(crate::scratch::MAP_LEN));
+                }
+                let slot = self
+                    .scratch
+                    .ok_or_else(|| "scratch mapping is missing".to_string())?;
+                let argv_at = slot + align8(host.len() as u64);
+                let packed = pack_argv(&prepared.argv, argv_at)?;
+                self.tracee.write_mem(slot, &host)?;
+                self.tracee.write_mem(argv_at, &packed)?;
+                regs.regs[0] = slot;
+                regs.regs[1] = argv_at;
+                self.tracee.set_regs(&regs)?;
+                self.pending_exe = Some(prepared.guest_elf.into_bytes());
+                self.pending_execve = true;
+                self.tracee.resume(0)
+            }
+        }
+    }
+
+    fn on_readlinkat(&mut self) -> Result<(), String> {
+        let regs = self.tracee.get_regs()?;
+        let path = match self.read_path(untag(regs.regs[1])) {
+            Ok(path) => path,
+            Err(errno) => return self.cancel(-errno),
+        };
+        if !is_exe_name(&path, self.tracee.pid()) {
+            return self.tracee.resume(0);
+        }
+        let buf = untag(regs.regs[2]);
+        let bufsiz = regs.regs[3] as i64;
+        if buf == 0 {
+            return self.cancel(-EFAULT);
+        }
+        if bufsiz <= 0 {
+            return self.cancel(-EINVAL);
+        }
+        let n = (self.exe_guest.len() as i64).min(bufsiz) as usize;
+        if n > 0 && self.tracee.write_mem(buf, &self.exe_guest[..n]).is_err() {
+            return self.cancel(-EFAULT);
+        }
+        self.cancel(n as i64)
+    }
+
+    fn read_argv(&mut self, addr: u64) -> Result<Vec<Vec<u8>>, i64> {
+        if addr == 0 {
+            return Ok(Vec::new());
+        }
+        let mut argv = Vec::new();
+        for i in 0..256 {
+            let mut ptr = [0u8; 8];
+            let n = self
+                .tracee
+                .read_mem(addr + (i * 8) as u64, &mut ptr)
+                .map_err(|_| EFAULT)?;
+            if n < 8 {
+                return Err(EFAULT);
+            }
+            let value = u64::from_le_bytes(ptr);
+            if value == 0 {
+                return Ok(argv);
+            }
+            argv.push(self.read_path(untag(value))?);
+        }
+        Err(EFAULT)
+    }
+
+    fn grow_scratch(&mut self, need: u64) -> Result<(), String> {
+        let map_len = align_map(need);
+        self.inject_mmap_len(map_len)
     }
 
     fn peek_first(&mut self, addr: u64) -> Peek {
@@ -333,6 +464,10 @@ impl<T: SliceTracee> Session<T> {
                 let _ = self.paths.set_cwd(guest);
             }
         }
+        if self.pending_execve {
+            self.pending_execve = false;
+            self.pending_exe = None;
+        }
         self.tracee.resume(0)
     }
 
@@ -401,6 +536,49 @@ fn untag(addr: u64) -> u64 {
     addr & 0x00ff_ffff_ffff_ffff
 }
 
+fn align8(value: u64) -> u64 {
+    (value + 7) & !7
+}
+
+fn align_map(need: u64) -> u64 {
+    let slot = crate::scratch::SLOT_SIZE;
+    need.div_ceil(slot) * slot
+}
+
+fn packed_argv_len(argv: &[Vec<u8>]) -> usize {
+    let mut n = (argv.len() + 1) * 8;
+    for arg in argv {
+        n += arg.len() + 1;
+    }
+    n
+}
+
+fn pack_argv(argv: &[Vec<u8>], base: u64) -> Result<Vec<u8>, String> {
+    let ptrs = argv.len() + 1;
+    let mut strings_at = ptrs * 8;
+    let mut out = vec![0u8; strings_at];
+    for (i, arg) in argv.iter().enumerate() {
+        if arg.contains(&0) {
+            return Err("argv contains NUL".into());
+        }
+        let ptr = base + strings_at as u64;
+        out[i * 8..i * 8 + 8].copy_from_slice(&ptr.to_le_bytes());
+        out.extend_from_slice(arg);
+        out.push(0);
+        strings_at = out.len();
+    }
+    Ok(out)
+}
+
+fn is_exe_name(path: &[u8], pid: i32) -> bool {
+    if path == b"/proc/self/exe" || path == b"/proc/thread-self/exe" {
+        return true;
+    }
+    let pid_exe = format!("/proc/{pid}/exe");
+    let task_exe = format!("/proc/{pid}/task/{pid}/exe");
+    path == pid_exe.as_bytes() || path == task_exe.as_bytes()
+}
+
 #[cfg(all(
     target_arch = "aarch64",
     any(target_os = "linux", target_os = "android")
@@ -412,7 +590,7 @@ mod real {
     use runtime_api::RuntimeSpec;
 
     use super::{Session, SliceTracee};
-    use crate::elf;
+    use crate::exec::{entrypoint_path, prepare_exec};
     use crate::mem;
     use crate::sys::aarch64::{get_regs, get_syscallno, set_regs, set_syscallno, syscall_info};
     use crate::sys::siginfo;
@@ -449,17 +627,18 @@ mod real {
             .collect();
         let paths = RuntimePath::new(spec.rootfs.clone(), binds, spec.cwd.clone())
             .map_err(|errno| format!("cwd: errno {errno}"))?;
-        let program = resolve_program(&paths, &spec.entrypoint_argv[0], &spec.cwd)?;
-        elf::is_static_aarch64(&program)?;
-        let cwd_host = paths
-            .resolve(spec.cwd.as_bytes(), Follow::FollowLast)
-            .map_err(|errno| format!("cwd resolve: errno {errno}"))?
-            .host;
+        let filename = entrypoint_path(&spec.entrypoint_argv[0], &spec.cwd);
         let argv: Vec<Vec<u8>> = spec
             .entrypoint_argv
             .iter()
             .map(|arg| arg.as_bytes().to_vec())
             .collect();
+        let prepared = prepare_exec(&paths, &filename, &argv)
+            .map_err(|errno| format!("program: errno {}", -errno))?;
+        let cwd_host = paths
+            .resolve(spec.cwd.as_bytes(), Follow::FollowLast)
+            .map_err(|errno| format!("cwd resolve: errno {errno}"))?
+            .host;
         let env: Vec<Vec<u8>> = spec
             .env
             .iter()
@@ -467,8 +646,8 @@ mod real {
             .collect();
         let image = GuestImage::new(
             cwd_host.as_os_str().as_bytes(),
-            program.as_os_str().as_bytes(),
-            &argv,
+            prepared.host_prog.as_os_str().as_bytes(),
+            &prepared.argv,
             &env,
         )
         .map_err(|err| format!("guest image: {err}"))?;
@@ -492,6 +671,7 @@ mod real {
         )
         .map_err(|err| format!("setoptions: {err}"))?;
         let mut session = Session::new(Live { child }, paths);
+        session.set_exe_guest(prepared.guest_elf.into_bytes());
         session.tracee.resume(0)?;
         let status = session.run()?;
         if !session.guest_started {
@@ -502,27 +682,6 @@ mod real {
             ));
         }
         Ok(status)
-    }
-
-    fn resolve_program(
-        paths: &RuntimePath,
-        argv0: &str,
-        cwd: &str,
-    ) -> Result<std::path::PathBuf, String> {
-        let path = if argv0.starts_with('/') {
-            argv0.as_bytes().to_vec()
-        } else {
-            let mut joined = cwd.as_bytes().to_vec();
-            if !cwd.ends_with('/') {
-                joined.push(b'/');
-            }
-            joined.extend_from_slice(argv0.as_bytes());
-            joined
-        };
-        paths
-            .resolve(&path, Follow::FollowLast)
-            .map(|resolved| resolved.host)
-            .map_err(|errno| format!("program resolve: errno {errno}"))
     }
 
     struct Live {
@@ -733,6 +892,8 @@ mod tests {
         let mut session = Session::new(Script::new(), paths);
         session.guest_started = true;
         session.scratch = Some(0x5000);
+        session.scratch_len = crate::scratch::MAP_LEN;
+        session.set_exe_guest(b"/bin/guest".to_vec());
         session
     }
 
@@ -1006,6 +1167,251 @@ mod tests {
         session.on_sigsys().unwrap();
         assert_eq!(session.tracee.last_resume, 0);
         assert_eq!(session.tracee.regs.x0(), -38);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn write_exec(path: &std::path::Path, bytes: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn static_elf() -> Vec<u8> {
+        elf_bytes(None)
+    }
+
+    fn dynamic_elf(interp: &[u8]) -> Vec<u8> {
+        elf_bytes(Some(interp))
+    }
+
+    fn elf_bytes(interp: Option<&[u8]>) -> Vec<u8> {
+        let interp_bytes = interp.map(|s| {
+            let mut v = s.to_vec();
+            v.push(0);
+            v
+        });
+        let phdrs = if interp_bytes.is_some() { 2 } else { 1 };
+        let interp_off = 64 + phdrs * 56;
+        let mut bytes = vec![0u8; interp_off + interp_bytes.as_ref().map(|v| v.len()).unwrap_or(0)];
+        bytes[0..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[16..18].copy_from_slice(&3u16.to_le_bytes());
+        bytes[18..20].copy_from_slice(&183u16.to_le_bytes());
+        bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&(phdrs as u16).to_le_bytes());
+        bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
+        if let Some(interp_bytes) = interp_bytes {
+            let off = 64 + 56;
+            bytes[off..off + 4].copy_from_slice(&3u32.to_le_bytes());
+            bytes[off + 8..off + 16].copy_from_slice(&(interp_off as u64).to_le_bytes());
+            bytes[off + 32..off + 40].copy_from_slice(&(interp_bytes.len() as u64).to_le_bytes());
+            bytes[interp_off..].copy_from_slice(&interp_bytes);
+        }
+        bytes
+    }
+
+    fn plant_argv(session: &mut Session<Script>, argv: &[&[u8]]) {
+        let mut ptrs = Vec::new();
+        let mut cursor = 0x3400u64;
+        for (i, arg) in argv.iter().enumerate() {
+            let mut bytes = arg.to_vec();
+            bytes.push(0);
+            session.tracee.write_mem(cursor, &bytes).unwrap();
+            ptrs.push(cursor);
+            cursor += 0x40;
+            let _ = i;
+        }
+        ptrs.push(0);
+        let mut table = Vec::new();
+        for ptr in ptrs {
+            table.extend_from_slice(&ptr.to_le_bytes());
+        }
+        session.tracee.write_mem(0x3200, &table).unwrap();
+        session.tracee.regs.regs[1] = 0x3200;
+    }
+
+    fn read_cstr(session: &mut Session<Script>, addr: u64) -> Vec<u8> {
+        let mut buf = vec![0u8; 128];
+        let n = session.tracee.read_mem(addr, &mut buf).unwrap();
+        buf.truncate(n);
+        if let Some(end) = buf.iter().position(|&b| b == 0) {
+            buf.truncate(end);
+        }
+        buf
+    }
+
+    fn read_rewritten_argv(session: &mut Session<Script>) -> Vec<Vec<u8>> {
+        let table = session.tracee.regs.regs[1];
+        let mut argv = Vec::new();
+        for i in 0..16 {
+            let mut ptr = [0u8; 8];
+            session
+                .tracee
+                .read_mem(table + (i * 8) as u64, &mut ptr)
+                .unwrap();
+            let value = u64::from_le_bytes(ptr);
+            if value == 0 {
+                break;
+            }
+            argv.push(read_cstr(session, value));
+        }
+        argv
+    }
+
+    #[test]
+    fn scripted_dynamic_execve_points_at_guest_loader() {
+        let (root, paths) = rootfs();
+        fs::create_dir(root.join("bin")).unwrap();
+        fs::create_dir(root.join("lib")).unwrap();
+        write_exec(
+            &root.join("bin/dyn"),
+            &dynamic_elf(b"/lib/ld-musl-aarch64.so.1"),
+        );
+        write_exec(&root.join("lib/ld-musl-aarch64.so.1"), &static_elf());
+        let mut session = started(paths);
+        session.tracee.regs.regs[0] = 0x3000;
+        session.tracee.regs.regs[8] = NR_EXECVE;
+        session.tracee.write_mem(0x3000, b"/bin/dyn\0").unwrap();
+        plant_argv(&mut session, &[b"dyn", b"tail"]);
+        session.on_entry().unwrap();
+        let path_reg = session.tracee.regs.regs[0];
+        let host = read_cstr(&mut session, path_reg);
+        assert_eq!(
+            host,
+            root.join("lib/ld-musl-aarch64.so.1").as_os_str().as_bytes()
+        );
+        assert_eq!(
+            read_rewritten_argv(&mut session),
+            vec![
+                b"/lib/ld-musl-aarch64.so.1".to_vec(),
+                b"--argv0".to_vec(),
+                b"dyn".to_vec(),
+                b"/bin/dyn".to_vec(),
+                b"tail".to_vec(),
+            ]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scripted_static_execve_keeps_host_path() {
+        let (root, paths) = rootfs();
+        fs::create_dir(root.join("bin")).unwrap();
+        write_exec(&root.join("bin/guest"), &static_elf());
+        let mut session = started(paths);
+        session.tracee.regs.regs[0] = 0x3000;
+        session.tracee.regs.regs[8] = NR_EXECVE;
+        session.tracee.write_mem(0x3000, b"/bin/guest\0").unwrap();
+        plant_argv(&mut session, &[b"/bin/guest"]);
+        session.on_entry().unwrap();
+        let path_reg = session.tracee.regs.regs[0];
+        let host = read_cstr(&mut session, path_reg);
+        assert_eq!(host, root.join("bin/guest").as_os_str().as_bytes());
+        assert_eq!(
+            read_rewritten_argv(&mut session),
+            vec![b"/bin/guest".to_vec()]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scripted_relative_execve_uses_cwd() {
+        let (root, mut paths) = rootfs();
+        fs::create_dir(root.join("bin")).unwrap();
+        write_exec(&root.join("bin/guest"), &static_elf());
+        paths.set_cwd("/bin".into()).unwrap();
+        let mut session = started(paths);
+        session.tracee.regs.regs[0] = 0x3000;
+        session.tracee.regs.regs[8] = NR_EXECVE;
+        session.tracee.write_mem(0x3000, b"guest\0").unwrap();
+        plant_argv(&mut session, &[b"guest"]);
+        session.on_entry().unwrap();
+        let path_reg = session.tracee.regs.regs[0];
+        let host = read_cstr(&mut session, path_reg);
+        assert_eq!(host, root.join("bin/guest").as_os_str().as_bytes());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn scripted_execve_of_missing_sh_is_enoent() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.regs.regs[0] = 0x3000;
+        session.tracee.regs.regs[8] = NR_EXECVE;
+        session
+            .tracee
+            .write_mem(0x3000, b"/system/bin/sh\0")
+            .unwrap();
+        plant_argv(&mut session, &[b"/system/bin/sh"]);
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.syscallno, -1);
+        assert_eq!(session.tracee.regs.x0(), -2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn execveat_is_enosys() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.regs.regs[8] = 281;
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.syscallno, -1);
+        assert_eq!(session.tracee.regs.x0(), -38);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn readlink_exe(session: &mut Session<Script>, path: &[u8]) -> Vec<u8> {
+        let mut tagged = path.to_vec();
+        tagged.push(0);
+        session.tracee.write_mem(0x3000, &tagged).unwrap();
+        session.tracee.regs.regs[0] = AT_FDCWD as u64;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = 0x3600;
+        session.tracee.regs.regs[3] = 64;
+        session.tracee.regs.regs[8] = NR_READLINKAT;
+        session.on_entry().unwrap();
+        let n = session.tracee.regs.x0() as usize;
+        let mut buf = vec![0u8; n];
+        session.tracee.read_mem(0x3600, &mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn readlinkat_exe_names_return_remembered_guest_path() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.set_exe_guest(b"/bin/guest".to_vec());
+        assert_eq!(readlink_exe(&mut session, b"/proc/self/exe"), b"/bin/guest");
+        assert_eq!(readlink_exe(&mut session, b"/proc/1/exe"), b"/bin/guest");
+        assert_eq!(
+            readlink_exe(&mut session, b"/proc/thread-self/exe"),
+            b"/bin/guest"
+        );
+        assert_eq!(
+            readlink_exe(&mut session, b"/proc/1/task/1/exe"),
+            b"/bin/guest"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn readlinkat_other_path_is_not_answered_as_exe() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session
+            .tracee
+            .write_mem(0x3000, b"/etc/hostname\0")
+            .unwrap();
+        session.tracee.regs.regs[0] = AT_FDCWD as u64;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = 0x3600;
+        session.tracee.regs.regs[3] = 64;
+        session.tracee.regs.regs[8] = NR_READLINKAT;
+        session.on_entry().unwrap();
+        assert_ne!(session.tracee.syscallno, -1);
+        assert_eq!(session.tracee.last_resume, 0);
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -12,7 +12,10 @@ use oci_core::{Follow, RuntimePath};
 
 pub(crate) const NR_CHDIR: u64 = 49;
 pub(crate) const NR_OPENAT: u64 = 56;
+pub(crate) const NR_READLINKAT: u64 = 78;
 pub(crate) const NR_NEWFSTATAT: u64 = 79;
+pub(crate) const NR_EXECVE: u64 = 221;
+pub(crate) const NR_EXECVEAT: u64 = 281;
 pub(crate) const NR_OPENAT2: u64 = 437;
 pub(crate) const AT_FDCWD: i64 = -100;
 
@@ -40,6 +43,14 @@ pub(crate) const ENOENT: i64 = 2;
 )]
 pub(crate) const EFAULT: i64 = 14;
 pub(crate) const ENOSYS: i64 = 38;
+#[cfg_attr(
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )),
+    allow(dead_code)
+)]
+pub(crate) const EINVAL: i64 = 22;
 #[cfg_attr(
     not(all(
         target_arch = "aarch64",
@@ -97,6 +108,7 @@ pub(crate) fn classify_entry(
             path_reg: 0,
             follow: Follow::FollowLast,
         },
+        NR_EXECVEAT => EntryAction::Cancel(-ENOSYS),
         _ => EntryAction::Pass,
     }
 }
@@ -159,6 +171,10 @@ mod tests {
             }
         );
         assert_eq!(classify_entry(64, 0, 0, false), EntryAction::Pass);
+        assert_eq!(
+            classify_entry(NR_EXECVEAT, AT_FDCWD, 0, true),
+            EntryAction::Cancel(-ENOSYS)
+        );
     }
 
     #[test]

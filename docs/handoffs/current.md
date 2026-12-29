@@ -1,9 +1,9 @@
 # Handoff: Shebang, PT_INTERP rewrite, and /proc/self/exe
 
-**Status:** spec  
+**Status:** implementing  
 **Created:** 2026-12-29  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** implementing
 
 The parent issue currently points Spec at `README.md`. The `ptrace-loader-exec` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe`". The implementable contract is this handoff, plus the design sources named below. `PtraceBackend::exec` already runs one static aarch64 guest, rewrites absolute and `AT_FDCWD` paths, and repairs Android seccomp `SIGSYS`. `elf.rs` accepts a static aarch64 ELF and rejects `PT_INTERP`. A shebang entrypoint is rejected as not ELF. Guest `execve` is not intercepted. `readlinkat` is not rewritten. `--backend native` is rejected.
 
