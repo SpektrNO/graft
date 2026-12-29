@@ -7,7 +7,7 @@
 
 The parent issue currently points Spec at `README.md`. The `ptrace-sigsys` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel". The implementable contract is this handoff, plus the design sources named below. `PtraceBackend::exec` already runs one static aarch64 guest and rewrites absolute and `AT_FDCWD` paths. `seccomp.rs` is still a stub. A guest `SIGSYS` whose `si_syscall` is not `-1` is delivered to the guest today. `--backend native` is rejected.
 
-Open decisions D1–D11 are listed at the end. Implementation waits until those choices are locked. Recommendations below are proposals, not silent picks.
+The user accepted D1 A, D2 A, D3 A, D4 B, D5 A, D6 A, D7 A, D8 A, D9 A, D10 A, and D11 A on 2026-12-29. Those choices are locked below. No open decisions remain.
 
 ## GitHub tracking
 
@@ -19,7 +19,7 @@ Open decisions D1–D11 are listed at the end. Implementation waits until those 
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
-There is no `audit` task. Spec task #65 could not be labeled, commented, or closed from this run (`Resource not accessible by integration`). Mark #65 done when a writer token is available. The parent issue #64 stays open until the implementation lands.
+There is no `audit` task. Spec task #65 could not be labeled, commented, or closed from this run or from the 2026-12-29 lock update (`Resource not accessible by integration`). Mark #65 done when a writer token is available. The parent issue #64 stays open until the implementation lands.
 
 ## Intent
 
@@ -124,9 +124,9 @@ Do not reopen these. They stay as option A from `ptrace-path-slice`:
 
 Path-slice D4 said this slice swallowed only a cancel `SIGSYS`. That restriction ends with this feature. Guest seccomp `SIGSYS` is now repaired.
 
-## Proposed repair rules
+## Locked repair rules
 
-These rows follow Decision 6 and Section 5.5. Where a row changes a guest-visible result and the plan leaves a choice, the matching open decision is named. Do not implement a guest-visible choice until that decision is locked.
+These rows follow Decision 6, Section 5.5, and the locked decisions below. Repair runs only when a call raises `SIGSYS` (D1, D2). An allowed call keeps the kernel result.
 
 ### Stop order and cancel
 
@@ -134,7 +134,7 @@ On a `SIGSYS` stop:
 
 1. Read siginfo. If `si_code != SYS_SECCOMP`, resume with `SIGSYS` and deliver it. That signal is not a seccomp trap.
 2. If `si_syscall == -1` and this tracer just cancelled a syscall, swallow the signal, write the remembered `x0`, and resume with signal 0. This is the path-slice cancel path. Keep it.
-3. If `si_syscall == -1` with no pending cancel, treat it as an unknown trapped syscall (D11).
+3. If `si_syscall == -1` with no pending cancel, treat it as an unknown trapped syscall and return `-ENOSYS` (D11).
 4. Otherwise look up `si_syscall` in the repair table, write the chosen `x0`, and resume with signal 0. Do not deliver `SIGSYS`.
 
 `SECCOMP_RET_TRAP` rolls `x0` back to the original first argument. Always write the intended result at the `SIGSYS` stop.
@@ -145,40 +145,40 @@ Leave restart codes (`-512` and below) alone when a real syscall exits with them
 
 aarch64 numbers: `set_robust_list` 99, `rseq` 293, `futex_waitv` 449, `io_uring_setup` 425, `name_to_handle_at` 264, `accept` 202, `setuid` 146, `chroot` 51, `mount` 40.
 
-| Syscall | Recorded | Proposed `x0` | Source |
-|---------|----------|---------------|--------|
+| Syscall | Recorded | `x0` | Source |
+|---------|----------|------|--------|
 | `set_robust_list` | trapped | `-ENOSYS` | Decision 6 |
 | `rseq` | trapped | `-ENOSYS` | Decision 6 |
 | `futex_waitv` | trapped | `-ENOSYS` | Decision 6 |
-| `io_uring_setup` | trapped | `-ENOSYS` | Decision 6 |
-| `name_to_handle_at` | trapped | `-ENOSYS` | Decision 6 |
-| `accept` | trapped | D3 | Unix-socket emulation is a later feature |
-| `setuid` | trapped | D4 | Fake root is a later feature |
-| `chroot` | trapped | `-EPERM` | Decision 6 |
-| `mount` | trapped | `-EPERM` | Decision 6 |
+| `io_uring_setup` | trapped | `-ENOSYS` | Decision 6, D2 |
+| `name_to_handle_at` | trapped | `-ENOSYS` | Decision 6, D2 |
+| `accept` | trapped | `-ENOSYS` | D3. `accept4` re-issue stays with `ptrace-unix-sockets`. |
+| `setuid` | trapped | `-EPERM` | D4. Fake root later returns 0. |
+| `chroot` | trapped | `-EPERM` | Decision 6, D6 |
+| `mount` | trapped | `-EPERM` | Decision 6, D6 |
 
 ### Table for Decision 6 names that this phone did not trap, or that the probe did not measure
 
-Apply a named action only when that call actually raises `SIGSYS` (D1). When the call is allowed, leave the kernel result.
+Apply a named action only when that call actually raises `SIGSYS` (D1, D2). When the call is allowed, leave the kernel result. Do not cancel these names at entry.
 
 | Syscall | aarch64 | If trapped | Notes |
 |---------|---------|------------|-------|
-| `clone3` | 435 | `-ENOSYS` | Allowed on the recorded phone (`-22`). Threads stay with `ptrace-threads`. |
-| `io_uring_enter`, `io_uring_register` | 426, 427 | `-ENOSYS` | Not probe candidates |
-| `open_by_handle_at` | 265 | `-ENOSYS` | Not a probe candidate |
-| `faccessat2`, `fchmodat2` | 439, 452 | D7 | Allowed on the recorded phone (`-22`) |
+| `clone3` | 435 | `-ENOSYS` | D5. Allowed on the recorded phone (`-22`). Threads stay with `ptrace-threads`. |
+| `io_uring_enter`, `io_uring_register` | 426, 427 | `-ENOSYS` | D2. Not probe candidates |
+| `open_by_handle_at` | 265 | `-ENOSYS` | D2. Not a probe candidate |
+| `faccessat2`, `fchmodat2` | 439, 452 | `-ENOSYS` | D7. Allowed on the recorded phone (`-22`) |
 | `openat2` | 437 | not reached | Path slice cancels at entry (locked) |
-| `umount2`, `pivot_root`, `unshare`, `setns` | 39, 41, 97, 268 | `-EPERM` | `unshare` allowed on the recorded phone (`-22`) |
-| `fsopen`, `fsconfig`, `fsmount`, `move_mount`, `open_tree` | 430–434 | `-EPERM` | Not probe candidates |
+| `umount2`, `pivot_root`, `unshare`, `setns` | 39, 41, 97, 268 | `-EPERM` | D6. `unshare` allowed on the recorded phone (`-22`) |
+| `fsopen`, `fsconfig`, `fsmount`, `move_mount`, `open_tree` | 430–434 | `-EPERM` | D6. Not probe candidates |
 | `bpf`, `userfaultfd` | 280, 282 | `-ENOSYS` | Allowed on the recorded phone (`-22`) |
 | `landlock_create_ruleset`, `landlock_add_rule`, `landlock_restrict_self` | 444–446 | `-ENOSYS` | `landlock_create_ruleset` allowed and already `-38` |
 | `perf_event_open` | 241 | `-ENOSYS` | Not a probe candidate |
-| `pidfd_getfd` | 438 | D8 | Allowed on the recorded phone (`-9`) |
-| guest `ptrace` | 117 | `-EPERM` if it traps | Usually allowed; D9 |
-| `seccomp(SECCOMP_MODE_FILTER)` | 277 | `-EPERM` if it traps | D9 |
-| `setgid`, `setreuid`, `setregid`, `setresgid`, `setgroups`, `setfsuid`, `setfsgid` | 144, 145, 143, 149, 159, 151, 152 | D4 | Not probe candidates. `setresuid` was allowed. |
+| `pidfd_getfd` | 438 | `-ENOSYS` | D8. Allowed on the recorded phone (`-9`) |
+| guest `ptrace` | 117 | `-EPERM` if it traps | D9. Usually allowed; do not cancel at entry. |
+| `seccomp(SECCOMP_MODE_FILTER)` | 277 | `-EPERM` if it traps | D9. Do not cancel at entry. |
+| `setgid`, `setreuid`, `setregid`, `setresgid`, `setgroups`, `setfsuid`, `setfsgid` | 144, 145, 143, 149, 159, 151, 152 | `-EPERM` | D4. Not probe candidates. Allowed `setresuid` keeps the kernel result. |
 
-`statx` is translated and run when the kernel has it. This slice does not add a `statx` path handler. If a future device traps `statx`, D11 applies.
+`statx` is translated and run when the kernel has it. This slice does not add a `statx` path handler. If a future device traps `statx`, D11 returns `-ENOSYS`.
 
 ### Calls this slice still passes through
 
@@ -188,14 +188,14 @@ Path-slice entry handling stays: rewrite `openat`, `newfstatat`, and `chdir`; ca
 
 ### Virtual result
 
-The backlog says a blocked call returns `-ENOSYS` or a virtual result. Section 5.5 names `VirtualCred` as a table action. Fake-root credential emulation is `ptrace-fake-root`. D4 decides what a trapped credential setter returns in this slice. Credential getters are not on the recorded trap list. This slice does not emulate `getuid` and the other getters.
+The backlog says a blocked call returns `-ENOSYS` or a virtual result. Section 5.5 names `VirtualCred` as a table action. Fake-root credential emulation is `ptrace-fake-root`. D4 locks a trapped credential setter to `-EPERM` with no virtual-cred update. Credential getters are not on the recorded trap list. This slice does not emulate `getuid` and the other getters. Allowed `setresuid` keeps the kernel result.
 
 ## Behavior spec
 
 | Field | Value |
 |-------|-------|
 | Trigger | A caller invokes `PtraceBackend::exec` with a `RuntimeSpec` whose entrypoint is a static aarch64 guest. The guest, or the kernel filter, raises a seccomp `SIGSYS`. |
-| Inputs | The same `RuntimeSpec` fields the path slice reads. `fake_root` and `meta_db` stay unused (D4). `graft run` does not select this backend yet. |
+| Inputs | The same `RuntimeSpec` fields the path slice reads. `fake_root` and `meta_db` stay unused. `graft run` does not select this backend yet. |
 | Outputs | The guest's exit status, or an error string. Guest stdio is inherited. |
 | Acceptance | See **Acceptance criteria**. Host tests and an aarch64 type-check are required for `verify`. The phone run is manual. |
 
@@ -223,7 +223,7 @@ At a `SIGSYS` stop the tracer reads `si_code` and `si_syscall` through the exist
 |------|--------|
 | `si_code == SYS_SECCOMP` and `si_syscall == -1` and a cancel result is pending | Swallow. Restore that `x0`. Resume with 0. |
 | `si_code == SYS_SECCOMP` and a table row exists | Write that row's `x0`. Resume with 0. Do not deliver `SIGSYS`. |
-| `si_code == SYS_SECCOMP` and no table row | Write `-ENOSYS`. Log the number once (D10). Resume with 0. |
+| `si_code == SYS_SECCOMP` and no table row | Write `-ENOSYS`. Log the number once on stderr (D10, D11). Resume with 0. |
 | `si_code != SYS_SECCOMP` | Resume with `SIGSYS`. |
 | siginfo cannot be read | `exec` returns an error and kills the guest. |
 
@@ -257,7 +257,7 @@ No change. `RuntimeSpec` already has the fields this slice reads. Task #67 is a 
 |-------------|------|--------|-------|
 | `PtraceBackend::exec` | `RuntimeBackend` | tests, later CLI | Path slice plus `SIGSYS` repair. |
 | `seccomp` | module | tracer | Repair table. Host-testable. No ptrace. |
-| `Repair` | enum | `seccomp` | At least `Enosys`, `Eperm`, and `Deliver` or equivalent. `VirtualCred` appears only if D4 chooses it. |
+| `Repair` | enum | `seccomp` | At least `Enosys`, `Eperm`, and `Deliver` or equivalent. No `VirtualCred` in this slice (D4). |
 | `seccomp::repair(nr)` | function | tracer | Syscall number in, action and `x0` out. Unknown trapped numbers return `Enosys`. |
 | `tracer` | module | `exec` | Existing loop plus guest `SIGSYS` repair. |
 | `syscalls` | module | tracer | Path-slice entry rules stay. |
@@ -285,13 +285,17 @@ On every host, in `backend-ptrace`:
 - `repair(99)` and `repair(293)` return `-ENOSYS` (`set_robust_list`, `rseq`).
 - `repair(40)` and `repair(51)` return `-EPERM` (`mount`, `chroot`).
 - `repair` of an unknown number returns `-ENOSYS`.
+- `repair(202)` returns `-ENOSYS` (`accept`, D3).
+- `repair(146)` returns `-EPERM` (`setuid`, D4).
 - A scripted trapped `rseq` produces entry, exit, `SIGSYS`, then resume with signal 0 and `x0 == -ENOSYS`. The guest is not delivered `SIGSYS`.
 - A scripted trapped `mount` writes `-EPERM` and swallows `SIGSYS`.
+- A scripted trapped `accept` writes `-ENOSYS` and swallows `SIGSYS`.
+- A scripted trapped `setuid` writes `-EPERM` and swallows `SIGSYS`.
 - A `-1` cancel followed by `SIGSYS` restores the intended `x0`.
 - A `SIGSYS` with `si_code != SYS_SECCOMP` is resumed with `SIGSYS`.
 - Path-slice rewrite of `openat` still points the path register at the scratch slot.
 - `openat2` is still cancelled with `-ENOSYS`.
-- After accepting D3 and D4, add tests for `accept` and `setuid` that match the locked `x0`.
+- An allowed `clone3` is not cancelled at entry.
 
 On aarch64 hosts only, a real `exec` of a small static guest:
 
@@ -331,7 +335,7 @@ The test needs neither network access nor a pulled image. Keep `device_path_slic
 
 Host tests must cover at least the following.
 
-1. **Table:** `rseq` and `set_robust_list` map to `-ENOSYS`. `mount` and `chroot` map to `-EPERM`. An unknown number maps to `-ENOSYS`.
+1. **Table:** `rseq`, `set_robust_list`, and `accept` map to `-ENOSYS`. `mount`, `chroot`, and `setuid` map to `-EPERM`. An unknown number maps to `-ENOSYS`.
 2. **Repair:** a scripted seccomp `SIGSYS` is swallowed and `x0` is the table result.
 3. **Cancel:** a `-1` cancel `SIGSYS` still restores the intended `x0`.
 4. **Delivery:** a `SIGSYS` that is not `SYS_SECCOMP` is delivered.
@@ -368,7 +372,7 @@ Relationship to existing lessons:
 - [syscall-cancel-and-sigsys.md](../learn/syscall-cancel-and-sigsys.md) stays the concept note on cancel and `SIGSYS`. The new lesson shows how Graft's table repairs a trapped call.
 - [ptrace-device-probe.md](../learn/ptrace-device-probe.md) is the prerequisite for the recorded trap list and the observed stop order.
 - [ptrace-path-slice.md](../learn/ptrace-path-slice.md) is the prerequisite for the tracer loop this feature extends.
-- [fake-root-and-sidecar-metadata.md](../learn/fake-root-and-sidecar-metadata.md) stays the later credential lesson. This lesson names the trapped setters and the errno this slice returns, once D4 is locked.
+- [fake-root-and-sidecar-metadata.md](../learn/fake-root-and-sidecar-metadata.md) stays the later credential lesson. This lesson names the trapped setters and the `-EPERM` this slice returns.
 
 Concepts the lesson should cover:
 
@@ -410,7 +414,7 @@ Current state (do not pretend stubs work):
 - `device_path_slice` on the recorded phone is still listed as remaining manual work. This feature's device test depends on the same start and scratch path.
 - A later Android release can trap a call this phone allowed, or allow a call this phone trapped. The table must follow `SIGSYS`, not a frozen copy of this one probe, except where a locked entry cancel already exists (`openat2`).
 - Returning `-ENOSYS` from `accept` lets a static guest survive. A later glibc server still needs `accept` re-issued as `accept4`.
-- Returning `-EPERM` or `-ENOSYS` from `setuid` lets the guest survive. Fake root later returns 0 and updates virtual ids. That change is guest-visible and belongs to `ptrace-fake-root`.
+- Returning `-EPERM` from `setuid` lets the guest survive. Fake root later returns 0 and updates virtual ids. That change is guest-visible and belongs to `ptrace-fake-root`.
 - `ops-android-build` is not done, so a phone run uses a native Termux build.
 - An allowed `clone3` that creates a thread still ends `exec` with an error until `ptrace-threads`.
 
@@ -426,114 +430,23 @@ Current state (do not pretend stubs work):
 - Full Decision 6 path translation (`faccessat`, `mkdirat`, `readlinkat`, and the rest)
 - Marking `ptrace-sigsys` implemented or ✅ in the backlog during spec
 
-## Open decisions
+## Locked decisions
 
-Implementation waits for a lock on each item. The recommendation is the proposed contract if the user accepts it.
+The user accepted these on 2026-12-29. Implement them as written.
 
-### D1. When to apply a Decision 6 stub
+- **D1. When to apply a Decision 6 stub (option A).** Repair only on `SIGSYS`. An allowed call keeps the kernel result.
+- **D2. `io_uring_*` and handle calls (option A).** Repair on `SIGSYS` only in this slice. An allowed bypass stays a later leak. Do not cancel `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `name_to_handle_at`, or `open_by_handle_at` at entry.
+- **D3. Trapped `accept` (option A).** On `SIGSYS`, return `-ENOSYS`. Leave `accept4` re-issue to `ptrace-unix-sockets`.
+- **D4. Trapped credential setters, including `setuid` (option B).** On `SIGSYS`, return `-EPERM`. Do not update virtual creds. Fake root later returns 0. Allowed `setresuid` keeps the kernel result.
+- **D5. `clone3` (option A).** If `clone3` traps, return `-ENOSYS`. If it is allowed, leave the kernel result.
+- **D6. Mount and namespace traps (option A).** If the call traps, return `-EPERM`. If it is allowed, leave the kernel result. Do not emulate success.
+- **D7. Trapped `faccessat2` and `fchmodat2` (option A).** If trapped, return `-ENOSYS` so libc can fall back to `faccessat` or `fchmodat`.
+- **D8. `pidfd_getfd` (option A).** Repair only if it traps, with `-ENOSYS`. Leave the allowed kernel result.
+- **D9. Guest `ptrace` and `seccomp(SECCOMP_MODE_FILTER)` (option A).** Leave them unless they trap. If they trap, the table returns `-EPERM`. Do not cancel them at entry in this slice.
+- **D10. Logging an unknown trapped syscall (option A).** Write one line to stderr the first time each unknown number is repaired, for example `graft-ptrace: trapped syscall N repaired as ENOSYS`. The exact line format can vary if the docs task records it.
+- **D11. Unknown trapped syscall default (option A).** Unknown `SIGSYS` returns `-ENOSYS`, including an unlisted name. Named Decision 6 `EPERM` rows still return `-EPERM` when those numbers are in the table.
 
-A trapped call is visible as `SIGSYS`. Some Decision 6 stubs (`clone3`, `unshare`, `bpf`, `userfaultfd`, `faccessat2`) were allowed on the recorded phone and returned a kernel errno.
-
-- **A.** Repair only on `SIGSYS`. An allowed call keeps the kernel result. (Recommended.)
-- **B.** Also cancel those names at syscall entry with the Decision 6 errno, even when the device allows them.
-
-A matches this feature's backlog text and uses the device's real filter. B changes allowed calls such as `clone3` (`-22`) into `-ENOSYS` and is guest-visible.
-
-### D2. `io_uring_*` and handle calls when a later device allows them
-
-Decision 6 says these calls are a translation bypass if allowed through. The recorded phone trapped `io_uring_setup` and `name_to_handle_at`.
-
-- **A.** Same as D1-A: repair on `SIGSYS` only in this slice. An allowed bypass stays a later leak. (Recommended for this milestone.)
-- **B.** Cancel `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `name_to_handle_at`, and `open_by_handle_at` at entry with `-ENOSYS` even when allowed.
-
-B is guest-visible on a device that allows those calls. It is closer to Decision 6's bypass rule.
-
-### D3. Trapped `accept`
-
-The recorded phone traps `accept`. Decision 6 lists `accept` under Unix-socket detranslation. Returning `-ENOSYS` breaks glibc servers of any socket family. Re-issuing `accept4` is the usual compatibility repair. Unix sockets are a later feature.
-
-- **A.** On `SIGSYS`, return `-ENOSYS`. Survive this slice. Leave `accept4` re-issue to `ptrace-unix-sockets`. (Recommended for this milestone.)
-- **B.** On `SIGSYS`, return `-EPERM`.
-- **C.** On `SIGSYS`, re-issue `accept4` now, without pathname detranslation.
-
-A and B only need to keep a static guest alive. C is guest-visible success and pulls socket work forward.
-
-### D4. Trapped credential setters, including `setuid`
-
-The recorded phone traps `setuid`. Decision 6 and Section 5.4 say setters update virtual creds and return 0 when `fake_root` is set. Fake root is a later feature. The path slice left `fake_root` with no effect. Returning 0 while `getuid` still returns the app uid is inconsistent.
-
-- **A.** On `SIGSYS`, return `-ENOSYS`.
-- **B.** On `SIGSYS`, return `-EPERM`. Do not update virtual creds. Fake root later returns 0. (Recommended.)
-- **C.** On `SIGSYS`, return 0 and do not track virtual creds.
-- **D.** Implement `VirtualCred` in this slice.
-
-B matches "refused" for a call the app cannot complete. A may make libc retry. C and D change guest-visible identity and belong with fake root unless the user wants that now.
-
-Allowed `setresuid` on this phone returned `0` for the probe's `-1, -1, -1` arguments. Under D1-A that kernel result stays. Do not intercept allowed `setresuid` in this slice.
-
-### D5. `clone3` when it traps
-
-The recorded phone allowed `clone3`. Decision 6 says `clone3` returns `ENOSYS` so glibc falls back to `clone`. Threads are a later feature.
-
-- **A.** If `clone3` traps, return `-ENOSYS`. If it is allowed, leave the kernel result (D1-A). (Recommended.)
-- **B.** Always cancel `clone3` with `-ENOSYS` at entry, including on this phone.
-
-B is guest-visible on the recorded phone.
-
-### D6. Mount and namespace traps
-
-Decision 6 names `-EPERM` for `mount`, `umount2`, `pivot_root`, `chroot`, `unshare`, `setns`, and the new mount API. proot emulates success for some of those calls. The recorded phone trapped `mount` and `chroot` and allowed `unshare` (`-22`).
-
-- **A.** If the call traps, return `-EPERM`. If it is allowed, leave the kernel result. (Recommended.)
-- **B.** Emulate success for `mount`, `chroot`, `unshare`, and `setns`.
-
-B is guest-visible success and is not what Decision 6 wrote.
-
-### D7. Trapped `faccessat2` and `fchmodat2`
-
-The recorded phone allowed both (`-22`). Decision 6 says `ENOSYS` when the policy traps them. Section 5.5 also allows re-issuing `faccessat` after translating the path. This slice does not yet rewrite `faccessat` or `fchmodat`.
-
-- **A.** If trapped, return `-ENOSYS` so libc can fall back to `faccessat` or `fchmodat`. (Recommended.)
-- **B.** If trapped, translate the path and re-issue the older call.
-
-B needs path handlers this slice does not otherwise add.
-
-### D8. `pidfd_getfd`
-
-Decision 4 says stub it with `ENOSYS`. The recorded phone allowed it and returned `-EBADF` (`-9`) for the probe's arguments.
-
-- **A.** Repair only if it traps, with `-ENOSYS`. Leave the allowed kernel result. (Recommended.)
-- **B.** Always cancel `pidfd_getfd` with `-ENOSYS` at entry.
-
-B is guest-visible on the recorded phone.
-
-### D9. Guest `ptrace` and `seccomp(SECCOMP_MODE_FILTER)`
-
-Decision 6 names `-EPERM` so nested tracing cannot hide calls, and so a guest filter cannot hide syscalls from the tracer. Those calls are usually allowed, so `SIGSYS` may never fire.
-
-- **A.** Leave them for a later slice unless they trap. If they trap, the table returns `-EPERM`. (Recommended for this milestone.)
-- **B.** Cancel guest `ptrace` and `seccomp(SECCOMP_MODE_FILTER)` at entry with `-EPERM` now.
-
-B is guest-visible on every host, including aarch64 Linux with no Android filter.
-
-### D10. Logging an unknown trapped syscall
-
-Section 5.5 says the number is logged once. `PtraceBackend::exec` is a library call today.
-
-- **A.** Write one line to stderr the first time each unknown number is repaired, for example `graft-ptrace: trapped syscall N repaired as ENOSYS`. (Recommended.)
-- **B.** Keep a counter the device test can print, and write nothing during a normal `exec`.
-- **C.** Do not log in this slice. Repair still returns `-ENOSYS`.
-
-A matches the plan. The exact line format can vary if the docs task records it.
-
-### D11. Unknown trapped syscall default
-
-Section 5.5 says unknown trapped syscalls become `ENOSYS`. Decision 6 names `-EPERM` for some calls the probe never tried.
-
-- **A.** Unknown `SIGSYS` returns `-ENOSYS`, including an unlisted name. Named Decision 6 `EPERM` rows still return `-EPERM` when those numbers are in the table. (Recommended.)
-- **B.** Unknown `SIGSYS` returns `-EPERM`.
-
-A matches Section 5.5. libc often treats `ENOSYS` as "try an older call".
+No open decisions remain.
 
 ---
 
@@ -565,5 +478,5 @@ A matches Section 5.5. libc often treats `ENOSYS` as "try an older call".
 - Repair Android seccomp `SIGSYS` in the existing static-guest tracer: swallow the signal, write `-ENOSYS` or the Decision 6 errno, and keep swallowing a `-1` cancel `SIGSYS`.
 - `seccomp.rs` becomes the host-testable repair table. `oci-core` and `runtime-api` stay unchanged. `--backend native` stays rejected.
 - Recorded phone traps used by this spec: `set_robust_list`, `rseq`, `futex_waitv`, `io_uring_setup`, `name_to_handle_at`, `accept`, `setuid`, `chroot`, `mount`. Allowed results stay as recorded.
-- Open decisions D1–D11 must be locked before implementation. Guest-visible choices include `accept`, `setuid`, and whether allowed Decision 6 stubs are cancelled at entry.
+- D1–D11 are locked: repair on `SIGSYS` only; trapped `accept` returns `-ENOSYS`; trapped `setuid` returns `-EPERM`; allowed Decision 6 stubs keep the kernel result.
 - The docs task writes `docs/learn/ptrace-sigsys.md`. Phone proof is ignored `device_sigsys`.
