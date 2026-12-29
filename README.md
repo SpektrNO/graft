@@ -129,7 +129,7 @@ cargo test -p graft --test device_detach -- --ignored --nocapture
 cargo test -p graft --test device_probe -- --ignored --nocapture
 ```
 
-`device_path_slice` installs a freestanding static aarch64 `ET_DYN` guest and runs it with `PtraceBackend::exec`. The guest uses raw syscalls so Android can `execve` it. A failed `execve` is reported with its errno. The test needs an aarch64 host and neither `proot`, network access, nor `cc -static`.
+`device_path_slice` installs a freestanding static aarch64 `ET_DYN` guest under the process temp directory and runs it with `PtraceBackend::exec`. The guest uses raw syscalls. If `execve` of that file returns `EACCES` and the mode still allows execute, the tracer maps the image and starts it without `execve`. A failed start still reports the `execve` errno. The test prints the guest path, mode, `access(X_OK)`, and mount options. It needs an aarch64 host and neither `proot`, network access, nor `cc -static`.
 
 ```bash
 cargo test -p graft --test device_path_slice -- --ignored --nocapture

@@ -18,7 +18,7 @@ use super::uapi::{WaitStatus, PTRACE_TRACEME};
 /// The arguments must be valid for syscall `nr`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-pub(super) unsafe fn syscall(nr: i64, args: &[i64; 6]) -> i64 {
+pub(in crate::sys) unsafe fn syscall(nr: i64, args: &[i64; 6]) -> i64 {
     let &[a0, a1, a2, a3, a4, a5] = args;
     let mut result = a0;
     // SAFETY: the caller vouches for the arguments. `x0` is in-out and the
@@ -45,7 +45,7 @@ pub(super) unsafe fn syscall(nr: i64, args: &[i64; 6]) -> i64 {
 /// The arguments must be valid for syscall `nr`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(super) unsafe fn syscall(nr: i64, args: &[i64; 6]) -> i64 {
+pub(in crate::sys) unsafe fn syscall(nr: i64, args: &[i64; 6]) -> i64 {
     let &[a0, a1, a2, a3, a4, a5] = args;
     let mut result = nr;
     // SAFETY: the caller vouches for the arguments. `rax` is in-out and the
@@ -73,7 +73,7 @@ pub(super) unsafe fn syscall(nr: i64, args: &[i64; 6]) -> i64 {
 /// # Safety
 /// The arguments must be valid for syscall `nr`.
 #[inline(always)]
-pub(super) unsafe fn call(nr: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+pub(in crate::sys) unsafe fn call(nr: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
     // SAFETY: forwarded from the caller.
     unsafe { syscall(nr, &[a0, a1, a2, a3, 0, 0]) }
 }
@@ -626,6 +626,19 @@ unsafe fn guest_handshake(shared: &GuestShared) -> ! {
                 0,
             ],
         );
+        // Android can return EACCES for an executable app-data file. Start that
+        // static image in this process when the mode bits still allow execute.
+        #[cfg(target_arch = "aarch64")]
+        if executed == -(libc::EACCES as i64)
+            && super::load::file_is_executable(image.prog.as_ptr())
+        {
+            let _ = super::load::start_static(
+                image.prog.as_ptr(),
+                image.argv_ptrs.as_ptr(),
+                image.env_ptrs.as_ptr(),
+                shared.pipe_write,
+            );
+        }
         call(
             libc::SYS_write,
             shared.pipe_write as i64,

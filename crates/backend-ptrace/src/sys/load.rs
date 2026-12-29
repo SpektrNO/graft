@@ -1,0 +1,622 @@
+//! Userspace start for a static aarch64 ELF when `execve` returns `EACCES`.
+//!
+//! Android can deny `execve` of an app-data file even when the mode bits allow
+//! execute. Mapping the image and jumping to its entry does not use `execve`.
+//! The child may use only raw syscalls here.
+
+use core::arch::asm;
+use core::ptr;
+
+use super::child::{call, syscall};
+
+const AT_FDCWD: i64 = -100;
+const O_RDONLY: i64 = 0;
+const PROT_READ: i64 = 1;
+const PROT_WRITE: i64 = 2;
+const PROT_EXEC: i64 = 4;
+const MAP_PRIVATE: i64 = 0x02;
+const MAP_FIXED: i64 = 0x10;
+const MAP_ANONYMOUS: i64 = 0x20;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+const EM_AARCH64: u16 = 183;
+const DT_NULL: u64 = 0;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELAENT: u64 = 9;
+const R_AARCH64_RELATIVE: u32 = 1027;
+const AT_NULL: u64 = 0;
+const AT_PAGESZ: u64 = 6;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
+const AT_ENTRY: u64 = 9;
+const AT_RANDOM: u64 = 25;
+const STACK_LEN: u64 = 256 * 1024;
+const MAX_PHDR: usize = 64;
+const PHDR_LEN: usize = 56;
+
+struct Image {
+    entry: u64,
+    phoff: u64,
+    phnum: u16,
+    phentsize: u16,
+    etype: u16,
+    phdrs: [u8; MAX_PHDR * PHDR_LEN],
+}
+
+/// Map `prog` and jump to its entry. Returns a negative errno if the image
+/// cannot be started. `argv` and `envp` are NUL-terminated pointer arrays.
+///
+/// # Safety
+/// `prog`, `argv`, and `envp` must stay valid for the life of the new image.
+/// The caller must already be the traced child.
+pub(super) unsafe fn start_static(
+    prog: *const u8,
+    argv: *const u64,
+    envp: *const u64,
+    pipe_write: i32,
+) -> i64 {
+    let page = match page_size() {
+        Some(page) => page,
+        None => return -libc::EINVAL as i64,
+    };
+    let fd = unsafe { call(libc::SYS_openat, AT_FDCWD, prog as i64, O_RDONLY, 0) };
+    if fd < 0 {
+        return fd;
+    }
+    let started = unsafe { load_and_jump(fd, page, argv, envp, pipe_write) };
+    unsafe { call(libc::SYS_close, fd, 0, 0, 0) };
+    started
+}
+
+/// True when the file's mode allows execute. Used so a missing `+x` bit stays
+/// an `execve` failure instead of a userspace start.
+pub(super) unsafe fn file_is_executable(prog: *const u8) -> bool {
+    let fd = unsafe { call(libc::SYS_openat, AT_FDCWD, prog as i64, O_RDONLY, 0) };
+    if fd < 0 {
+        return false;
+    }
+    let mut stat = [0u8; 128];
+    let rc = unsafe { call(libc::SYS_fstat, fd, stat.as_mut_ptr() as i64, 0, 0) };
+    unsafe { call(libc::SYS_close, fd, 0, 0, 0) };
+    if rc < 0 {
+        return false;
+    }
+    // aarch64 `struct stat`: `st_mode` is a `u32` at offset 16.
+    let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
+    mode & 0o111 != 0
+}
+
+unsafe fn load_and_jump(
+    fd: i64,
+    page: u64,
+    argv: *const u64,
+    envp: *const u64,
+    pipe_write: i32,
+) -> i64 {
+    let image = match unsafe { read_image(fd) } {
+        Ok(image) => image,
+        Err(errno) => return errno,
+    };
+    let mapped = match unsafe { map_image(fd, &image, page) } {
+        Ok(mapped) => mapped,
+        Err(errno) => return errno,
+    };
+    if let Err(errno) = unsafe { apply_relative(&image, mapped.bias) } {
+        return errno;
+    }
+    if let Err(errno) = unsafe { protect_segments(&image, mapped.bias, page) } {
+        return errno;
+    }
+    let stack = unsafe {
+        syscall(
+            libc::SYS_mmap,
+            &[
+                0,
+                STACK_LEN as i64,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            ],
+        )
+    };
+    if stack < 0 {
+        return stack;
+    }
+    let sp = match unsafe { build_stack(stack as u64, &image, mapped.bias, page, argv, envp) } {
+        Ok(sp) => sp,
+        Err(errno) => return errno,
+    };
+    let entry = image.entry.wrapping_add(mapped.bias);
+    // Match a successful `execve`: the handshake pipe is close-on-exec.
+    unsafe { call(libc::SYS_close, pipe_write as i64, 0, 0, 0) };
+    unsafe { sync_icache(mapped.bias, &image) };
+    unsafe { stop_for_tracer() };
+    unsafe { jump(entry, sp) }
+}
+
+struct Mapped {
+    bias: u64,
+}
+
+unsafe fn read_image(fd: i64) -> Result<Image, i64> {
+    let mut ehdr = [0u8; 64];
+    if unsafe { pread_all(fd, ehdr.as_mut_ptr(), 64, 0) }? < 64 {
+        return Err(-libc::ENOEXEC as i64);
+    }
+    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        return Err(-libc::ENOEXEC as i64);
+    }
+    let etype = u16::from_le_bytes(ehdr[16..18].try_into().unwrap());
+    let machine = u16::from_le_bytes(ehdr[18..20].try_into().unwrap());
+    if machine != EM_AARCH64 || (etype != ET_EXEC && etype != ET_DYN) {
+        return Err(-libc::ENOEXEC as i64);
+    }
+    let entry = u64::from_le_bytes(ehdr[24..32].try_into().unwrap());
+    let phoff = u64::from_le_bytes(ehdr[32..40].try_into().unwrap());
+    let phentsize = u16::from_le_bytes(ehdr[54..56].try_into().unwrap());
+    let phnum = u16::from_le_bytes(ehdr[56..58].try_into().unwrap());
+    if phentsize as usize != PHDR_LEN || phnum == 0 || phnum as usize > MAX_PHDR {
+        return Err(-libc::ENOEXEC as i64);
+    }
+    let mut phdrs = [0u8; MAX_PHDR * PHDR_LEN];
+    let bytes = phnum as usize * PHDR_LEN;
+    if unsafe { pread_all(fd, phdrs.as_mut_ptr(), bytes, phoff) }? < bytes as i64 {
+        return Err(-libc::ENOEXEC as i64);
+    }
+    for i in 0..phnum as usize {
+        let p_type = ph_u32(&phdrs, i, 0);
+        if p_type == PT_INTERP {
+            return Err(-libc::ENOEXEC as i64);
+        }
+    }
+    Ok(Image {
+        entry,
+        phoff,
+        phnum,
+        phentsize,
+        etype,
+        phdrs,
+    })
+}
+
+unsafe fn map_image(fd: i64, image: &Image, page: u64) -> Result<Mapped, i64> {
+    let mut min_vaddr = u64::MAX;
+    let mut max_vaddr = 0u64;
+    let mut loads = 0usize;
+    for i in 0..image.phnum as usize {
+        if ph_u32(&image.phdrs, i, 0) != PT_LOAD {
+            continue;
+        }
+        loads += 1;
+        let vaddr = ph_u64(&image.phdrs, i, 16);
+        let memsz = ph_u64(&image.phdrs, i, 40);
+        min_vaddr = min_vaddr.min(align_down(vaddr, page));
+        max_vaddr = max_vaddr.max(align_up(vaddr.saturating_add(memsz), page));
+    }
+    if loads == 0 || min_vaddr >= max_vaddr {
+        return Err(-libc::ENOEXEC as i64);
+    }
+    let span = max_vaddr - min_vaddr;
+    let bias = if image.etype == ET_DYN {
+        let base = unsafe {
+            syscall(
+                libc::SYS_mmap,
+                &[
+                    0,
+                    span as i64,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                ],
+            )
+        };
+        if base < 0 {
+            return Err(base);
+        }
+        (base as u64).wrapping_sub(min_vaddr)
+    } else {
+        0
+    };
+    for i in 0..image.phnum as usize {
+        if ph_u32(&image.phdrs, i, 0) != PT_LOAD {
+            continue;
+        }
+        let offset = ph_u64(&image.phdrs, i, 8);
+        let vaddr = ph_u64(&image.phdrs, i, 16);
+        let filesz = ph_u64(&image.phdrs, i, 32);
+        let memsz = ph_u64(&image.phdrs, i, 40);
+        if filesz > memsz {
+            return Err(-libc::ENOEXEC as i64);
+        }
+        let dest = vaddr.wrapping_add(bias);
+        if image.etype == ET_EXEC {
+            let map_start = align_down(dest, page);
+            let map_len = align_up(dest + memsz, page) - map_start;
+            let mapped = unsafe {
+                syscall(
+                    libc::SYS_mmap,
+                    &[
+                        map_start as i64,
+                        map_len as i64,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                        -1,
+                        0,
+                    ],
+                )
+            };
+            if mapped < 0 {
+                return Err(mapped);
+            }
+        }
+        if filesz > 0
+            && unsafe { pread_all(fd, dest as *mut u8, filesz as usize, offset) }? < filesz as i64
+        {
+            return Err(-libc::EIO as i64);
+        }
+    }
+    Ok(Mapped { bias })
+}
+
+unsafe fn apply_relative(image: &Image, bias: u64) -> Result<(), i64> {
+    let mut dyn_vaddr = None;
+    let mut dyn_size = 0u64;
+    for i in 0..image.phnum as usize {
+        if ph_u32(&image.phdrs, i, 0) == PT_DYNAMIC {
+            dyn_vaddr = Some(ph_u64(&image.phdrs, i, 16));
+            dyn_size = ph_u64(&image.phdrs, i, 32);
+        }
+    }
+    let Some(dyn_vaddr) = dyn_vaddr else {
+        return Ok(());
+    };
+    let mut rela = 0u64;
+    let mut relasz = 0u64;
+    let mut relaent = 24u64;
+    let mut off = 0u64;
+    while off + 16 <= dyn_size {
+        let tag = unsafe { read_u64(dyn_vaddr + bias + off) };
+        let val = unsafe { read_u64(dyn_vaddr + bias + off + 8) };
+        match tag {
+            DT_NULL => break,
+            DT_RELA => rela = val,
+            DT_RELASZ => relasz = val,
+            DT_RELAENT => relaent = val,
+            _ => {}
+        }
+        off += 16;
+    }
+    if rela == 0 || relasz == 0 {
+        return Ok(());
+    }
+    if relaent != 24 {
+        return Err(-libc::ENOEXEC as i64);
+    }
+    // Dynamic tags store virtual addresses for a linked image.
+    let mut cursor = 0u64;
+    while cursor + 24 <= relasz {
+        let entry = rela + bias + cursor;
+        let r_offset = unsafe { read_u64(entry) };
+        let r_info = unsafe { read_u64(entry + 8) };
+        let r_addend = unsafe { read_u64(entry + 16) };
+        let r_type = (r_info & 0xffff_ffff) as u32;
+        if r_type != R_AARCH64_RELATIVE {
+            return Err(-libc::ENOEXEC as i64);
+        }
+        unsafe { write_u64(r_offset + bias, bias.wrapping_add(r_addend)) };
+        cursor += 24;
+    }
+    Ok(())
+}
+
+unsafe fn protect_segments(image: &Image, bias: u64, page: u64) -> Result<(), i64> {
+    for i in 0..image.phnum as usize {
+        if ph_u32(&image.phdrs, i, 0) != PT_LOAD {
+            continue;
+        }
+        let flags = ph_u32(&image.phdrs, i, 4);
+        let vaddr = ph_u64(&image.phdrs, i, 16);
+        let memsz = ph_u64(&image.phdrs, i, 40);
+        let start = align_down(vaddr + bias, page);
+        let end = align_up(vaddr + bias + memsz, page);
+        let mut prot = 0i64;
+        if flags & PF_R != 0 {
+            prot |= PROT_READ;
+        }
+        if flags & PF_W != 0 {
+            prot |= PROT_WRITE;
+        }
+        if flags & PF_X != 0 {
+            prot |= PROT_EXEC;
+        }
+        let rc = unsafe {
+            call(
+                libc::SYS_mprotect,
+                start as i64,
+                (end - start) as i64,
+                prot,
+                0,
+            )
+        };
+        if rc < 0 {
+            return Err(rc);
+        }
+    }
+    Ok(())
+}
+
+unsafe fn build_stack(
+    stack_base: u64,
+    image: &Image,
+    bias: u64,
+    page: u64,
+    argv: *const u64,
+    envp: *const u64,
+) -> Result<u64, i64> {
+    let argc = unsafe { count_ptrs(argv) };
+    let envc = unsafe { count_ptrs(envp) };
+    let mut cursor = stack_base + STACK_LEN;
+    // 16 random bytes, then copied argument strings, then the pointer tables.
+    cursor -= 16;
+    let random = cursor;
+    for i in 0..16u64 {
+        unsafe {
+            ptr::write(
+                (random + i) as *mut u8,
+                (i as u8).wrapping_mul(17).wrapping_add(3),
+            )
+        };
+    }
+    let mut argv_store = [0u64; 64];
+    let mut env_store = [0u64; 64];
+    if argc >= argv_store.len() || envc >= env_store.len() {
+        return Err(-libc::E2BIG as i64);
+    }
+    for i in (0..argc).rev() {
+        let src = unsafe { ptr::read(argv.add(i)) };
+        let (next, copied) = unsafe { push_cstr(cursor, stack_base, src) }?;
+        cursor = next;
+        argv_store[i] = copied;
+    }
+    for i in (0..envc).rev() {
+        let src = unsafe { ptr::read(envp.add(i)) };
+        let (next, copied) = unsafe { push_cstr(cursor, stack_base, src) }?;
+        cursor = next;
+        env_store[i] = copied;
+    }
+    cursor &= !0xf;
+    let words = 1 + argc + 1 + envc + 1 + 16;
+    let table_bytes = (words * 8) as u64;
+    if cursor < stack_base + table_bytes {
+        return Err(-libc::ENOMEM as i64);
+    }
+    cursor -= table_bytes;
+    cursor &= !0xf;
+    let mut slot = cursor;
+    unsafe { write_u64(slot, argc as u64) };
+    slot += 8;
+    for i in 0..argc {
+        unsafe { write_u64(slot, argv_store[i]) };
+        slot += 8;
+    }
+    unsafe { write_u64(slot, 0) };
+    slot += 8;
+    for i in 0..envc {
+        unsafe { write_u64(slot, env_store[i]) };
+        slot += 8;
+    }
+    unsafe { write_u64(slot, 0) };
+    slot += 8;
+    let phdr = phdr_addr(image, bias);
+    let aux = [
+        (AT_PAGESZ, page),
+        (AT_PHDR, phdr),
+        (AT_PHENT, image.phentsize as u64),
+        (AT_PHNUM, image.phnum as u64),
+        (AT_ENTRY, image.entry.wrapping_add(bias)),
+        (AT_RANDOM, random),
+        (AT_NULL, 0),
+    ];
+    for (tag, val) in aux {
+        unsafe { write_u64(slot, tag) };
+        unsafe { write_u64(slot + 8, val) };
+        slot += 16;
+    }
+    Ok(cursor)
+}
+
+unsafe fn push_cstr(mut cursor: u64, stack_base: u64, src: u64) -> Result<(u64, u64), i64> {
+    if src == 0 {
+        return Err(-libc::EFAULT as i64);
+    }
+    let mut len = 0usize;
+    loop {
+        let byte = unsafe { ptr::read((src + len as u64) as *const u8) };
+        len += 1;
+        if byte == 0 {
+            break;
+        }
+        if len > 4096 {
+            return Err(-libc::ENAMETOOLONG as i64);
+        }
+    }
+    if cursor < stack_base + len as u64 {
+        return Err(-libc::ENOMEM as i64);
+    }
+    cursor -= len as u64;
+    unsafe { ptr::copy_nonoverlapping(src as *const u8, cursor as *mut u8, len) };
+    Ok((cursor, cursor))
+}
+
+unsafe fn count_ptrs(ptrs: *const u64) -> usize {
+    let mut n = 0usize;
+    if ptrs.is_null() {
+        return 0;
+    }
+    while n < 64 && unsafe { ptr::read(ptrs.add(n)) } != 0 {
+        n += 1;
+    }
+    n
+}
+
+fn phdr_addr(image: &Image, bias: u64) -> u64 {
+    for i in 0..image.phnum as usize {
+        if ph_u32(&image.phdrs, i, 0) != PT_LOAD {
+            continue;
+        }
+        let offset = ph_u64(&image.phdrs, i, 8);
+        let vaddr = ph_u64(&image.phdrs, i, 16);
+        let filesz = ph_u64(&image.phdrs, i, 32);
+        if image.phoff >= offset && image.phoff < offset + filesz {
+            return bias + vaddr + (image.phoff - offset);
+        }
+    }
+    0
+}
+
+unsafe fn page_size() -> Option<u64> {
+    let path = b"/proc/self/auxv\0";
+    let fd = unsafe {
+        call(
+            libc::SYS_openat,
+            AT_FDCWD,
+            path.as_ptr() as i64,
+            O_RDONLY,
+            0,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 512];
+    let n = unsafe {
+        call(
+            libc::SYS_read,
+            fd,
+            buf.as_mut_ptr() as i64,
+            buf.len() as i64,
+            0,
+        )
+    };
+    unsafe { call(libc::SYS_close, fd, 0, 0, 0) };
+    if n < 16 {
+        return None;
+    }
+    let mut off = 0usize;
+    while off + 16 <= n as usize {
+        let tag = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+        let val = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
+        if tag == AT_PAGESZ && val.is_power_of_two() {
+            return Some(val);
+        }
+        if tag == AT_NULL {
+            break;
+        }
+        off += 16;
+    }
+    None
+}
+
+unsafe fn pread_all(fd: i64, mut dst: *mut u8, mut left: usize, mut off: u64) -> Result<i64, i64> {
+    let mut got = 0i64;
+    while left > 0 {
+        let n = unsafe {
+            syscall(
+                libc::SYS_pread64,
+                &[fd, dst as i64, left as i64, off as i64, 0, 0],
+            )
+        };
+        if n < 0 {
+            return Err(n);
+        }
+        if n == 0 {
+            break;
+        }
+        got += n;
+        left -= n as usize;
+        dst = unsafe { dst.add(n as usize) };
+        off += n as u64;
+    }
+    Ok(got)
+}
+
+unsafe fn stop_for_tracer() {
+    let pid = unsafe { call(libc::SYS_getpid, 0, 0, 0, 0) };
+    unsafe { call(libc::SYS_tgkill, pid, pid, libc::SIGSTOP as i64, 0) };
+}
+
+unsafe fn sync_icache(bias: u64, image: &Image) {
+    // `IC IALLU` is not usable at EL0. Clean the data cache and invalidate the
+    // instruction cache one line at a time over every executable segment.
+    let ctr: u64;
+    unsafe { asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags)) };
+    let dline = 4u64 << ((ctr >> 16) & 0xf);
+    let iline = 4u64 << (ctr & 0xf);
+    for i in 0..image.phnum as usize {
+        if ph_u32(&image.phdrs, i, 0) != PT_LOAD || ph_u32(&image.phdrs, i, 4) & PF_X == 0 {
+            continue;
+        }
+        let start = ph_u64(&image.phdrs, i, 16).wrapping_add(bias);
+        let end = start.saturating_add(ph_u64(&image.phdrs, i, 40));
+        let mut addr = start & !(dline - 1);
+        while addr < end {
+            unsafe { asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags)) };
+            addr += dline;
+        }
+        unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+        addr = start & !(iline - 1);
+        while addr < end {
+            unsafe { asm!("ic ivau, {}", in(reg) addr, options(nostack, preserves_flags)) };
+            addr += iline;
+        }
+    }
+    unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
+}
+
+unsafe fn jump(entry: u64, sp: u64) -> ! {
+    unsafe {
+        asm!(
+            "mov sp, {sp}",
+            "br {entry}",
+            sp = in(reg) sp,
+            entry = in(reg) entry,
+            options(noreturn),
+        );
+    }
+}
+
+fn ph_u32(phdrs: &[u8], index: usize, field: usize) -> u32 {
+    let off = index * PHDR_LEN + field;
+    u32::from_le_bytes(phdrs[off..off + 4].try_into().unwrap())
+}
+
+fn ph_u64(phdrs: &[u8], index: usize, field: usize) -> u64 {
+    let off = index * PHDR_LEN + field;
+    u64::from_le_bytes(phdrs[off..off + 8].try_into().unwrap())
+}
+
+fn align_down(value: u64, page: u64) -> u64 {
+    value & !(page - 1)
+}
+
+fn align_up(value: u64, page: u64) -> u64 {
+    (value + page - 1) & !(page - 1)
+}
+
+unsafe fn read_u64(addr: u64) -> u64 {
+    unsafe { ptr::read_unaligned(addr as *const u64) }
+}
+
+unsafe fn write_u64(addr: u64, value: u64) {
+    unsafe { ptr::write_unaligned(addr as *mut u64, value) };
+}
