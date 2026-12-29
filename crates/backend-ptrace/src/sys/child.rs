@@ -608,7 +608,8 @@ unsafe fn guest_handshake(shared: &GuestShared) -> ! {
             );
             exit_group(1);
         }
-        call(libc::SYS_close, shared.pipe_write as i64, 0, 0, 0);
+        // Keep the handshake pipe open across execve. A successful exec closes
+        // it because the pipe is close-on-exec; a failed exec writes the errno.
         let pid = call(libc::SYS_getpid, 0, 0, 0, 0);
         call(libc::SYS_tgkill, pid, pid, libc::SIGSTOP as i64, 0);
 
@@ -625,7 +626,14 @@ unsafe fn guest_handshake(shared: &GuestShared) -> ! {
                 0,
             ],
         );
-        exit_group(if executed < 0 { 127 } else { 0 });
+        call(
+            libc::SYS_write,
+            shared.pipe_write as i64,
+            ptr::addr_of!(executed) as i64,
+            8,
+            0,
+        );
+        exit_group(127);
     }
 }
 
@@ -681,6 +689,15 @@ impl GuestChild {
 
     #[cfg(target_arch = "aarch64")]
     pub(crate) fn handshake_errno(&mut self) -> Option<i32> {
+        self.read_pipe_errno()
+    }
+
+    /// The errno written when `chdir`/`execve` failed, if the child reported one.
+    pub(crate) fn exec_errno(&mut self) -> Option<i32> {
+        self.read_pipe_errno()
+    }
+
+    fn read_pipe_errno(&mut self) -> Option<i32> {
         let mut bytes = [0; 8];
         io::Read::read_exact(&mut self.pipe_read, &mut bytes).ok()?;
         Some(-(i64::from_ne_bytes(bytes) as i32))
