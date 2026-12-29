@@ -115,6 +115,16 @@ impl<T: SliceTracee> Session<T> {
             }
             return self.on_syscall();
         }
+        // A userspace start cannot raise PTRACE_EVENT_EXEC. The child stops
+        // itself with SIGSTOP once the static image is mapped, then jumps.
+        if sig == SIGSTOP && !self.guest_started {
+            self.scratch = None;
+            self.guest_started = true;
+            self.inject_next_entry = true;
+            self.expecting_exit = false;
+            self.pending_cancel = None;
+            return self.tracee.resume(0);
+        }
         self.tracee.resume(if sig == SIGSTOP { 0 } else { sig })
     }
 
@@ -572,7 +582,7 @@ mod tests {
 
     use super::*;
     use crate::sys::uapi::{
-        PTRACE_EVENT_EXEC, SIGSYS, SYSCALL_INFO_ENTRY, SYSCALL_INFO_EXIT, SYSCALL_STOP,
+        PTRACE_EVENT_EXEC, SIGSTOP, SYSCALL_INFO_ENTRY, SYSCALL_INFO_EXIT, SYSCALL_STOP,
     };
 
     struct Script {
@@ -857,6 +867,15 @@ mod tests {
         let (_root, paths) = rootfs();
         let mut session = Session::new(Script::new(), paths);
         session.on_stop(5, PTRACE_EVENT_EXEC).unwrap();
+        assert!(session.inject_next_entry);
+    }
+
+    #[test]
+    fn userspace_start_stop_starts_the_guest() {
+        let (_root, paths) = rootfs();
+        let mut session = Session::new(Script::new(), paths);
+        session.on_stop(SIGSTOP, 0).unwrap();
+        assert!(session.guest_started);
         assert!(session.inject_next_entry);
     }
 }

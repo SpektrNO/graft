@@ -57,6 +57,10 @@ After `PTRACE_EVENT_EXEC`, the new address space has no scratch mapping yet. On 
 
 The child's own `chdir` and `execve` happen before that event and use host paths the tracer already resolved. Those calls are not rewritten as guest paths.
 
+### When `execve` returns `EACCES`
+
+`execve` needs both the execute bit and permission from the mount and from SELinux. A Termux phone can answer `EACCES` for a file whose mode is `755` under `$HOME` or `$PREFIX`. Those directories are both app data. The child then maps the static ELF itself: `PT_LOAD` segments, `R_AARCH64_RELATIVE` relocations, and a fresh stack with `argc` and `argv`. It sends itself `SIGSTOP` before jumping to the entry point. That stop is how the tracer learns the guest has started, because a userspace start does not raise `PTRACE_EVENT_EXEC`. The first guest syscall still allocates the scratch slot.
+
 ### Reading a path from another process
 
 At a rewritten syscall the tracer reads up to 4096 bytes from the path pointer, stopping at NUL. No NUL in 4096 bytes is `ENAMETOOLONG`. A fault is `EFAULT`. An empty path is `ENOENT`.
@@ -126,10 +130,16 @@ After injecting `mmap`, why does the tracer rewind `pc` by 4?
 
 ### 5. Device run
 
-**Needs an Android phone** with a C compiler that can build a static binary.
+**Needs an Android phone.** The guest binary is already in the repository.
 
 ```bash
 cargo test -p graft --test device_path_slice -- --ignored --nocapture
 ```
 
-**Check.** The test builds a static guest, runs `PtraceBackend::exec`, and expects exit status 0. The guest opens `/etc/hostname`, `chdir`s to `/etc`, opens `hostname` relative to the new cwd, and must not open `/system/bin/sh` from the host.
+**Check.** The test installs the freestanding guest, runs `PtraceBackend::exec`, and expects exit status 0. The guest opens `/etc/hostname`, `chdir`s to `/etc`, opens `hostname` relative to the new cwd, and must not open `/system/bin/sh` from the host. A start failure prints the `execve` errno.
+
+### 6. `EACCES` with mode `755`
+
+The phone reports `errno 13` for a guest whose mode is `755`. Why is that not explained by a missing execute bit, and why is `$PREFIX` not a different execute domain from `$HOME`?
+
+**Check.** `EACCES` is errno 13. Mode `755` already includes execute. On Termux, `$HOME` and `$PREFIX` are both app-data directories. The child can start the static image by mapping it when `execve` is denied.

@@ -18,6 +18,12 @@ pub(crate) mod aarch64;
 #[cfg_attr(all(target_arch = "x86_64", not(test)), allow(dead_code))]
 pub(crate) mod child;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+pub(crate) mod load;
+
 #[cfg(any(
     all(
         target_arch = "aarch64",

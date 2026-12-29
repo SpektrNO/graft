@@ -1,6 +1,7 @@
 //! Manual device check of the native static path slice.
 
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,13 +21,14 @@ impl Fixture {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let base = home.join(format!(
-            "graft-device-path-slice-{}-{nanos}",
-            std::process::id()
-        ));
+        // Termux `$TMPDIR` / `$PREFIX/tmp` is the same private tree other device
+        // tests use. `$HOME` and `$PREFIX` are both app data.
+        let base = std::path::absolute(std::env::temp_dir())
+            .unwrap()
+            .join(format!(
+                "graft-device-path-slice-{}-{nanos}",
+                std::process::id()
+            ));
         fs::create_dir(&base).unwrap();
         Self(base)
     }
@@ -44,12 +46,46 @@ fn install_guest(rootfs: &Path) {
     fs::write(&out, GUEST).unwrap();
     fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
     let meta = fs::metadata(&out).unwrap();
+    let mut c_path = out.as_os_str().as_bytes().to_vec();
+    c_path.push(0);
+    let executable = unsafe { libc::access(c_path.as_ptr().cast(), libc::X_OK) };
     println!(
-        "installed guest {} bytes={} mode={:o}",
+        "installed guest {} bytes={} mode={:o} access_x={}",
         out.display(),
         meta.len(),
-        meta.permissions().mode() & 0o777
+        meta.permissions().mode() & 0o777,
+        if executable == 0 { "ok" } else { "denied" }
     );
+    if let Some(mount) = mount_for(&out) {
+        println!("guest mount {mount}");
+    }
+}
+
+fn mount_for(path: &Path) -> Option<String> {
+    let text = fs::read_to_string("/proc/mounts").ok()?;
+    let path = path.to_str()?;
+    let mut best: Option<(usize, String)> = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_src) = parts.next() else {
+            continue;
+        };
+        let Some(mount) = parts.next() else {
+            continue;
+        };
+        let fstype = parts.next().unwrap_or("-");
+        let opts = parts.next().unwrap_or("-");
+        if path == mount || path.starts_with(&format!("{mount}/")) || mount == "/" {
+            let rank = mount.len();
+            if best
+                .as_ref()
+                .is_none_or(|(best_rank, _)| rank >= *best_rank)
+            {
+                best = Some((rank, format!("{mount} {fstype} {opts}")));
+            }
+        }
+    }
+    best.map(|(_, line)| line)
 }
 
 fn spec(rootfs: &Path, arg: Option<&str>) -> RuntimeSpec {

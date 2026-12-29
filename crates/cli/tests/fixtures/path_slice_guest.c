@@ -1,4 +1,9 @@
-/* Freestanding aarch64 guest: raw syscalls only, no libc and no TLS. */
+/* Freestanding aarch64 guest: raw syscalls only, no libc and no TLS.
+ * Rebuild:
+ * aarch64-linux-gnu-gcc -nostdlib -static-pie -fno-stack-protector \
+ *   -fno-asynchronous-unwind-tables -Wl,-z,max-page-size=16384 -Wl,-e,_start \
+ *   -o path_slice_guest path_slice_start.S path_slice_guest.c
+ */
 
 static long sys(long nr, long a0, long a1, long a2) {
     register long x0 asm("x0") = a0;
@@ -21,9 +26,9 @@ static int streq(const char *a, const char *b) {
     return *a == *b;
 }
 
-void _start(void) {
-    long *sp;
-    asm volatile("mov %0, sp" : "=r"(sp));
+/* `sp` is the initial stack pointer. A C prologue would move `sp` before this
+ * function could read `argc`, so `start.S` passes the original value in `x0`. */
+void guest_main(long *sp) {
     long argc = sp[0];
     char **argv = (char **)(sp + 1);
     if (argc > 1 && streq(argv[1], "escape")) {
