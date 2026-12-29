@@ -10,7 +10,16 @@ const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_AARCH64: u16 = 183;
 const PT_INTERP: u32 = 3;
+const SHT_RELA: u32 = 4;
 const SHEBANG_MAX: usize = 256;
+
+/// aarch64 relocation types the userspace `EACCES` start can apply.
+pub const USERSPACE_RELOC_TYPES: &[u32] = &[
+    257,  // R_AARCH64_ABS64
+    1025, // R_AARCH64_GLOB_DAT
+    1026, // R_AARCH64_JUMP_SLOT
+    1027, // R_AARCH64_RELATIVE
+];
 
 /// What a resolved host file is, before guest-space interpreter lookup.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,6 +75,60 @@ pub fn inspect_bytes(bytes: &[u8]) -> Result<FileKind, InspectError> {
 pub fn inspect_path(path: &Path) -> Result<FileKind, InspectError> {
     let bytes = fs::read(path).map_err(|_| InspectError::NotElf)?;
     inspect_bytes(&bytes)
+}
+
+/// True when `bytes` are a 64-bit little-endian aarch64 ELF with no `PT_INTERP`.
+/// The initial `EACCES` fallback may map such a file, including the musl loader.
+pub fn userspace_startable(bytes: &[u8]) -> bool {
+    matches!(inspect_bytes(bytes), Ok(FileKind::StaticAarch64))
+}
+
+/// Relocation types from every `SHT_RELA` section.
+pub fn rela_types(bytes: &[u8]) -> Result<Vec<u32>, InspectError> {
+    if bytes.len() < 64 || &bytes[0..4] != ELFMAG {
+        return Err(InspectError::NotElf);
+    }
+    if bytes[4] != ELFCLASS64 || bytes[5] != ELFDATA2LSB {
+        return Err(InspectError::Not64Le);
+    }
+    let e_shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let e_shentsize = u16::from_le_bytes(bytes[58..60].try_into().unwrap()) as usize;
+    let e_shnum = u16::from_le_bytes(bytes[60..62].try_into().unwrap()) as usize;
+    if e_shentsize < 64 {
+        return Err(InspectError::BadHeader);
+    }
+    let mut types = Vec::new();
+    for i in 0..e_shnum {
+        let off = e_shoff
+            .checked_add(i.saturating_mul(e_shentsize))
+            .ok_or(InspectError::Overflow)?;
+        if off + 64 > bytes.len() {
+            return Err(InspectError::Truncated);
+        }
+        let sh_type = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+        if sh_type != SHT_RELA {
+            continue;
+        }
+        let sh_offset = u64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap()) as usize;
+        let sh_size = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap()) as usize;
+        let sh_entsize = u64::from_le_bytes(bytes[off + 56..off + 64].try_into().unwrap()) as usize;
+        if sh_entsize < 24 {
+            return Err(InspectError::BadHeader);
+        }
+        let mut cursor = 0usize;
+        while cursor + 24 <= sh_size {
+            let entry = sh_offset
+                .checked_add(cursor)
+                .ok_or(InspectError::Overflow)?;
+            if entry + 24 > bytes.len() {
+                return Err(InspectError::Truncated);
+            }
+            let r_info = u64::from_le_bytes(bytes[entry + 8..entry + 16].try_into().unwrap());
+            types.push((r_info & 0xffff_ffff) as u32);
+            cursor += sh_entsize;
+        }
+    }
+    Ok(types)
 }
 
 /// Linux shebang parse: optional spaces after `#!`, interpreter, one optional argument.
@@ -291,6 +354,32 @@ mod tests {
         assert!(parse_shebang(b"#!/bin/sh").is_err());
         assert!(parse_shebang(b"#!\n").is_err());
         assert!(parse_shebang(b"#!   \n").is_err());
+    }
+
+    #[test]
+    fn vendored_loader_can_use_the_eacces_userspace_start() {
+        let loader = include_bytes!("../fixtures/ld-musl-aarch64.so.1");
+        let guest = include_bytes!("../fixtures/loader_exec_guest");
+        assert!(userspace_startable(loader));
+        assert!(!userspace_startable(guest));
+        match inspect_bytes(guest).unwrap() {
+            FileKind::DynamicAarch64 { interp } => {
+                assert_eq!(interp, b"/lib/ld-musl-aarch64.so.1");
+            }
+            other => panic!("{other:?}"),
+        }
+        let types = rela_types(loader).unwrap();
+        assert!(types.contains(&1027), "loader should have RELATIVE relocs");
+        assert!(
+            types.iter().any(|t| *t == 1025 || *t == 1026),
+            "vendored musl loader uses GLOB_DAT or JUMP_SLOT"
+        );
+        for ty in types {
+            assert!(
+                USERSPACE_RELOC_TYPES.contains(&ty),
+                "unsupported reloc type {ty}"
+            );
+        }
     }
 
     #[test]

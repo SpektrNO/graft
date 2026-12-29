@@ -632,12 +632,25 @@ unsafe fn guest_handshake(shared: &GuestShared) -> ! {
         if executed == -(libc::EACCES as i64)
             && super::load::file_is_executable(image.prog.as_ptr())
         {
-            let _ = super::load::start_static(
+            let started = super::load::start_static(
                 image.prog.as_ptr(),
                 image.argv_ptrs.as_ptr(),
                 image.env_ptrs.as_ptr(),
                 shared.pipe_write,
             );
+            // A successful userspace start jumps and does not return. If the
+            // mapper refuses the image, report that errno instead of the
+            // original EACCES so a denied start is not mistaken for a skip.
+            if started < 0 {
+                call(
+                    libc::SYS_write,
+                    shared.pipe_write as i64,
+                    ptr::addr_of!(started) as i64,
+                    8,
+                    0,
+                );
+                exit_group(127);
+            }
         }
         call(
             libc::SYS_write,

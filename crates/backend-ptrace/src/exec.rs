@@ -279,6 +279,26 @@ mod tests {
     }
 
     #[test]
+    fn vendored_dynamic_guest_rewrites_to_the_loader() {
+        let (root, paths) = root();
+        write_exec(
+            &root.join("bin/guest"),
+            include_bytes!("../fixtures/loader_exec_guest"),
+        );
+        write_exec(
+            &root.join("lib/ld-musl-aarch64.so.1"),
+            include_bytes!("../fixtures/ld-musl-aarch64.so.1"),
+        );
+        let prepared = prepare_exec(&paths, b"/bin/guest", &[b"/bin/guest".to_vec()]).unwrap();
+        assert_eq!(prepared.host_prog, root.join("lib/ld-musl-aarch64.so.1"));
+        assert_eq!(prepared.argv[0], b"/lib/ld-musl-aarch64.so.1");
+        assert_eq!(prepared.guest_elf, "/bin/guest");
+        let loader = fs::read(&prepared.host_prog).unwrap();
+        assert!(crate::elf::userspace_startable(&loader));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn missing_interpreter_is_enoent() {
         let (root, paths) = root();
         write_exec(
