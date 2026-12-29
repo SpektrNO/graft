@@ -6,7 +6,10 @@
 //! the guest loader, which itself has no `PT_INTERP`. That loader is a
 //! self-contained static-pie with `R_AARCH64_RELATIVE`, `GLOB_DAT`, and
 //! `JUMP_SLOT` relocations. This mapper applies those types and still refuses
-//! a file that names an interpreter.
+//! a file that names an interpreter. Segments are mapped from the file, as
+//! the kernel does, so Android can execute them without an anonymous
+//! `execmem` mapping. The initial stack carries the credential and vdso
+//! auxv entries musl reads before it opens the guest program.
 
 use core::arch::asm;
 use core::ptr;
@@ -51,7 +54,16 @@ const AT_PHENT: u64 = 4;
 const AT_PHNUM: u64 = 5;
 const AT_BASE: u64 = 7;
 const AT_ENTRY: u64 = 9;
+const AT_UID: u64 = 11;
+const AT_EUID: u64 = 12;
+const AT_GID: u64 = 13;
+const AT_EGID: u64 = 14;
+const AT_HWCAP: u64 = 16;
+const AT_CLKTCK: u64 = 17;
+const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
+const AT_EXECFN: u64 = 31;
+const AT_SYSINFO_EHDR: u64 = 33;
 const STACK_LEN: u64 = 256 * 1024;
 const MAX_PHDR: usize = 64;
 const PHDR_LEN: usize = 56;
@@ -224,14 +236,7 @@ unsafe fn map_image(fd: i64, image: &Image, page: u64) -> Result<Mapped, i64> {
         let base = unsafe {
             syscall(
                 libc::SYS_mmap,
-                &[
-                    0,
-                    span as i64,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS,
-                    -1,
-                    0,
-                ],
+                &[0, span as i64, 0, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0],
             )
         };
         if base < 0 {
@@ -252,20 +257,24 @@ unsafe fn map_image(fd: i64, image: &Image, page: u64) -> Result<Mapped, i64> {
         if filesz > memsz {
             return Err(-libc::ENOEXEC as i64);
         }
+        if (vaddr % page) != (offset % page) {
+            return Err(-libc::ENOEXEC as i64);
+        }
         let dest = vaddr.wrapping_add(bias);
-        if image.etype == ET_EXEC {
-            let map_start = align_down(dest, page);
-            let map_len = align_up(dest + memsz, page) - map_start;
+        let map_start = align_down(dest, page);
+        let file_off = align_down(offset, page);
+        let file_map_len = align_up(dest + filesz, page).saturating_sub(map_start);
+        if file_map_len > 0 {
             let mapped = unsafe {
                 syscall(
                     libc::SYS_mmap,
                     &[
                         map_start as i64,
-                        map_len as i64,
+                        file_map_len as i64,
                         PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
-                        -1,
-                        0,
+                        MAP_PRIVATE | MAP_FIXED,
+                        fd,
+                        file_off as i64,
                     ],
                 )
             };
@@ -273,10 +282,33 @@ unsafe fn map_image(fd: i64, image: &Image, page: u64) -> Result<Mapped, i64> {
                 return Err(mapped);
             }
         }
-        if filesz > 0
-            && unsafe { pread_all(fd, dest as *mut u8, filesz as usize, offset) }? < filesz as i64
-        {
-            return Err(-libc::EIO as i64);
+        if filesz < memsz {
+            let bss_start = dest + filesz;
+            let page_end = align_up(bss_start, page);
+            let mem_end = align_up(dest + memsz, page);
+            if bss_start < page_end {
+                unsafe {
+                    ptr::write_bytes(bss_start as *mut u8, 0, (page_end - bss_start) as usize)
+                };
+            }
+            if mem_end > page_end {
+                let mapped = unsafe {
+                    syscall(
+                        libc::SYS_mmap,
+                        &[
+                            page_end as i64,
+                            (mem_end - page_end) as i64,
+                            PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                            -1,
+                            0,
+                        ],
+                    )
+                };
+                if mapped < 0 {
+                    return Err(mapped);
+                }
+            }
         }
     }
     Ok(Mapped { bias })
@@ -461,7 +493,7 @@ unsafe fn build_stack(
         env_store[i] = copied;
     }
     cursor &= !0xf;
-    let words = 1 + argc + 1 + envc + 1 + 18;
+    let words = 1 + argc + 1 + envc + 1 + 36;
     let table_bytes = (words * 8) as u64;
     if cursor < stack_base + table_bytes {
         return Err(-libc::ENOMEM as i64);
@@ -484,14 +516,28 @@ unsafe fn build_stack(
     unsafe { write_u64(slot, 0) };
     slot += 8;
     let phdr = phdr_addr(image, bias);
+    let execfn = if argc > 0 { argv_store[0] } else { 0 };
+    // The loader is started as the main image, matching a kernel exec of a
+    // file with no PT_INTERP. AT_BASE is 0 in that case; musl then derives
+    // the load address from PT_DYNAMIC. AT_UID..AT_EGID must be present or
+    // musl treats the process as AT_SECURE.
     let aux = [
         (AT_PAGESZ, page),
         (AT_PHDR, phdr),
         (AT_PHENT, image.phentsize as u64),
         (AT_PHNUM, image.phnum as u64),
-        (AT_BASE, bias),
+        (AT_BASE, 0),
         (AT_ENTRY, image.entry.wrapping_add(bias)),
+        (AT_UID, uid_call(libc::SYS_getuid)),
+        (AT_EUID, uid_call(libc::SYS_geteuid)),
+        (AT_GID, uid_call(libc::SYS_getgid)),
+        (AT_EGID, uid_call(libc::SYS_getegid)),
+        (AT_HWCAP, auxv_value(AT_HWCAP).unwrap_or(0)),
+        (AT_CLKTCK, auxv_value(AT_CLKTCK).unwrap_or(100)),
+        (AT_SECURE, 0),
         (AT_RANDOM, random),
+        (AT_EXECFN, execfn),
+        (AT_SYSINFO_EHDR, auxv_value(AT_SYSINFO_EHDR).unwrap_or(0)),
         (AT_NULL, 0),
     ];
     for (tag, val) in aux {
@@ -551,7 +597,20 @@ fn phdr_addr(image: &Image, bias: u64) -> u64 {
     0
 }
 
+fn uid_call(nr: i64) -> u64 {
+    let value = unsafe { call(nr, 0, 0, 0, 0) };
+    if value < 0 {
+        0
+    } else {
+        value as u64
+    }
+}
+
 unsafe fn page_size() -> Option<u64> {
+    auxv_value(AT_PAGESZ).filter(|val| val.is_power_of_two())
+}
+
+fn auxv_value(want: u64) -> Option<u64> {
     let path = b"/proc/self/auxv\0";
     let fd = unsafe {
         call(
@@ -565,7 +624,7 @@ unsafe fn page_size() -> Option<u64> {
     if fd < 0 {
         return None;
     }
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 4096];
     let n = unsafe {
         call(
             libc::SYS_read,
@@ -583,7 +642,7 @@ unsafe fn page_size() -> Option<u64> {
     while off + 16 <= n as usize {
         let tag = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
         let val = u64::from_le_bytes(buf[off + 8..off + 16].try_into().unwrap());
-        if tag == AT_PAGESZ && val.is_power_of_two() {
+        if tag == want {
             return Some(val);
         }
         if tag == AT_NULL {
