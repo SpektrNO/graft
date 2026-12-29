@@ -9,6 +9,7 @@
 )]
 
 /// One slot holds two `PATH_MAX` strings plus room for a small argv rewrite.
+/// The tracer grows the mapping when a rewritten `execve` does not fit.
 pub(crate) const SLOT_SIZE: u64 = 8192;
 /// This slice traces one TID, so the mapping is one slot.
 pub(crate) const SLOT_COUNT: u64 = 1;

@@ -71,7 +71,7 @@ At a rewritten syscall the tracer reads up to 4096 bytes from the path pointer, 
 
 ### Static ELF
 
-A dynamic binary names a `PT_INTERP` loader. The kernel would open that loader in the host namespace. This slice accepts only a static aarch64 ELF. Shebang and `PT_INTERP` rewrite come later.
+A dynamic binary names a `PT_INTERP` loader. The kernel would open that loader in the host namespace. This slice started with a static aarch64 ELF. Shebang and `PT_INTERP` rewrite are [ptrace-loader-exec](ptrace-loader-exec.md).
 
 ## Examples
 

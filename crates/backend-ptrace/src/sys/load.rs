@@ -2,7 +2,9 @@
 //!
 //! Android can deny `execve` of an app-data file even when the mode bits allow
 //! execute. Mapping the image and jumping to its entry does not use `execve`.
-//! The child may use only raw syscalls here.
+//! The child may use only raw syscalls here. A rewritten dynamic start execs
+//! the guest loader, which itself has no `PT_INTERP`; this mapper still refuses
+//! a file that names an interpreter.
 
 use core::arch::asm;
 use core::ptr;

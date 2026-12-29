@@ -25,6 +25,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | 2026-12-28 | `ptrace-device-probe` | `selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` order after the entry stop and on a `-1` cancel | #48 | Host-verified; phone probe run remains manual |
 | 2026-12-28 | `ptrace-path-slice` | Static absolute-path translation and per-TID scratch slots, no threads | #56 | Host-verified; qemu aarch64 path slice passed; phone device_path_slice remains manual |
 | 2026-12-29 | `ptrace-sigsys` | Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel | #64 | Host-verified; phone device_sigsys remains manual |
+| 2026-12-29 | `ptrace-loader-exec` | Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe` | #72 | Host-verified; phone device_loader_exec remains manual |
 | _—_ | _pipeline completions append here (newest first)_ | | | |
 
 ## A. Phase 1 — OCI on proot
@@ -44,6 +45,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | `ptrace-device-probe` | `selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` order after the entry stop and on a `-1` cancel | 2026-12-28 | `docs/decisions/009-ptrace-device-probe.md` | Host-verified; phone probe run remains manual |
 | `ptrace-path-slice` | Static absolute-path translation and per-TID scratch slots, no threads | 2026-12-28 | `README.md` | Host-verified; qemu aarch64 path slice passed; phone device_path_slice remains manual |
 | `ptrace-sigsys` | Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel | 2026-12-29 | `README.md` | Host-verified; phone device_sigsys remains manual |
+| `ptrace-loader-exec` | Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe` | 2026-12-29 | `docs/decisions/012-ptrace-loader-exec.md` | Host-verified; phone device_loader_exec remains manual |
 ## C. CLI
 
 | ID | Feature | Completed | Spec | Notes |

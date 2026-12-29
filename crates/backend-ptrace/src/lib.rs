@@ -1,12 +1,15 @@
 //! Native aarch64 ptrace backend.
 //!
-//! [`probe`] measures what a device supports. [`PtraceBackend::exec`] runs one
-//! static aarch64 guest, rewrites absolute and `AT_FDCWD` paths, and repairs
-//! Android seccomp `SIGSYS`. Unsafe code is confined to [`sys`].
+//! [`probe`] measures what a device supports. [`PtraceBackend::exec`] runs a
+//! static or dynamic aarch64 guest, or a shebang whose interpreter resolves to
+//! one of those. It rewrites absolute and `AT_FDCWD` paths, repairs Android
+//! seccomp `SIGSYS`, and answers `/proc/self/exe` with the guest ELF path.
+//! Unsafe code is confined to [`sys`].
 
 #![deny(unsafe_code)]
 
 pub mod elf;
+pub mod exec;
 #[cfg(any(
     all(
         target_arch = "aarch64",

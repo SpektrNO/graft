@@ -19,7 +19,7 @@ The plan’s source of truth for “which host path does this fd name?” is pro
 | --- | --- |
 | Crate | `backend-ptrace`, module `procfs`; path policy still in `oci-core` `vfs_policy` |
 | Plan | Decision 4, Virtual `fd_table`; Section 5.2 |
-| Status | `procfs::cwd` and `procfs::fd_path` exist for the device probe. Tracking and resolution are not implemented. |
+| Status | `procfs::cwd` and `procfs::fd_path` exist for the device probe. The path slice tracks guest cwd. `readlinkat` of `/proc/self/exe` returns the remembered guest ELF path. Dirfd tracking stays with `ptrace-vfs`. |
 | Device | Reading a child’s `/proc` is part of the phone probe. The same procfs files exist on a normal Linux host for processes you own. |
 
 ## Concepts
