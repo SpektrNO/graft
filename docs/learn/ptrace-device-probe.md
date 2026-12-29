@@ -4,7 +4,7 @@
 
 `graft selftest --probe` asks a device whether it supports the kernel behavior the native ptrace backend needs. Graft forks a child, traces it, and watches that child run a fixed list of syscalls. The result is a list of `key=value` lines that says what worked.
 
-[Android host and device probe](android-host-and-device-probe.md) explains why a probe exists. [aarch64 ptrace tracer](aarch64-ptrace-tracer.md) introduces the tracer loop, and this is the first place that loop exists in Graft. [Syscall cancel and SIGSYS](syscall-cancel-and-sigsys.md) covers the ideas behind cancelling a syscall and repairing `SIGSYS`; this lesson applies them.
+[Android host and device probe](android-host-and-device-probe.md) explains why a probe exists. [aarch64 ptrace tracer](aarch64-ptrace-tracer.md) introduces the tracer loop, and this is the first place that loop exists in Graft. [Syscall cancel and SIGSYS](syscall-cancel-and-sigsys.md) covers the ideas behind cancelling a syscall and repairing `SIGSYS`; this lesson applies them. [Android SIGSYS repair](ptrace-sigsys.md) uses the recorded trap list.
 
 ## Where it lives
 

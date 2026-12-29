@@ -9,7 +9,7 @@ Two mechanisms show up in Graft:
 1. **Cancel** a syscall that already stopped at entry, by telling the kernel to skip it, then writing the return value.
 2. **Repair `SIGSYS`**, which is how Android reports a blocked syscall. On Linux 4.8 and later, the tracer sees the call’s syscall-entry stop before `SIGSYS` arrives.
 
-`crates/backend-ptrace/src/seccomp.rs` and `src/syscalls.rs` are still stubs. `src/probe.rs` cancels one syscall and observes `SIGSYS` for `graft selftest --probe`; see [The device probe](ptrace-device-probe.md). Plan Decision 3 and Section 5.5 are the spec. Backlog ids: `ptrace-device-probe` (cancel once, observe `SIGSYS`) and `ptrace-sigsys` (the repair table).
+`crates/backend-ptrace/src/syscalls.rs` cancels `openat2` and a non-`AT_FDCWD` relative path. `src/seccomp.rs` is the repair table. `src/probe.rs` cancels one syscall and observes `SIGSYS` for `graft selftest --probe`; see [The device probe](ptrace-device-probe.md). Plan Decision 3 and Section 5.5 are the spec. Backlog ids: `ptrace-device-probe` (cancel once, observe `SIGSYS`) and `ptrace-sigsys` (the repair table). The repair itself is taught in [Android SIGSYS repair](ptrace-sigsys.md).
 
 ## Where it lives
 
@@ -17,7 +17,7 @@ Two mechanisms show up in Graft:
 | --- | --- |
 | Crate | `backend-ptrace`, modules `syscalls` and `seccomp` |
 | Plan | Decision 3; Decision 6 (which calls return `ENOSYS` or `EPERM`); Section 5.5 |
-| Status | The probe performs one cancel and observes `SIGSYS`. The repair table and syscall handlers are stubs. |
+| Status | The probe performs one cancel and observes `SIGSYS`. Path-slice handlers cancel selected calls. `seccomp.rs` repairs a trapped guest syscall. |
 | Device | `NT_ARM_SYSTEM_CALL` and Android `SIGSYS` are proven on aarch64 Android. A desktop can demonstrate seccomp `SIGSYS` for a process you start, with a small filter you install yourself. |
 
 ## Concepts
@@ -293,7 +293,7 @@ At a syscall-exit stop, `x0` is `-512`. What should the tracer do with the regis
 
 Where does Graft cancel a syscall today, and which backlog feature implements the repair table?
 
-**Check.** `Driver::cancel` in `crates/backend-ptrace/src/probe.rs` cancels `dup3` for the device probe. `crates/backend-ptrace/src/seccomp.rs` is still a stub, and `ptrace-sigsys` implements the repair table.
+**Check.** `Driver::cancel` in `crates/backend-ptrace/src/probe.rs` cancels `dup3` for the device probe. `crates/backend-ptrace/src/seccomp.rs` is the repair table, and `ptrace-sigsys` applies it on guest `SIGSYS`.
 
 ## Scope
 

@@ -39,7 +39,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 |----|---------|--------|------|
 | `ptrace-device-probe` | `selftest --probe`: `PTRACE_TRACEME`, regsets, syscall cancel, `process_vm_readv`, child `/proc`, `SIGSYS` order after the entry stop and on a `-1` cancel | ✅ | `docs/decisions/009-ptrace-device-probe.md` |
 | `ptrace-path-slice` | Static absolute-path translation and per-TID scratch slots, no threads | ✅ | `README.md` |
-| `ptrace-sigsys` | Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel | ⬜ | `README.md` |
+| `ptrace-sigsys` | Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel | ✅ | `README.md` |
 | `ptrace-loader-exec` | Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe` | ⬜ | `README.md` |
 | `ptrace-vfs` | dirfd + procfs resolver, `chdir` / `getcwd`, `dup3` / `close_range`, hard-link emulation | ⬜ | `README.md` |
 | `ptrace-fake-root` | Virtual uid 0, sidecar stat patch, `chown` / `mknod` emulation | ⬜ | `README.md` |
@@ -77,7 +77,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | **CLI** | `cli-detach` after P1 | Background containers on the existing `cli-run` path |
 | **Ops** | `ops-android-build` with P1; `ops-device-matrix` with `ptrace-device-probe` | Phone builds and recorded probe output |
 
-**Next to implement:** `ptrace-path-slice`, only after the Phase 1 `device_run` test has passed on a phone and one phone's `graft selftest --probe` output has been recorded.
+**Next to implement:** `ptrace-loader-exec`.
 
 ---
 

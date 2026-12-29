@@ -1,9 +1,9 @@
 # Handoff: Android seccomp SIGSYS repair
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-29  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** implementation complete
 
 The parent issue currently points Spec at `README.md`. The `ptrace-sigsys` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel". The implementable contract is this handoff, plus the design sources named below. `PtraceBackend::exec` already runs one static aarch64 guest and rewrites absolute and `AT_FDCWD` paths. `seccomp.rs` is still a stub. A guest `SIGSYS` whose `si_syscall` is not `-1` is delivered to the guest today. `--backend native` is rejected.
 
@@ -15,11 +15,11 @@ The user accepted D1 A, D2 A, D3 A, D4 B, D5 A, D6 A, D7 A, D8 A, D9 A, D10 A, a
 |-------|-------|
 | Feature id | `ptrace-sigsys` |
 | Parent issue | #64 — https://github.com/SpektrNO/graft/issues/64 |
-| Open tasks | `spec` (#65), `oci` (#66), `runtime` (#67), `backend` (#68), `cli` (#69), `verify` (#70), `docs` (#71) |
+| Open tasks | none. Spec #65 was already closed. Closed in this run: `oci` (#66, no-op), `runtime` (#67, no-op), `backend` (#68), `cli` (#69), `verify` (#70). `docs` (#71) closes with this completion. Parent #64 stays open. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
-There is no `audit` task. Spec task #65 could not be labeled, commented, or closed from this run or from the 2026-12-29 lock update (`Resource not accessible by integration`). Mark #65 done when a writer token is available. The parent issue #64 stays open until the implementation lands.
+There is no `audit` task. Spec task #65 is closed. The parent issue #64 stays open until the implementation lands.
 
 ## Intent
 
@@ -452,24 +452,37 @@ No open decisions remain.
 
 ## Implementation result
 
-*(Developer agent fills this section.)*
-
 ### Changes
 
--
+- `oci` (#66): no-op. Path resolution already lives in `oci-core`.
+- `runtime` (#67): no-op. `RuntimeSpec` already has the fields this slice reads.
+- `crates/backend-ptrace/src/seccomp.rs`: host-testable repair table (`Repair`, `repair`, `listed`).
+- `crates/backend-ptrace/src/tracer.rs`: guest seccomp `SIGSYS` repair, cancel `SIGSYS` swallow, unknown-number log.
+- `crates/cli/tests/device_sigsys.rs` and freestanding `sigsys_guest` fixture.
+- Docs: README, ADR 011, `docs/learn/ptrace-sigsys.md`, and lesson status lines.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] `cargo fmt --all -- --check`
+- [x] `cargo build --workspace`
+- [x] `cargo test --workspace` (device tests ignored, including `device_sigsys`)
+- [x] `cargo test -p backend-ptrace --lib` (61 passed)
+- [x] `cargo check -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu`
+- [x] `cargo check -p backend-ptrace --all-targets --target aarch64-linux-android` with the NDK C compiler
+- [x] `--backend native` still rejected; `graft run` still uses `proot`
+- [x] `oci-core` stays free of ptrace; `unsafe` in `backend-ptrace` appears only in `src/sys/`; `runtime-api` unchanged
+- [ ] Manual: `cargo test -p graft --test device_sigsys -- --ignored --nocapture` on a phone
+- [ ] Manual: `cargo test -p graft --test device_path_slice -- --ignored --nocapture` remains the path-slice phone regression
 
 ### Deviations from spec
 
-- None / list with rationale
+- None. Unknown-syscall log line is `graft-ptrace: trapped syscall N repaired as ENOSYS`.
+- Real aarch64 `exec` of the new guest was not run on this x86_64 host. The phone run is manual.
 
 ### Follow-ups
 
--
+- Run `device_sigsys` on the recorded phone and save the output.
+- `device_path_slice` on that phone is still remaining manual work from the previous feature.
 
 ---
 
