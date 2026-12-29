@@ -21,7 +21,7 @@ Plan Section 4.2 (what extract records) and Section 5.4 (identity) are the spec.
 | Extract-time record | `oci-core` `extract`, sidecar path in `RuntimeSpec.meta_db` |
 | Runtime emulation | `backend-ptrace` syscall and `SIGSYS` handlers; Phase 1 uses `proot -0` |
 | Plan | Sections 4.2, 4.4, and 5.4; Decision 6 identity calls |
-| Status | Extract writes sidecar v1. Runtime emulation is not implemented. Exact bytes: [docs/decisions/002-oci-layer-extract.md](../decisions/002-oci-layer-extract.md). |
+| Status | Extract writes sidecar v1. Runtime fake-root emulation is not implemented. A trapped credential setter currently returns `-EPERM`. Exact bytes: [docs/decisions/002-oci-layer-extract.md](../decisions/002-oci-layer-extract.md). |
 
 ## Concepts
 
