@@ -1,4 +1,4 @@
-//! Tracer loop and per-TID state for the static path slice.
+//! Tracer loop and per-TID state for the static path slice and `SIGSYS` repair.
 
 use std::os::unix::ffi::OsStrExt;
 
@@ -59,6 +59,7 @@ pub(crate) struct Session<T: SliceTracee> {
     pending_cancel: Option<i64>,
     cancel_awaiting_exit: bool,
     inject_next_entry: bool,
+    logged_unknown: Vec<i32>,
     pub(crate) guest_started: bool,
 }
 
@@ -73,6 +74,7 @@ impl<T: SliceTracee> Session<T> {
             pending_cancel: None,
             cancel_awaiting_exit: false,
             inject_next_entry: false,
+            logged_unknown: Vec::new(),
             guest_started: false,
         }
     }
@@ -345,16 +347,42 @@ impl<T: SliceTracee> Session<T> {
     }
 
     fn on_sigsys(&mut self) -> Result<(), String> {
+        use crate::seccomp::{listed, repair};
         use crate::sys::uapi::{SIGSYS, SYS_SECCOMP};
-        let (code, syscall) = self.tracee.sigsys()?;
-        if code == SYS_SECCOMP && syscall == -1 {
+        let (code, syscall) = match self.tracee.sigsys() {
+            Ok(info) => info,
+            Err(err) => {
+                self.tracee.kill_tree();
+                return Err(err);
+            }
+        };
+        if code != SYS_SECCOMP {
+            self.pending_cancel = None;
+            return self.tracee.resume(SIGSYS);
+        }
+        if syscall == -1 {
             if let Some(result) = self.pending_cancel.take() {
                 self.restore_cancel(result)?;
+                return self.tracee.resume(0);
             }
-            return self.tracee.resume(0);
         }
         self.pending_cancel = None;
-        self.tracee.resume(SIGSYS)
+        let result = repair(syscall)
+            .x0()
+            .ok_or_else(|| "seccomp repair produced no result".to_string())?;
+        if !listed(syscall) {
+            self.log_unknown(syscall);
+        }
+        self.restore_cancel(result)?;
+        self.tracee.resume(0)
+    }
+
+    fn log_unknown(&mut self, nr: i32) {
+        if self.logged_unknown.iter().any(|&seen| seen == nr) {
+            return;
+        }
+        self.logged_unknown.push(nr);
+        eprintln!("graft-ptrace: trapped syscall {nr} repaired as ENOSYS");
     }
 
     fn restore_cancel(&mut self, result: i64) -> Result<(), String> {
@@ -582,7 +610,8 @@ mod tests {
 
     use super::*;
     use crate::sys::uapi::{
-        PTRACE_EVENT_EXEC, SIGSTOP, SYSCALL_INFO_ENTRY, SYSCALL_INFO_EXIT, SYSCALL_STOP,
+        PTRACE_EVENT_EXEC, SIGSTOP, SIGSYS, SYSCALL_INFO_ENTRY, SYSCALL_INFO_EXIT, SYSCALL_STOP,
+        SYS_SECCOMP,
     };
 
     struct Script {
@@ -877,5 +906,106 @@ mod tests {
         session.on_stop(SIGSTOP, 0).unwrap();
         assert!(session.guest_started);
         assert!(session.inject_next_entry);
+    }
+
+    fn trapped(session: &mut Session<Script>, nr: u64, expected: i64) {
+        session.tracee.regs.regs[8] = nr;
+        session.tracee.syscallno = nr as i32;
+        session.tracee.regs.set_x0(0);
+        session.tracee.info = Some(SYSCALL_INFO_ENTRY);
+        session.on_syscall().unwrap();
+        assert_ne!(session.tracee.syscallno, -1);
+        // SECCOMP_RET_TRAP rolls x0 back to the original first argument.
+        session.tracee.regs.set_x0(0);
+        session.tracee.info = Some(SYSCALL_INFO_EXIT);
+        session.on_syscall().unwrap();
+        session.tracee.sigsys = (SYS_SECCOMP, nr as i32);
+        session.tracee.regs.set_x0(0);
+        session.on_sigsys().unwrap();
+        assert_eq!(session.tracee.last_resume, 0);
+        assert_eq!(session.tracee.regs.x0(), expected);
+    }
+
+    #[test]
+    fn trapped_rseq_is_repaired_as_enosys() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        trapped(&mut session, 293, -38);
+        assert_ne!(session.tracee.last_resume, SIGSYS);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn trapped_mount_is_repaired_as_eperm() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        trapped(&mut session, 40, -1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn trapped_accept_is_repaired_as_enosys() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        trapped(&mut session, 202, -38);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn trapped_setuid_is_repaired_as_eperm() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        trapped(&mut session, 146, -1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn non_seccomp_sigsys_is_delivered() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.sigsys = (0, 293);
+        session.tracee.regs.set_x0(7);
+        session.on_sigsys().unwrap();
+        assert_eq!(session.tracee.last_resume, SIGSYS);
+        assert_eq!(session.tracee.regs.x0(), 7);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unknown_trapped_syscall_is_enosys() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        trapped(&mut session, 9999, -38);
+        trapped(&mut session, 9999, -38);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn allowed_clone3_is_not_cancelled_at_entry() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.regs.regs[8] = 435;
+        session.tracee.syscallno = 435;
+        session.tracee.info = Some(SYSCALL_INFO_ENTRY);
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.syscallno, 435);
+        assert_eq!(session.tracee.last_resume, 0);
+        assert_eq!(
+            crate::syscalls::classify_entry(435, AT_FDCWD, 0, false),
+            crate::syscalls::EntryAction::Pass
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cancel_sigsys_without_pending_cancel_is_unknown_enosys() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.sigsys = (SYS_SECCOMP, -1);
+        session.tracee.regs.set_x0(3);
+        session.on_sigsys().unwrap();
+        assert_eq!(session.tracee.last_resume, 0);
+        assert_eq!(session.tracee.regs.x0(), -38);
+        let _ = fs::remove_dir_all(root);
     }
 }

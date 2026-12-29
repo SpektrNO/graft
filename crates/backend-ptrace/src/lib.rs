@@ -1,8 +1,8 @@
 //! Native aarch64 ptrace backend.
 //!
 //! [`probe`] measures what a device supports. [`PtraceBackend::exec`] runs one
-//! static aarch64 guest and rewrites absolute and `AT_FDCWD` paths. Unsafe code
-//! is confined to [`sys`].
+//! static aarch64 guest, rewrites absolute and `AT_FDCWD` paths, and repairs
+//! Android seccomp `SIGSYS`. Unsafe code is confined to [`sys`].
 
 #![deny(unsafe_code)]
 

@@ -1,9 +1,9 @@
 # Handoff: Android seccomp SIGSYS repair
 
-**Status:** spec  
+**Status:** implementing  
 **Created:** 2026-12-29  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** in progress
 
 The parent issue currently points Spec at `README.md`. The `ptrace-sigsys` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel". The implementable contract is this handoff, plus the design sources named below. `PtraceBackend::exec` already runs one static aarch64 guest and rewrites absolute and `AT_FDCWD` paths. `seccomp.rs` is still a stub. A guest `SIGSYS` whose `si_syscall` is not `-1` is delivered to the guest today. `--backend native` is rejected.
 
