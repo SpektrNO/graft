@@ -103,6 +103,14 @@ cargo test -p graft --test device_run -- --ignored --nocapture
 cargo test -p graft --test device_detach -- --ignored --nocapture
 ```
 
+The native backend’s ignored device tests call `PtraceBackend::exec` directly. They need an aarch64 phone and do not use `proot`:
+
+```bash
+cargo test -p graft --test device_path_slice -- --ignored --nocapture
+cargo test -p graft --test device_sigsys -- --ignored --nocapture
+cargo test -p graft --test device_loader_exec -- --ignored --nocapture
+```
+
 `graft selftest --probe` reports whether an aarch64 device supports the tracing the native backend needs. Bare `graft selftest` is not available yet.
 
 ```bash

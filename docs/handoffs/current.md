@@ -1,9 +1,9 @@
 # Handoff: Shebang, PT_INTERP rewrite, and /proc/self/exe
 
-**Status:** implementing  
+**Status:** done  
 **Created:** 2026-12-29  
 **Design agent:** spec complete  
-**Developer agent:** implementing
+**Developer agent:** implementation complete
 
 The parent issue currently points Spec at `README.md`. The `ptrace-loader-exec` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe`". The implementable contract is this handoff, plus the design sources named below. `PtraceBackend::exec` already runs one static aarch64 guest, rewrites absolute and `AT_FDCWD` paths, and repairs Android seccomp `SIGSYS`. `elf.rs` accepts a static aarch64 ELF and rejects `PT_INTERP`. A shebang entrypoint is rejected as not ELF. Guest `execve` is not intercepted. `readlinkat` is not rewritten. `--backend native` is rejected.
 
@@ -15,7 +15,7 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, D8 A, D9 A, D10 A, D
 |-------|-------|
 | Feature id | `ptrace-loader-exec` |
 | Parent issue | #72 — https://github.com/SpektrNO/graft/issues/72 |
-| Open tasks | `oci` (#74), `runtime` (#75), `backend` (#76), `cli` (#77), `verify` (#78), `docs` (#79). Spec #73 is closed. |
+| Open tasks | none. Spec #73 was already closed. Closed in this run: `oci` (#74, no-op), `runtime` (#75, no-op), `backend` (#76), `cli` (#77), `verify` (#78). `docs` (#79) closes with this completion. Parent #72 stays open. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -447,24 +447,27 @@ No open decisions remain.
 
 ## Implementation result
 
-*(Developer agent fills this section.)*
-
 ### Changes
 
--
+- `oci` (#74) and `runtime` (#75): no-ops. `oci-core` and `runtime-api` are unchanged.
+- `backend` (#76): `elf.rs` inspects static ELF, `PT_INTERP`, and shebang. `exec.rs` classifies a guest path, applies shebang in guest space, and builds the `--argv0` vector. The tracer rewrites guest `execve`, cancels `execveat` with `-ENOSYS`, answers the D6 `/proc/.../exe` names, and grows scratch when rewritten argv does not fit. Vendored musl 1.2.5 loader and a freestanding dynamic guest live in `crates/backend-ptrace/fixtures/`.
+- `cli` (#77): added ignored `crates/cli/tests/device_loader_exec.rs`. `--backend native` stays rejected.
+- `docs` (#79): ADR 012, lesson `docs/learn/ptrace-loader-exec.md`, README device-test commands, and status lines in the lessons named by the spec.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] How tested: `cargo fmt --all -- --check`; `cargo build --workspace --locked`; `cargo test --workspace --locked` (346 passed, 7 ignored device tests); `cargo test --locked -p backend-ptrace --lib` (79 passed); `cargo check --locked -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu`. Acceptance host tests for inspect, rewrite, shebang, `/proc/self/exe`, static start, containment, path slice, SIGSYS, `--backend native` rejection, and crate boundaries passed. qemu-aarch64-static started the vendored guest through the musl loader with `--argv0`.
+- [x] What remains manual: phone run of `cargo test -p graft --test device_loader_exec -- --ignored --nocapture`. `device_path_slice` and `device_sigsys` remain manual on the recorded phone. The `aarch64-linux-android` check was not run: the NDK is not installed on this host.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None.
 
 ### Follow-ups
 
--
+- Phone `device_loader_exec`, and the earlier `device_path_slice` / `device_sigsys` runs.
+- Alpine `sh` and glibc remain later gates.
+- A later guest `execve` that returns `EACCES` on the recorded phone cannot yet start a second program.
 
 ---
 

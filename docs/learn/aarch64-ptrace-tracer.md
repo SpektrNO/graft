@@ -8,10 +8,10 @@ Phase 2 replaces `proot` with Graft’s own tracer. The tracer starts the guest 
 
 In `backend-ptrace`:
 
-- `src/tracer.rs` — tracer loop for the static path slice
+- `src/tracer.rs` — tracer loop for path rewrite, `SIGSYS` repair, and loader exec
 - `src/sys/` — `ptrace`, `waitpid`, regset, memory, and raw syscall wrappers
 - `src/probe.rs` — the device probe
-- `src/lib.rs` — `PtraceBackend::exec` runs one static aarch64 guest
+- `src/lib.rs` — `PtraceBackend::exec` runs a static or dynamic aarch64 guest, or a shebang
 
 Plan Section 5.1 is the spec. The first Phase 2 slice, `ptrace-device-probe`, checks on the phone that `PTRACE_TRACEME`, register access, syscall cancel, `process_vm_readv`, child `/proc`, and `SIGSYS` work before the VFS grows. See [The device probe](ptrace-device-probe.md).
 
@@ -21,7 +21,7 @@ Plan Section 5.1 is the spec. The first Phase 2 slice, `ptrace-device-probe`, ch
 | --- | --- |
 | Crate | `backend-ptrace`, modules `tracer` and `sys` |
 | Plan | Section 5.1 Tracer core; Phase 2 milestone 1 |
-| Status | The probe’s `sys` wrappers exist. `tracer` and `PtraceBackend::exec` run the static path slice and repair seccomp `SIGSYS`. |
+| Status | The probe’s `sys` wrappers exist. `tracer` and `PtraceBackend::exec` run path rewrite, seccomp `SIGSYS` repair, shebang, guest-loader exec, and `/proc/self/exe`. |
 | Device | Syscall rewriting for Graft is **aarch64 Android**. A host exercise can trace a child on a normal Linux machine to learn the stop/continue loop. |
 
 ## Concepts
