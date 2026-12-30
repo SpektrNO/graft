@@ -53,6 +53,12 @@ static void both(long out, const char *s, unsigned n) {
 void guest_main(long *sp) {
     long argc = sp[0];
     char **argv = (char **)(sp + 1);
+    /* First guest instruction path: record that the loader reached the guest. */
+    long mark = sys4(56, -100, (long)"/graft-guest.log", 1 | 0x40 | 0x200, 0644);
+    if (mark >= 0) {
+        sys3(64, mark, (long)"guest-entered\n", 14);
+        sys3(57, mark, 0, 0);
+    }
     /* O_WRONLY|O_CREAT|O_TRUNC */
     long out = sys4(56, -100, (long)"/result", 1 | 0x40 | 0x200, 0644);
     if (argc < 1 || !argv[0]) {
