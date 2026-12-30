@@ -438,6 +438,8 @@ impl<B> Drop for Child<B> {
 pub(crate) struct GuestImage {
     cwd: Vec<u8>,
     prog: Vec<u8>,
+    /// Host path of the dynamic guest. Empty when `prog` is the program itself.
+    main_prog: Vec<u8>,
     argv_store: Vec<Vec<u8>>,
     env_store: Vec<Vec<u8>>,
     argv_ptrs: Vec<u64>,
@@ -455,6 +457,7 @@ impl GuestImage {
     pub(crate) fn new(
         cwd: &[u8],
         prog: &[u8],
+        main_prog: &[u8],
         argv: &[Vec<u8>],
         env: &[Vec<u8>],
     ) -> io::Result<Self> {
@@ -466,9 +469,15 @@ impl GuestImage {
             out.push(0);
             Ok(out)
         }
+        let main_prog = if main_prog.is_empty() {
+            Vec::new()
+        } else {
+            z(main_prog)?
+        };
         Ok(Self {
             cwd: z(cwd)?,
             prog: z(prog)?,
+            main_prog,
             argv_store: argv.iter().map(|a| z(a)).collect::<io::Result<_>>()?,
             env_store: env.iter().map(|e| z(e)).collect::<io::Result<_>>()?,
             argv_ptrs: Vec::new(),
@@ -632,8 +641,14 @@ unsafe fn guest_handshake(shared: &GuestShared) -> ! {
         if executed == -(libc::EACCES as i64)
             && super::load::file_is_executable(image.prog.as_ptr())
         {
+            let main_prog = if image.main_prog.is_empty() {
+                core::ptr::null()
+            } else {
+                image.main_prog.as_ptr()
+            };
             let started = super::load::start_static(
                 image.prog.as_ptr(),
+                main_prog,
                 image.argv_ptrs.as_ptr(),
                 image.env_ptrs.as_ptr(),
                 shared.pipe_write,

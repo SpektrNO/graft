@@ -52,6 +52,7 @@ pub(crate) trait SliceTracee {
     fn set_syscallno(&mut self, nr: i32) -> Result<(), String>;
     fn syscall_info_op(&mut self) -> Option<u8>;
     fn sigsys(&mut self) -> Result<(i32, i32), String>;
+    fn fault_info(&mut self) -> Result<(i32, u64), String>;
     fn read_mem(&mut self, addr: u64, buf: &mut [u8]) -> Result<usize, String>;
     fn write_mem(&mut self, addr: u64, buf: &[u8]) -> Result<(), String>;
     fn resume(&mut self, signal: i32) -> Result<(), String>;
@@ -148,8 +149,8 @@ impl<T: SliceTracee> Session<T> {
             }
             return self.on_syscall();
         }
-        if sig == 11 {
-            self.dump_fault();
+        if sig == 4 || sig == 7 || sig == 11 {
+            self.dump_fault(sig);
         }
         // A userspace start cannot raise PTRACE_EVENT_EXEC. The child stops
         // itself with SIGSTOP once the static image is mapped, then jumps.
@@ -180,11 +181,17 @@ impl<T: SliceTracee> Session<T> {
         }
     }
 
-    fn dump_fault(&mut self) {
+    fn dump_fault(&mut self, sig: i32) {
         let pid = self.tracee.pid();
+        let name = match sig {
+            4 => "SIGILL",
+            7 => "SIGBUS",
+            _ => "SIGSEGV",
+        };
+        let (code, addr) = self.tracee.fault_info().unwrap_or((0, 0));
         match self.tracee.get_regs() {
             Ok(regs) => eprintln!(
-                "graft-ptrace: SIGSEGV pid={pid} pc={:#x} sp={:#x} lr={:#x} x0={:#x} x1={:#x} x2={:#x} x8={} last_syscall={} stops={} started={}",
+                "graft-ptrace: {name} pid={pid} pc={:#x} sp={:#x} lr={:#x} x0={:#x} x1={:#x} x2={:#x} x8={} si_code={code} si_addr={addr:#x} last_syscall={} stops={} started={}",
                 regs.pc,
                 regs.sp,
                 regs.regs[30],
@@ -196,7 +203,7 @@ impl<T: SliceTracee> Session<T> {
                 self.syscall_stops,
                 self.guest_started
             ),
-            Err(err) => eprintln!("graft-ptrace: SIGSEGV pid={pid} regs unreadable: {err}"),
+            Err(err) => eprintln!("graft-ptrace: {name} pid={pid} regs unreadable: {err}"),
         }
         match std::fs::read_to_string(format!("/proc/{pid}/maps")) {
             Ok(maps) => {
@@ -683,9 +690,18 @@ mod real {
             .iter()
             .map(|(k, v)| format!("{k}={v}").into_bytes())
             .collect();
+        let guest_host = paths
+            .resolve(prepared.guest_elf.as_bytes(), Follow::FollowLast)
+            .map_err(|errno| format!("guest resolve: errno {errno}"))?;
+        let main_prog = if guest_host.host != prepared.host_prog {
+            guest_host.host.as_os_str().as_bytes()
+        } else {
+            &[]
+        };
         let image = GuestImage::new(
             cwd_host.as_os_str().as_bytes(),
             prepared.host_prog.as_os_str().as_bytes(),
+            main_prog,
             &prepared.argv,
             &env,
         )
@@ -756,6 +772,11 @@ mod real {
         fn sigsys(&mut self) -> Result<(i32, i32), String> {
             siginfo(self.child.pid())
                 .map(|info| (info.code, info.syscall))
+                .map_err(|err| format!("siginfo: {err}"))
+        }
+        fn fault_info(&mut self) -> Result<(i32, u64), String> {
+            siginfo(self.child.pid())
+                .map(|info| (info.code, info.call_addr))
                 .map_err(|err| format!("siginfo: {err}"))
         }
         fn read_mem(&mut self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
@@ -886,6 +907,9 @@ mod tests {
         }
         fn sigsys(&mut self) -> Result<(i32, i32), String> {
             Ok(self.sigsys)
+        }
+        fn fault_info(&mut self) -> Result<(i32, u64), String> {
+            Ok((0, 0))
         }
         fn read_mem(&mut self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
             for (base, data) in &self.mem {

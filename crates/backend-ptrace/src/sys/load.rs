@@ -9,7 +9,9 @@
 //! a file that names an interpreter. Segments are mapped from the file, as
 //! the kernel does, so Android can execute them without an anonymous
 //! `execmem` mapping. The initial stack carries the credential and vdso
-//! auxv entries musl reads before it opens the guest program.
+//! auxv entries musl reads. A dynamic start also maps the guest program and
+//! enters the loader as its interpreter, so musl does not reserve a file
+//! mapping past the end of the guest. Touching that reservation raises SIGBUS.
 
 use core::arch::asm;
 use core::ptr;
@@ -85,6 +87,7 @@ struct Image {
 /// The caller must already be the traced child.
 pub(super) unsafe fn start_static(
     prog: *const u8,
+    main_prog: *const u8,
     argv: *const u64,
     envp: *const u64,
     pipe_write: i32,
@@ -97,7 +100,7 @@ pub(super) unsafe fn start_static(
     if fd < 0 {
         return fd;
     }
-    let started = unsafe { load_and_jump(fd, page, argv, envp, pipe_write) };
+    let started = unsafe { load_and_jump(fd, page, main_prog, argv, envp, pipe_write) };
     unsafe { call(libc::SYS_close, fd, 0, 0, 0) };
     started
 }
@@ -123,12 +126,13 @@ pub(super) unsafe fn file_is_executable(prog: *const u8) -> bool {
 unsafe fn load_and_jump(
     fd: i64,
     page: u64,
+    main_prog: *const u8,
     argv: *const u64,
     envp: *const u64,
     pipe_write: i32,
 ) -> i64 {
     unsafe { note(b"userspace-start\n") };
-    let image = match unsafe { read_image(fd) } {
+    let image = match unsafe { read_image(fd, false) } {
         Ok(image) => image,
         Err(errno) => {
             unsafe { note(b"read-image-failed\n") };
@@ -154,6 +158,30 @@ unsafe fn load_and_jump(
         return errno;
     }
     unsafe { note(b"mprotect-ok\n") };
+    let mut guest_image = None;
+    let mut guest_bias = 0u64;
+    let mut guest_argv = [0u64; 65];
+    let stack_argv = if main_prog.is_null() {
+        argv
+    } else {
+        match unsafe { interpreter_argv(argv, &mut guest_argv) } {
+            Ok(()) => guest_argv.as_ptr(),
+            Err(errno) => return errno,
+        }
+    };
+    if !main_prog.is_null() {
+        match unsafe { map_guest(main_prog, page) } {
+            Ok((guest, bias)) => {
+                unsafe { note_hex(b"mapped-guest bias=", bias) };
+                guest_bias = bias;
+                guest_image = Some(guest);
+            }
+            Err(errno) => {
+                unsafe { note(b"map-guest-failed\n") };
+                return errno;
+            }
+        }
+    }
     let stack = unsafe {
         syscall(
             libc::SYS_mmap,
@@ -170,7 +198,42 @@ unsafe fn load_and_jump(
     if stack < 0 {
         return stack;
     }
-    let sp = match unsafe { build_stack(stack as u64, &image, mapped.bias, page, argv, envp) } {
+    let (aux_image, aux_bias, at_base, at_entry, execfn) = if let Some(guest) = guest_image.as_ref()
+    {
+        let execfn = unsafe { ptr::read(argv.add(3)) };
+        (
+            guest,
+            guest_bias,
+            mapped.bias,
+            guest.entry.wrapping_add(guest_bias),
+            execfn,
+        )
+    } else {
+        (
+            &image,
+            mapped.bias,
+            0,
+            image.entry.wrapping_add(mapped.bias),
+            if unsafe { count_ptrs(argv) } > 0 {
+                unsafe { ptr::read(argv) }
+            } else {
+                0
+            },
+        )
+    };
+    let sp = match unsafe {
+        build_stack(
+            stack as u64,
+            aux_image,
+            aux_bias,
+            page,
+            stack_argv,
+            envp,
+            at_base,
+            at_entry,
+            execfn,
+        )
+    } {
         Ok(sp) => sp,
         Err(errno) => return errno,
     };
@@ -180,6 +243,9 @@ unsafe fn load_and_jump(
     // Match a successful `execve`: the handshake pipe is close-on-exec.
     unsafe { call(libc::SYS_close, pipe_write as i64, 0, 0, 0) };
     unsafe { sync_icache(mapped.bias, &image) };
+    if let Some(guest) = guest_image.as_ref() {
+        unsafe { sync_icache(guest_bias, guest) };
+    }
     // `execve` replaces the address space. This start does not. The phone
     // ran the musl loader, then faulted inside the still-mapped host
     // `linker64` after the guest RELRO `mprotect`. Drop that linker before
@@ -391,7 +457,7 @@ struct Mapped {
     bias: u64,
 }
 
-unsafe fn read_image(fd: i64) -> Result<Image, i64> {
+unsafe fn read_image(fd: i64, allow_interp: bool) -> Result<Image, i64> {
     let mut ehdr = [0u8; 64];
     if unsafe { pread_all(fd, ehdr.as_mut_ptr(), 64, 0) }? < 64 {
         return Err(-libc::ENOEXEC as i64);
@@ -418,7 +484,7 @@ unsafe fn read_image(fd: i64) -> Result<Image, i64> {
     }
     for i in 0..phnum as usize {
         let p_type = ph_u32(&phdrs, i, 0);
-        if p_type == PT_INTERP {
+        if p_type == PT_INTERP && !allow_interp {
             return Err(-libc::ENOEXEC as i64);
         }
     }
@@ -678,6 +744,9 @@ unsafe fn build_stack(
     page: u64,
     argv: *const u64,
     envp: *const u64,
+    at_base: u64,
+    at_entry: u64,
+    execfn: u64,
 ) -> Result<u64, i64> {
     let argc = unsafe { count_ptrs(argv) };
     let envc = unsafe { count_ptrs(envp) };
@@ -710,6 +779,13 @@ unsafe fn build_stack(
         cursor = next;
         env_store[i] = copied;
     }
+    let execfn = if execfn == 0 {
+        0
+    } else {
+        let (next, copied) = unsafe { push_cstr(cursor, stack_base, execfn) }?;
+        cursor = next;
+        copied
+    };
     cursor &= !0xf;
     let words = 1 + argc + 1 + envc + 1 + 36;
     let table_bytes = (words * 8) as u64;
@@ -734,18 +810,18 @@ unsafe fn build_stack(
     unsafe { write_u64(slot, 0) };
     slot += 8;
     let phdr = phdr_addr(image, bias);
-    let execfn = if argc > 0 { argv_store[0] } else { 0 };
-    // The loader is started as the main image, matching a kernel exec of a
-    // file with no PT_INTERP. AT_BASE is 0 in that case; musl then derives
-    // the load address from PT_DYNAMIC. AT_UID..AT_EGID must be present or
-    // musl treats the process as AT_SECURE.
+    // A static image is the main image, matching a kernel exec of a file with
+    // no PT_INTERP. AT_BASE is 0 in that case; musl then derives the load
+    // address from PT_DYNAMIC. A dynamic start passes the guest headers and
+    // the loader bias, matching a kernel exec of a file with PT_INTERP.
+    // AT_UID..AT_EGID must be present or musl treats the process as AT_SECURE.
     let aux = [
         (AT_PAGESZ, page),
         (AT_PHDR, phdr),
         (AT_PHENT, image.phentsize as u64),
         (AT_PHNUM, image.phnum as u64),
-        (AT_BASE, 0),
-        (AT_ENTRY, image.entry.wrapping_add(bias)),
+        (AT_BASE, at_base),
+        (AT_ENTRY, at_entry),
         (AT_UID, uid_call(libc::SYS_getuid)),
         (AT_EUID, uid_call(libc::SYS_geteuid)),
         (AT_GID, uid_call(libc::SYS_getgid)),
@@ -937,6 +1013,61 @@ unsafe fn jump(entry: u64, sp: u64) -> ! {
             options(noreturn),
         );
     }
+}
+
+/// Map the guest program the way the kernel does, including its `PT_INTERP`.
+/// musl then sees `AT_PHDR` for that image and does not map the file again.
+unsafe fn map_guest(path: *const u8, page: u64) -> Result<(Image, u64), i64> {
+    let fd = unsafe { call(libc::SYS_openat, AT_FDCWD, path as i64, O_RDONLY, 0) };
+    if fd < 0 {
+        return Err(fd);
+    }
+    let image = match unsafe { read_image(fd, true) } {
+        Ok(image) => image,
+        Err(errno) => {
+            unsafe { call(libc::SYS_close, fd, 0, 0, 0) };
+            return Err(errno);
+        }
+    };
+    let mapped = unsafe { map_image(fd, &image, page) };
+    unsafe { call(libc::SYS_close, fd, 0, 0, 0) };
+    let mapped = mapped?;
+    unsafe { protect_segments(&image, mapped.bias, page) }?;
+    Ok((image, mapped.bias))
+}
+
+/// Rebuild the guest argv from `[loader, "--argv0", argv0, program, args...]`.
+unsafe fn interpreter_argv(argv: *const u64, out: &mut [u64; 65]) -> Result<(), i64> {
+    let argc = unsafe { count_ptrs(argv) };
+    if argc < 4 || !unsafe { cstr_eq(ptr::read(argv.add(1)), b"--argv0") } {
+        return Err(-libc::ENOEXEC as i64);
+    }
+    out[0] = unsafe { ptr::read(argv.add(2)) };
+    let mut n = 1usize;
+    let mut i = 4usize;
+    while i < argc {
+        if n + 1 >= out.len() {
+            return Err(-libc::E2BIG as i64);
+        }
+        out[n] = unsafe { ptr::read(argv.add(i)) };
+        n += 1;
+        i += 1;
+    }
+    out[n] = 0;
+    Ok(())
+}
+
+unsafe fn cstr_eq(ptr: u64, lit: &[u8]) -> bool {
+    if ptr == 0 {
+        return false;
+    }
+    for (i, &want) in lit.iter().enumerate() {
+        let got = unsafe { ptr::read((ptr + i as u64) as *const u8) };
+        if got != want {
+            return false;
+        }
+    }
+    unsafe { ptr::read((ptr + lit.len() as u64) as *const u8) == 0 }
 }
 
 fn ph_u32(phdrs: &[u8], index: usize, field: usize) -> u32 {
