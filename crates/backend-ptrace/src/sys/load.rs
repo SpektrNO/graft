@@ -180,9 +180,169 @@ unsafe fn load_and_jump(
     // Match a successful `execve`: the handshake pipe is close-on-exec.
     unsafe { call(libc::SYS_close, pipe_write as i64, 0, 0, 0) };
     unsafe { sync_icache(mapped.bias, &image) };
+    // `execve` replaces the address space. This start does not. The phone
+    // ran the musl loader, then faulted inside the still-mapped host
+    // `linker64` after the guest RELRO `mprotect`. Drop that runtime, and
+    // the bionic libraries whose TLSDESC resolvers live in it, before the
+    // jump. The current stack and this mapper stay mapped until `jump`.
+    unsafe { reset_caught_signals() };
+    unsafe { unmap_host_runtime() };
     unsafe { note(b"jumping\n") };
     unsafe { stop_for_tracer() };
     unsafe { jump(entry, sp) }
+}
+
+unsafe fn reset_caught_signals() {
+    // Match `execve`: a caught handler becomes the default action.
+    let default_action = [0u64; 4];
+    let mut sig = 1i64;
+    while sig <= 64 {
+        if sig != libc::SIGKILL as i64 && sig != libc::SIGSTOP as i64 {
+            unsafe {
+                call(
+                    libc::SYS_rt_sigaction,
+                    sig,
+                    default_action.as_ptr() as i64,
+                    0,
+                    8,
+                )
+            };
+        }
+        sig += 1;
+    }
+}
+
+unsafe fn unmap_host_runtime() {
+    let path = b"/proc/self/maps\0";
+    let fd = unsafe {
+        call(
+            libc::SYS_openat,
+            AT_FDCWD,
+            path.as_ptr() as i64,
+            O_RDONLY,
+            0,
+        )
+    };
+    if fd < 0 {
+        unsafe { note(b"maps-unreadable\n") };
+        return;
+    }
+    let mut chunk = [0u8; 1024];
+    let mut line = [0u8; 512];
+    let mut line_len = 0usize;
+    let mut unmapped = 0u64;
+    loop {
+        let n = unsafe {
+            call(
+                libc::SYS_read,
+                fd,
+                chunk.as_mut_ptr() as i64,
+                chunk.len() as i64,
+                0,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        for &byte in &chunk[..n as usize] {
+            if byte == b'\n' {
+                if host_runtime_line(&line[..line_len]) {
+                    if let Some((lo, hi)) = map_range(&line[..line_len]) {
+                        let rc =
+                            unsafe { call(libc::SYS_munmap, lo as i64, (hi - lo) as i64, 0, 0) };
+                        if rc == 0 {
+                            unmapped += 1;
+                        }
+                    }
+                }
+                line_len = 0;
+            } else if line_len < line.len() {
+                line[line_len] = byte;
+                line_len += 1;
+            }
+        }
+    }
+    unsafe { call(libc::SYS_close, fd, 0, 0, 0) };
+    if line_len > 0 && host_runtime_line(&line[..line_len]) {
+        if let Some((lo, hi)) = map_range(&line[..line_len]) {
+            let rc = unsafe { call(libc::SYS_munmap, lo as i64, (hi - lo) as i64, 0, 0) };
+            if rc == 0 {
+                unmapped += 1;
+            }
+        }
+    }
+    unsafe { note_hex(b"unmapped host ranges=", unmapped) };
+}
+
+fn host_runtime_line(line: &[u8]) -> bool {
+    let Some(path) = map_path(line) else {
+        return false;
+    };
+    path_ends_with(path, b"/linker64")
+        || path_ends_with(path, b"/libc.so")
+        || path_ends_with(path, b"/libdl.so")
+        || path_ends_with(path, b"/libm.so")
+        || path_ends_with(path, b"/libdl_android.so")
+        || line_has(path, b"libtermux-exec")
+}
+
+fn map_path(line: &[u8]) -> Option<&[u8]> {
+    let mut index = line.len();
+    while index > 0 && line[index - 1] == b' ' {
+        index -= 1;
+    }
+    let end = index;
+    while index > 0 && line[index - 1] != b' ' {
+        index -= 1;
+    }
+    if index == end {
+        return None;
+    }
+    let path = &line[index..end];
+    if path.first() == Some(&b'/') || path.first() == Some(&b'[') {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn path_ends_with(path: &[u8], suffix: &[u8]) -> bool {
+    path.len() >= suffix.len() && &path[path.len() - suffix.len()..] == suffix
+}
+
+fn line_has(line: &[u8], needle: &[u8]) -> bool {
+    line.windows(needle.len()).any(|part| part == needle)
+}
+
+fn map_range(line: &[u8]) -> Option<(u64, u64)> {
+    let dash = line.iter().position(|&b| b == b'-')?;
+    let space = line.iter().position(|&b| b == b' ')?;
+    if dash >= space {
+        return None;
+    }
+    let lo = parse_hex(&line[..dash])?;
+    let hi = parse_hex(&line[dash + 1..space])?;
+    if hi <= lo {
+        return None;
+    }
+    Some((lo, hi))
+}
+
+fn parse_hex(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0u64;
+    for &b in bytes {
+        let digit = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        value = value.checked_mul(16)?.checked_add(u64::from(digit))?;
+    }
+    Some(value)
 }
 
 const O_WRONLY: i64 = 1;

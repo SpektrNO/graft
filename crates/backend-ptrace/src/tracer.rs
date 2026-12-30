@@ -184,10 +184,13 @@ impl<T: SliceTracee> Session<T> {
         let pid = self.tracee.pid();
         match self.tracee.get_regs() {
             Ok(regs) => eprintln!(
-                "graft-ptrace: SIGSEGV pid={pid} pc={:#x} sp={:#x} x0={:#x} x8={} last_syscall={} stops={} started={}",
+                "graft-ptrace: SIGSEGV pid={pid} pc={:#x} sp={:#x} lr={:#x} x0={:#x} x1={:#x} x2={:#x} x8={} last_syscall={} stops={} started={}",
                 regs.pc,
                 regs.sp,
+                regs.regs[30],
                 regs.regs[0],
+                regs.regs[1],
+                regs.regs[2],
                 regs.x8(),
                 self.last_syscall,
                 self.syscall_stops,

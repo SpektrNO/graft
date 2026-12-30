@@ -79,6 +79,7 @@ fn spec(rootfs: &Path, argv: Vec<String>) -> RuntimeSpec {
 
 fn run(rootfs: &Path, argv: Vec<String>) -> i32 {
     let _ = fs::remove_file(rootfs.join("graft-start.log"));
+    let _ = fs::remove_file(rootfs.join("graft-guest.log"));
     match PtraceBackend.exec(&spec(rootfs, argv)) {
         Ok(status) => {
             println!("loader-exec status={status}");
@@ -104,6 +105,10 @@ fn dump_guest_files(rootfs: &Path) {
     match fs::read_to_string(rootfs.join("result")) {
         Ok(text) => println!("guest result:\n{text}"),
         Err(_) => println!("guest result: missing"),
+    }
+    match fs::read_to_string(rootfs.join("graft-guest.log")) {
+        Ok(text) => println!("guest log:\n{text}"),
+        Err(_) => println!("guest log: missing (loader did not reach the guest)"),
     }
 }
 
