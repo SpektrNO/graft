@@ -182,10 +182,12 @@ unsafe fn load_and_jump(
     unsafe { sync_icache(mapped.bias, &image) };
     // `execve` replaces the address space. This start does not. The phone
     // ran the musl loader, then faulted inside the still-mapped host
-    // `linker64` after the guest RELRO `mprotect`. Drop that runtime, and
-    // the bionic libraries whose TLSDESC resolvers live in it, before the
-    // jump. The current stack and this mapper stay mapped until `jump`.
+    // `linker64` after the guest RELRO `mprotect`. Drop that linker before
+    // the jump. Leave bionic mapped: this child is still the dynamically
+    // linked graft binary, and the mapper calls bionic `memcmp`/`memset`
+    // until the jump. The current stack stays mapped until `jump`.
     unsafe { reset_caught_signals() };
+    unsafe { note(b"signals-reset\n") };
     unsafe { unmap_host_runtime() };
     unsafe { note(b"jumping\n") };
     unsafe { stop_for_tracer() };
@@ -278,12 +280,9 @@ fn host_runtime_line(line: &[u8]) -> bool {
     let Some(path) = map_path(line) else {
         return false;
     };
+    // Only the host linker. Unmapping `libc.so` here faults the mapper
+    // before the jump, including the static guest that previously exited 0.
     path_ends_with(path, b"/linker64")
-        || path_ends_with(path, b"/libc.so")
-        || path_ends_with(path, b"/libdl.so")
-        || path_ends_with(path, b"/libm.so")
-        || path_ends_with(path, b"/libdl_android.so")
-        || line_has(path, b"libtermux-exec")
 }
 
 fn map_path(line: &[u8]) -> Option<&[u8]> {
@@ -308,10 +307,6 @@ fn map_path(line: &[u8]) -> Option<&[u8]> {
 
 fn path_ends_with(path: &[u8], suffix: &[u8]) -> bool {
     path.len() >= suffix.len() && &path[path.len() - suffix.len()..] == suffix
-}
-
-fn line_has(line: &[u8], needle: &[u8]) -> bool {
-    line.windows(needle.len()).any(|part| part == needle)
 }
 
 fn map_range(line: &[u8]) -> Option<(u64, u64)> {
