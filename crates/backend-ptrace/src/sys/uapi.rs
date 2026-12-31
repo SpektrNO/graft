@@ -27,16 +27,19 @@ pub(crate) const PTRACE_O_TRACEFORK: u32 = 0x2;
 pub(crate) const PTRACE_O_TRACEVFORK: u32 = 0x4;
 pub(crate) const PTRACE_O_TRACECLONE: u32 = 0x8;
 pub(crate) const PTRACE_O_TRACEEXEC: u32 = 0x10;
+pub(crate) const PTRACE_O_TRACEEXIT: u32 = 0x20;
 pub(crate) const PTRACE_O_EXITKILL: u32 = 0x10_0000;
 pub(crate) const PTRACE_EVENT_FORK: i32 = 1;
 pub(crate) const PTRACE_EVENT_VFORK: i32 = 2;
 pub(crate) const PTRACE_EVENT_CLONE: i32 = 3;
 pub(crate) const PTRACE_EVENT_EXEC: i32 = 4;
+pub(crate) const PTRACE_EVENT_EXIT: i32 = 6;
 
 /// Options every traced TID receives after the first stop.
 pub(crate) const TRACE_OPTIONS: u32 = PTRACE_O_TRACESYSGOOD
     | PTRACE_O_EXITKILL
     | PTRACE_O_TRACEEXEC
+    | PTRACE_O_TRACEEXIT
     | PTRACE_O_TRACECLONE
     | PTRACE_O_TRACEFORK
     | PTRACE_O_TRACEVFORK;
