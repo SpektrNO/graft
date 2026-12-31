@@ -27,9 +27,9 @@ use crate::syscalls::{
     dirfd_arg, flags_reg, path_args, resolve_guest_at, AT_EMPTY_PATH, AT_FDCWD, EACCES, EBADF,
     EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, EPERM, ERANGE, NR_CAPGET, NR_CAPSET, NR_CHDIR,
     NR_CLOSE, NR_CLOSE_RANGE, NR_DUP, NR_DUP3, NR_EXECVE, NR_EXECVEAT, NR_FCHDIR, NR_FCHMODAT,
-    NR_FCHOWN, NR_FCHOWNAT, NR_FSTAT, NR_GETCWD, NR_GETDENTS64, NR_LINKAT, NR_MKDIRAT, NR_MKNODAT,
-    NR_NEWFSTATAT, NR_OPENAT, NR_OPENAT2, NR_READLINKAT, NR_RENAMEAT, NR_RENAMEAT2, NR_STATX,
-    NR_SYMLINKAT, NR_UNLINKAT, O_CLOEXEC,
+    NR_FCHOWN, NR_FCHOWNAT, NR_FSTAT, NR_FSTATFS, NR_GETCWD, NR_GETDENTS64, NR_LINKAT, NR_MKDIRAT,
+    NR_MKNODAT, NR_NEWFSTATAT, NR_OPENAT, NR_OPENAT2, NR_READLINKAT, NR_RENAMEAT, NR_RENAMEAT2,
+    NR_STATX, NR_SYMLINKAT, NR_UNLINKAT, O_CLOEXEC,
 };
 
 const O_CREAT: u64 = 0o100;
@@ -430,6 +430,9 @@ impl<T: SliceTracee> Session<T> {
         }
         if nr == NR_FCHOWN {
             return self.on_fchown_entry();
+        }
+        if nr == NR_FSTATFS {
+            return self.tracee.resume(0);
         }
         if nr == NR_READLINKAT {
             return self.on_readlinkat();
@@ -1656,12 +1659,6 @@ mod real {
             .collect();
         let paths = RuntimePath::new(spec.rootfs.clone(), binds, spec.cwd.clone())
             .map_err(|errno| format!("cwd: errno {errno}"))?;
-        if spec.fake_root {
-            if let Some(path) = &spec.meta_db {
-                SidecarIndex::load(path)
-                    .map_err(|err| format!("unreadable sidecar {}: {err}", path.display()))?;
-            }
-        }
         let filename = entrypoint_path(&spec.entrypoint_argv[0], &spec.cwd);
         let argv: Vec<Vec<u8>> = spec
             .entrypoint_argv
