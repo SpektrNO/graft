@@ -39,7 +39,7 @@ D8 A starts with enough slots for the live TIDs of that `mm`. When the mapping i
 
 With `PTRACE_O_TRACECLONE`, `TRACEFORK`, and `TRACEVFORK`, the kernel stops the new task and reports a ptrace event on the parent. Those two stops have no guaranteed order. If the tracer ignores an unknown TID, the child’s `SIGSTOP` is lost and the child stays stopped forever.
 
-The pending-stop map stores that stop under the child TID. When the clone, fork, or vfork event arrives, the tracer creates per-TID state, sets the same ptrace options on the new TID, and applies the remembered stop.
+The pending-stop map stores that stop under the child TID. When the clone, fork, or vfork event arrives, the tracer creates per-TID state and applies the remembered stop. `PTRACE_SETOPTIONS` waits until that new TID is stopped. Setting options at the clone event can fail with `ESRCH` if the child is still running.
 
 ### Why `waitpid` must use `-1` and `__WALL` once more than one TID exists
 

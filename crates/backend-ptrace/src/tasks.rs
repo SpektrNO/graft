@@ -63,6 +63,7 @@ pub(crate) struct TidRecord {
     pub slot: u32,
     pub slot_held: bool,
     pub awaiting_first_stop: bool,
+    pub options_applied: bool,
     pub clone_flags: CloneFlags,
 }
 
@@ -81,6 +82,22 @@ impl TaskTable {
 
     pub(crate) fn insert_leader(&mut self, tid: i32) {
         self.insert_tid(tid, tid, tid, true, CloneFlags::default());
+        if let Some(rec) = self.tids.get_mut(&tid) {
+            rec.options_applied = true;
+        }
+    }
+
+    pub(crate) fn needs_options(&self, tid: i32) -> bool {
+        self.tids
+            .get(&tid)
+            .map(|rec| !rec.options_applied)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn mark_options_applied(&mut self, tid: i32) {
+        if let Some(rec) = self.tids.get_mut(&tid) {
+            rec.options_applied = true;
+        }
     }
 
     pub(crate) fn contains(&self, tid: i32) -> bool {
@@ -220,6 +237,7 @@ impl TaskTable {
                 slot,
                 slot_held: false,
                 awaiting_first_stop: false,
+                options_applied: false,
                 clone_flags: flags,
             },
         );

@@ -211,38 +211,6 @@ fn stat_ppid(stat: &str) -> Option<i32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// Count threads of `pid` plus other processes whose parent is `pid`.
-#[cfg_attr(
-    not(all(
-        target_arch = "aarch64",
-        any(target_os = "linux", target_os = "android")
-    )),
-    allow(dead_code)
-)]
-pub(crate) fn descendant_count(pid: i32) -> usize {
-    let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))
-        .map(|entries| entries.count())
-        .unwrap_or(1);
-    let mut children = 0usize;
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(other) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else {
-                continue;
-            };
-            if other == pid {
-                continue;
-            }
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{other}/stat")) {
-                if stat_ppid(&stat) == Some(pid) {
-                    children += 1;
-                }
-            }
-        }
-    }
-    tasks + children
-}
-
 /// Send `SIGKILL` to `pid` and reap it, waiting at most [`REAP_LIMIT`].
 pub(crate) fn kill_and_reap(pid: i32) -> io::Result<()> {
     // SAFETY: plain signal delivery to a child this process owns.
