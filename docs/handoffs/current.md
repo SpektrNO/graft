@@ -1,9 +1,9 @@
 # Handoff: dirfd resolver, guest cwd, fd bookkeeping, and hard-link emulation
 
-**Status:** spec  
+**Status:** implementing  
 **Created:** 2026-12-31  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** in progress
 
 The parent issue currently points Spec at `README.md`. The `ptrace-vfs` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "dirfd + procfs resolver, `chdir` / `getcwd`, `dup3` / `close_range`, hard-link emulation". The implementable contract is this handoff, plus the design sources named below.
 
