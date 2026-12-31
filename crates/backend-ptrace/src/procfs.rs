@@ -12,6 +12,21 @@ pub(crate) fn fd_path(pid: i32, fd: i32) -> io::Result<PathBuf> {
     fs::read_link(format!("/proc/{pid}/fd/{fd}"))
 }
 
+/// Thread-group id of `tid`. Falls back to `tid` when `/proc` is unreadable.
+pub(crate) fn tgid(tid: i32) -> i32 {
+    let Ok(status) = fs::read_to_string(format!("/proc/{tid}/status")) else {
+        return tid;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Tgid:") {
+            if let Ok(value) = rest.trim().parse::<i32>() {
+                return value;
+            }
+        }
+    }
+    tid
+}
+
 /// What a `/proc/<tid>/fd/<n>` link names.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum FdLink {

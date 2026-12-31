@@ -8,7 +8,7 @@
     allow(dead_code)
 )]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -26,11 +26,12 @@ use crate::sys::uapi::{UserPtRegs, WaitStatus};
 use crate::syscalls::{
     dirfd_arg, flags_reg, path_args, resolve_guest_at, AT_EMPTY_PATH, AT_FDCWD, EACCES, EBADF,
     EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, EPERM, ERANGE, NR_CAPGET, NR_CAPSET, NR_CHDIR,
-    NR_CLOSE, NR_CLOSE_RANGE, NR_DUP, NR_DUP3, NR_EXECVE, NR_EXECVEAT, NR_FCHDIR, NR_FCHMODAT,
-    NR_FCHOWN, NR_FCHOWNAT, NR_FSTAT, NR_FSTATFS, NR_GETCWD, NR_GETDENTS64, NR_LINKAT, NR_MKDIRAT,
-    NR_MKNODAT, NR_NEWFSTATAT, NR_OPENAT, NR_OPENAT2, NR_READLINKAT, NR_RENAMEAT, NR_RENAMEAT2,
-    NR_STATX, NR_SYMLINKAT, NR_UNLINKAT, O_CLOEXEC,
+    NR_CLONE, NR_CLONE3, NR_CLOSE, NR_CLOSE_RANGE, NR_DUP, NR_DUP3, NR_EXECVE, NR_EXECVEAT,
+    NR_FCHDIR, NR_FCHMODAT, NR_FCHOWN, NR_FCHOWNAT, NR_FSTAT, NR_FSTATFS, NR_GETCWD, NR_GETDENTS64,
+    NR_LINKAT, NR_MKDIRAT, NR_MKNODAT, NR_NEWFSTATAT, NR_OPENAT, NR_OPENAT2, NR_READLINKAT,
+    NR_RENAMEAT, NR_RENAMEAT2, NR_STATX, NR_SYMLINKAT, NR_UNLINKAT, O_CLOEXEC,
 };
+use crate::tasks::{decode_clone3_flags, decode_clone_flags, is_restart, CloneFlags, TaskTable};
 
 const O_CREAT: u64 = 0o100;
 const RENAME_EXCHANGE: u64 = 2;
@@ -71,6 +72,11 @@ pub(crate) trait SliceTracee {
     #[allow(dead_code)]
     fn pid(&self) -> i32;
     fn wait(&mut self) -> Result<(WaitStatus, i32), String>;
+    fn wait_any(&mut self) -> Result<(i32, WaitStatus, i32), String> {
+        let (status, event) = self.wait()?;
+        Ok((self.pid(), status, event))
+    }
+    fn set_tid(&mut self, _tid: i32) {}
     fn get_regs(&mut self) -> Result<UserPtRegs, String>;
     fn set_regs(&mut self, regs: &UserPtRegs) -> Result<(), String>;
     fn get_syscallno(&mut self) -> Result<i32, String>;
@@ -81,9 +87,27 @@ pub(crate) trait SliceTracee {
     fn read_mem(&mut self, addr: u64, buf: &mut [u8]) -> Result<usize, String>;
     fn write_mem(&mut self, addr: u64, buf: &[u8]) -> Result<(), String>;
     fn resume(&mut self, signal: i32) -> Result<(), String>;
+    fn resume_tid(&mut self, _tid: i32, signal: i32) -> Result<(), String> {
+        self.resume(signal)
+    }
     fn task_count(&mut self) -> usize;
     fn kill_tree(&mut self);
     fn fd_link(&mut self, fd: i32) -> Result<Vec<u8>, i32>;
+    fn geteventmsg(&mut self) -> Result<u64, String> {
+        Ok(0)
+    }
+    fn follow_tid(&mut self, _tid: i32) -> Result<(), String> {
+        Ok(())
+    }
+    fn tgid_of(&self, tid: i32) -> i32 {
+        crate::procfs::tgid(tid)
+    }
+    fn take_forwarded(&mut self) -> u32 {
+        0
+    }
+    fn inject_leader(&mut self, _signal: i32) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub(crate) struct Session<T: SliceTracee> {
@@ -117,6 +141,14 @@ pub(crate) struct Session<T: SliceTracee> {
     sidecar: SidecarIndex,
     sidecar_path: Option<PathBuf>,
     pending_meta: Option<MetaOp>,
+    current_tid: i32,
+    leader: i32,
+    tasks: TaskTable,
+    queued: VecDeque<(i32, WaitStatus, i32)>,
+    tid_save: HashMap<i32, TidSave>,
+    proc_save: HashMap<i32, ProcSave>,
+    mm_save: HashMap<i32, MmSave>,
+    clone_flags: CloneFlags,
 }
 
 struct StatPatch {
@@ -160,8 +192,45 @@ enum MetaOp {
     },
 }
 
+struct TidSave {
+    expecting_exit: bool,
+    pending_chdir: Option<String>,
+    pending_cancel: Option<i64>,
+    cancel_awaiting_exit: bool,
+    inject_next_entry: bool,
+    pending_exe: Option<Vec<u8>>,
+    pending_execve: bool,
+    last_syscall: u64,
+    syscall_stops: u32,
+    pending_fchdir: Option<String>,
+    pending_open_flags: Option<u64>,
+    pending_stat: Option<StatPatch>,
+    pending_readlink: bool,
+    pending_linkat: Option<(PathBuf, PathBuf)>,
+    pending_rename: Option<(PathBuf, PathBuf)>,
+    pending_getdents: Option<PathBuf>,
+    pending_meta: Option<MetaOp>,
+    clone_flags: CloneFlags,
+}
+
+#[derive(Clone)]
+struct ProcSave {
+    paths: RuntimePath,
+    cloexec: HashSet<i32>,
+    directories: HashSet<i32>,
+    creds: VirtualCreds,
+    sidecar: SidecarIndex,
+    exe_guest: Vec<u8>,
+}
+
+struct MmSave {
+    scratch: Option<u64>,
+    scratch_len: u64,
+}
+
 impl<T: SliceTracee> Session<T> {
     pub(crate) fn new(tracee: T, paths: RuntimePath) -> Self {
+        let leader = tracee.pid();
         Self {
             tracee,
             paths,
@@ -193,6 +262,18 @@ impl<T: SliceTracee> Session<T> {
             sidecar: SidecarIndex::new(),
             sidecar_path: None,
             pending_meta: None,
+            current_tid: leader,
+            leader,
+            tasks: {
+                let mut tasks = TaskTable::new();
+                tasks.insert_leader(leader);
+                tasks
+            },
+            queued: VecDeque::new(),
+            tid_save: HashMap::new(),
+            proc_save: HashMap::new(),
+            mm_save: HashMap::new(),
+            clone_flags: CloneFlags::default(),
         }
     }
 
@@ -217,21 +298,246 @@ impl<T: SliceTracee> Session<T> {
 
     pub(crate) fn run(&mut self) -> Result<i32, String> {
         loop {
-            match self.tracee.wait()? {
-                (WaitStatus::Exited(code), _) => return Ok(code),
-                (WaitStatus::Killed(sig), _) => return Ok(128 + sig),
-                (WaitStatus::Stopped(sig), event) => self.on_stop(sig, event)?,
+            self.deliver_forwarded()?;
+            let (tid, status, event) = self.next_wait()?;
+            if !self.tasks.contains(tid) {
+                if matches!(status, WaitStatus::Exited(_) | WaitStatus::Killed(_)) {
+                    continue;
+                }
+                self.tasks.note_unknown_stop(tid, status, event);
+                continue;
+            }
+            self.focus(tid)?;
+            match status {
+                WaitStatus::Exited(code) => {
+                    if tid == self.leader || self.tracee.tgid_of(tid) == self.leader {
+                        if tid == self.leader {
+                            self.tracee.kill_tree();
+                            return Ok(code);
+                        }
+                    }
+                    self.drop_dead(tid);
+                }
+                WaitStatus::Killed(sig) => {
+                    if tid == self.leader {
+                        self.tracee.kill_tree();
+                        return Ok(128 + sig);
+                    }
+                    self.drop_dead(tid);
+                }
+                WaitStatus::Stopped(sig) => self.on_stop(sig, event)?,
             }
         }
     }
 
+    fn next_wait(&mut self) -> Result<(i32, WaitStatus, i32), String> {
+        if let Some(item) = self.queued.pop_front() {
+            return Ok(item);
+        }
+        self.tracee.wait_any()
+    }
+
+    fn deliver_forwarded(&mut self) -> Result<(), String> {
+        let mut pending = self.tracee.take_forwarded();
+        let mut signal = 1;
+        while pending != 0 {
+            if pending & 1 != 0 {
+                self.tracee.inject_leader(signal)?;
+            }
+            pending >>= 1;
+            signal += 1;
+        }
+        Ok(())
+    }
+
+    fn drop_dead(&mut self, tid: i32) {
+        let tgid = self.tasks.get(tid).map(|rec| rec.tgid).unwrap_or(tid);
+        let mm = self.tasks.get(tid).map(|rec| rec.mm).unwrap_or(tid);
+        self.tasks.drop_tid(tid);
+        self.tid_save.remove(&tid);
+        if self.tasks.tids_in_group(tgid).is_empty() {
+            self.proc_save.remove(&tgid);
+        }
+        if self.tasks.live_in_mm(mm) == 0 {
+            self.mm_save.remove(&mm);
+        }
+    }
+
+    fn focus(&mut self, tid: i32) -> Result<(), String> {
+        if self.current_tid == 0 {
+            self.current_tid = tid;
+            self.leader = tid;
+            if !self.tasks.contains(tid) {
+                self.tasks.insert_leader(tid);
+            }
+        }
+        if tid == self.current_tid {
+            self.tracee.set_tid(tid);
+            return Ok(());
+        }
+        self.save_current();
+        let tgid = self
+            .tasks
+            .get(tid)
+            .map(|rec| rec.tgid)
+            .unwrap_or_else(|| self.tracee.tgid_of(tid));
+        let mm = self.tasks.get(tid).map(|rec| rec.mm).unwrap_or(tgid);
+        let current_tgid = self
+            .tasks
+            .get(self.current_tid)
+            .map(|rec| rec.tgid)
+            .unwrap_or(self.current_tid);
+        let current_mm = self
+            .tasks
+            .get(self.current_tid)
+            .map(|rec| rec.mm)
+            .unwrap_or(current_tgid);
+        if tgid != current_tgid {
+            self.save_process(current_tgid);
+            self.load_process(tgid)?;
+        }
+        if mm != current_mm {
+            self.save_mm(current_mm);
+            self.load_mm(mm);
+        }
+        self.current_tid = tid;
+        self.tracee.set_tid(tid);
+        self.load_tid(tid);
+        Ok(())
+    }
+
+    fn save_current(&mut self) {
+        self.tid_save.insert(
+            self.current_tid,
+            TidSave {
+                expecting_exit: self.expecting_exit,
+                pending_chdir: self.pending_chdir.take(),
+                pending_cancel: self.pending_cancel.take(),
+                cancel_awaiting_exit: self.cancel_awaiting_exit,
+                inject_next_entry: self.inject_next_entry,
+                pending_exe: self.pending_exe.take(),
+                pending_execve: self.pending_execve,
+                last_syscall: self.last_syscall,
+                syscall_stops: self.syscall_stops,
+                pending_fchdir: self.pending_fchdir.take(),
+                pending_open_flags: self.pending_open_flags.take(),
+                pending_stat: self.pending_stat.take(),
+                pending_readlink: self.pending_readlink,
+                pending_linkat: self.pending_linkat.take(),
+                pending_rename: self.pending_rename.take(),
+                pending_getdents: self.pending_getdents.take(),
+                pending_meta: self.pending_meta.take(),
+                clone_flags: self.clone_flags,
+            },
+        );
+    }
+
+    fn load_tid(&mut self, tid: i32) {
+        if let Some(saved) = self.tid_save.remove(&tid) {
+            self.expecting_exit = saved.expecting_exit;
+            self.pending_chdir = saved.pending_chdir;
+            self.pending_cancel = saved.pending_cancel;
+            self.cancel_awaiting_exit = saved.cancel_awaiting_exit;
+            self.inject_next_entry = saved.inject_next_entry;
+            self.pending_exe = saved.pending_exe;
+            self.pending_execve = saved.pending_execve;
+            self.last_syscall = saved.last_syscall;
+            self.syscall_stops = saved.syscall_stops;
+            self.pending_fchdir = saved.pending_fchdir;
+            self.pending_open_flags = saved.pending_open_flags;
+            self.pending_stat = saved.pending_stat;
+            self.pending_readlink = saved.pending_readlink;
+            self.pending_linkat = saved.pending_linkat;
+            self.pending_rename = saved.pending_rename;
+            self.pending_getdents = saved.pending_getdents;
+            self.pending_meta = saved.pending_meta;
+            self.clone_flags = saved.clone_flags;
+        } else {
+            self.expecting_exit = false;
+            self.pending_chdir = None;
+            self.pending_cancel = None;
+            self.cancel_awaiting_exit = false;
+            self.inject_next_entry = self.scratch.is_none();
+            self.pending_exe = None;
+            self.pending_execve = false;
+            self.last_syscall = 0;
+            self.syscall_stops = 0;
+            self.pending_fchdir = None;
+            self.pending_open_flags = None;
+            self.pending_stat = None;
+            self.pending_readlink = false;
+            self.pending_linkat = None;
+            self.pending_rename = None;
+            self.pending_getdents = None;
+            self.pending_meta = None;
+            self.clone_flags = CloneFlags::default();
+        }
+    }
+
+    fn save_process(&mut self, tgid: i32) {
+        self.proc_save.insert(
+            tgid,
+            ProcSave {
+                paths: self.paths.clone(),
+                cloexec: self.cloexec.clone(),
+                directories: self.directories.clone(),
+                creds: self.creds.clone(),
+                sidecar: self.sidecar.clone(),
+                exe_guest: self.exe_guest.clone(),
+            },
+        );
+    }
+
+    fn load_process(&mut self, tgid: i32) -> Result<(), String> {
+        if let Some(saved) = self.proc_save.get(&tgid).cloned() {
+            self.paths = saved.paths;
+            self.cloexec = saved.cloexec;
+            self.directories = saved.directories;
+            self.creds = saved.creds;
+            self.sidecar = saved.sidecar;
+            self.exe_guest = saved.exe_guest;
+            Ok(())
+        } else {
+            Err(format!("lost process state for {tgid}"))
+        }
+    }
+
+    fn save_mm(&mut self, mm: i32) {
+        self.mm_save.insert(
+            mm,
+            MmSave {
+                scratch: self.scratch,
+                scratch_len: self.scratch_len,
+            },
+        );
+    }
+
+    fn load_mm(&mut self, mm: i32) {
+        if let Some(saved) = self.mm_save.get(&mm) {
+            self.scratch = saved.scratch;
+            self.scratch_len = saved.scratch_len;
+        } else {
+            self.scratch = None;
+            self.scratch_len = 0;
+        }
+    }
+
     fn on_stop(&mut self, sig: i32, event: i32) -> Result<(), String> {
-        use crate::sys::uapi::{PTRACE_EVENT_EXEC, SIGSTOP, SIGSYS, SYSCALL_STOP};
-        if self.guest_started && self.tracee.task_count() > 1 {
-            self.tracee.kill_tree();
-            return Err("unexpected extra process or thread".into());
+        use crate::sys::uapi::{
+            PTRACE_EVENT_CLONE, PTRACE_EVENT_EXEC, PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK, SIGSTOP,
+            SIGSYS, SYSCALL_STOP,
+        };
+        if event == PTRACE_EVENT_CLONE || event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK
+        {
+            return self.on_new_task(event);
         }
         if event == PTRACE_EVENT_EXEC {
+            let tgid = self
+                .tasks
+                .get(self.current_tid)
+                .map(|rec| rec.tgid)
+                .unwrap_or(self.current_tid);
+            self.tasks.on_exec(self.current_tid, tgid);
             self.scratch = None;
             self.scratch_len = 0;
             self.guest_started = true;
@@ -247,6 +553,7 @@ impl<T: SliceTracee> Session<T> {
             }
             return self.tracee.resume(0);
         }
+        self.tasks.mark_first_stop(self.current_tid);
         if sig == SIGSYS {
             return self.on_sigsys();
         }
@@ -287,6 +594,9 @@ impl<T: SliceTracee> Session<T> {
             if self.inject_next_entry {
                 self.inject_next_entry = false;
                 return self.inject_mmap();
+            }
+            if self.ensure_slots()? {
+                return Ok(());
             }
             self.on_entry()
         } else {
@@ -345,12 +655,65 @@ impl<T: SliceTracee> Session<T> {
         Ok(entry)
     }
 
+    fn on_new_task(&mut self, event: i32) -> Result<(), String> {
+        use crate::sys::uapi::{PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK};
+        let child = self.tracee.geteventmsg()? as i32;
+        if child <= 0 {
+            return Err("clone event reported no child tid".into());
+        }
+        let flags = if event == PTRACE_EVENT_FORK {
+            decode_clone_flags(0)
+        } else if event == PTRACE_EVENT_VFORK {
+            decode_clone_flags(crate::tasks::CLONE_VFORK)
+        } else if self.clone_flags.vm || self.clone_flags.thread || self.clone_flags.vfork {
+            self.clone_flags
+        } else {
+            decode_clone_flags(crate::tasks::CLONE_VM)
+        };
+        if !flags.thread {
+            self.proc_save.insert(
+                child,
+                ProcSave {
+                    paths: self.paths.clone(),
+                    cloexec: self.cloexec.clone(),
+                    directories: self.directories.clone(),
+                    creds: self.creds.clone(),
+                    sidecar: self.sidecar.clone(),
+                    exe_guest: self.exe_guest.clone(),
+                },
+            );
+        }
+        if !flags.vm {
+            self.mm_save.insert(
+                child,
+                MmSave {
+                    scratch: None,
+                    scratch_len: 0,
+                },
+            );
+        }
+        let pending = self.tasks.on_new_task(self.current_tid, child, flags);
+        self.tracee.follow_tid(child)?;
+        self.tracee.resume(0)?;
+        if let Some(stop) = pending {
+            self.queued.push_back((child, stop.status, stop.event));
+        }
+        Ok(())
+    }
+
     fn inject_mmap(&mut self) -> Result<(), String> {
-        self.inject_mmap_len(crate::scratch::MAP_LEN)
+        let slots = self
+            .tasks
+            .get(self.current_tid)
+            .map(|rec| self.tasks.live_in_mm(rec.mm) as u64)
+            .unwrap_or(1);
+        self.inject_mmap_len(crate::scratch::map_len_for_slots(slots).max(crate::scratch::MAP_LEN))
     }
 
     fn inject_mmap_len(&mut self, map_len: u64) -> Result<(), String> {
-        use crate::scratch::{slot_addr, MAP_PRIVATE_ANON, NR_MMAP, PROT_READ_WRITE};
+        use crate::scratch::{MAP_PRIVATE_ANON, NR_MMAP, PROT_READ_WRITE};
+        let old_scratch = self.scratch;
+        let old_len = self.scratch_len;
         use crate::sys::uapi::{SIGSYS, SYSCALL_STOP};
         let saved = self.tracee.get_regs()?;
         let saved_nr = self.tracee.get_syscallno()?;
@@ -365,28 +728,41 @@ impl<T: SliceTracee> Session<T> {
         regs.regs[8] = NR_MMAP as u64;
         self.tracee.set_syscallno(NR_MMAP)?;
         self.tracee.set_regs(&regs)?;
+        let inject_tid = self.current_tid;
         self.tracee.resume(0)?;
         loop {
-            match self.tracee.wait()? {
-                (WaitStatus::Stopped(sig), _) if sig == SYSCALL_STOP => {
+            match self.tracee.wait_any()? {
+                (tid, WaitStatus::Stopped(sig), event) if tid != inject_tid => {
+                    if self.tasks.contains(tid) {
+                        self.queued
+                            .push_back((tid, WaitStatus::Stopped(sig), event));
+                    } else if !matches!(
+                        WaitStatus::Stopped(sig),
+                        WaitStatus::Exited(_) | WaitStatus::Killed(_)
+                    ) {
+                        self.tasks
+                            .note_unknown_stop(tid, WaitStatus::Stopped(sig), event);
+                    }
+                }
+                (_, WaitStatus::Stopped(sig), _) if sig == SYSCALL_STOP => {
                     if self.is_entry()? {
                         self.tracee.resume(0)?;
                         continue;
                     }
                     break;
                 }
-                (WaitStatus::Stopped(sig), _) if sig == SIGSYS => {
+                (_, WaitStatus::Stopped(sig), _) if sig == SIGSYS => {
                     self.tracee.kill_tree();
                     return Err("scratch mmap raised SIGSYS".into());
                 }
-                (WaitStatus::Exited(code), _) => {
+                (_, WaitStatus::Exited(code), _) => {
                     return Err(format!("guest exited during mmap inject: {code}"));
                 }
-                (WaitStatus::Killed(sig), _) => {
+                (_, WaitStatus::Killed(sig), _) => {
                     return Err(format!("guest killed during mmap inject: {sig}"));
                 }
-                (WaitStatus::Stopped(sig), _) => {
-                    self.tracee.resume(sig)?;
+                (tid, WaitStatus::Stopped(sig), _) => {
+                    self.tracee.resume_tid(tid, sig)?;
                 }
             }
         }
@@ -400,8 +776,16 @@ impl<T: SliceTracee> Session<T> {
             self.tracee.kill_tree();
             return Err("scratch mmap changed sp".into());
         }
-        self.scratch = Some(slot_addr(mapped as u64));
+        self.scratch = Some(mapped as u64);
         self.scratch_len = map_len;
+        if let Some(old_base) = old_scratch {
+            if old_base != mapped as u64 && old_len > 0 {
+                let mut bytes = vec![0u8; old_len as usize];
+                if self.tracee.read_mem(old_base, &mut bytes).is_ok() {
+                    let _ = self.tracee.write_mem(mapped as u64, &bytes);
+                }
+            }
+        }
         let mut replay = saved;
         replay.pc = saved.pc.wrapping_sub(4);
         self.tracee.set_regs(&replay)?;
@@ -413,6 +797,32 @@ impl<T: SliceTracee> Session<T> {
     fn on_entry(&mut self) -> Result<(), String> {
         let regs = self.tracee.get_regs()?;
         let nr = regs.x8();
+        self.tasks.enter_syscall(
+            self.current_tid,
+            nr,
+            [
+                regs.regs[0],
+                regs.regs[1],
+                regs.regs[2],
+                regs.regs[3],
+                regs.regs[4],
+                regs.regs[5],
+            ],
+        );
+        if nr == NR_CLONE {
+            self.clone_flags = decode_clone_flags(regs.regs[0]);
+            self.tasks
+                .set_clone_flags(self.current_tid, self.clone_flags);
+        }
+        if nr == NR_CLONE3 {
+            match self.read_clone3_flags(untag(regs.regs[0])) {
+                Ok(flags) => {
+                    self.clone_flags = flags;
+                    self.tasks.set_clone_flags(self.current_tid, flags);
+                }
+                Err(errno) => return self.cancel(-errno),
+            }
+        }
         if nr == NR_OPENAT2 || nr == NR_EXECVEAT {
             return self.cancel(-crate::syscalls::ENOSYS);
         }
@@ -477,12 +887,12 @@ impl<T: SliceTracee> Session<T> {
                 host.push(0);
                 let argv_bytes = packed_argv_len(&prepared.argv);
                 let need = align8(host.len() as u64) + argv_bytes as u64;
-                if self.scratch.is_none() || need > self.scratch_len {
+                if self.scratch.is_none() || need > crate::scratch::SLOT_SIZE {
                     // Inject mmap and replay this execve entry once the slot fits.
                     return self.grow_scratch(need.max(crate::scratch::MAP_LEN));
                 }
                 let slot = self
-                    .scratch
+                    .scratch_slot()
                     .ok_or_else(|| "scratch mapping is missing".to_string())?;
                 let argv_at = slot + align8(host.len() as u64);
                 let packed = pack_argv(&prepared.argv, argv_at)?;
@@ -504,7 +914,7 @@ impl<T: SliceTracee> Session<T> {
             Ok(path) => path,
             Err(errno) => return self.cancel(-errno),
         };
-        if is_exe_name(&path, self.tracee.pid()) {
+        if is_exe_name(&path, self.current_tid, self.process_tgid()) {
             let buf = untag(regs.regs[2]);
             let bufsiz = regs.regs[3] as i64;
             if buf == 0 {
@@ -603,7 +1013,7 @@ impl<T: SliceTracee> Session<T> {
         args: &[crate::syscalls::PathArg],
     ) -> Result<(), String> {
         let mut regs = self.tracee.get_regs()?;
-        let slot = match self.scratch {
+        let slot = match self.scratch_slot() {
             Some(slot) => slot,
             None => return Err("scratch mapping is missing".into()),
         };
@@ -1070,8 +1480,55 @@ impl<T: SliceTracee> Session<T> {
     }
 
     fn grow_scratch(&mut self, need: u64) -> Result<(), String> {
-        let map_len = align_map(need);
+        let slots = self
+            .tasks
+            .get(self.current_tid)
+            .map(|rec| self.tasks.live_in_mm(rec.mm) as u64)
+            .unwrap_or(1);
+        let map_len = align_map(need).max(crate::scratch::map_len_for_slots(slots));
         self.inject_mmap_len(map_len)
+    }
+
+    fn process_tgid(&self) -> i32 {
+        self.tasks
+            .get(self.current_tid)
+            .map(|rec| rec.tgid)
+            .unwrap_or(self.current_tid)
+    }
+
+    fn scratch_slot(&self) -> Option<u64> {
+        let base = self.scratch?;
+        let index = self.tasks.slot_of(self.current_tid).unwrap_or(0);
+        Some(crate::scratch::slot_addr(base, index))
+    }
+
+    fn ensure_slots(&mut self) -> Result<bool, String> {
+        let Some(_) = self.scratch else {
+            return Ok(false);
+        };
+        let slots = self
+            .tasks
+            .get(self.current_tid)
+            .map(|rec| self.tasks.live_in_mm(rec.mm) as u64)
+            .unwrap_or(1);
+        let need = crate::scratch::map_len_for_slots(slots);
+        if need <= self.scratch_len {
+            return Ok(false);
+        }
+        self.inject_mmap_len(need)?;
+        Ok(true)
+    }
+
+    fn read_clone3_flags(&mut self, addr: u64) -> Result<CloneFlags, i64> {
+        if addr == 0 {
+            return Err(EFAULT);
+        }
+        let mut buf = [0u8; 8];
+        let n = self.tracee.read_mem(addr, &mut buf).map_err(|_| EFAULT)?;
+        if n < 8 {
+            return Err(EFAULT);
+        }
+        decode_clone3_flags(&buf).ok_or(EFAULT)
     }
 
     fn peek_first(&mut self, addr: u64) -> Peek {
@@ -1106,6 +1563,12 @@ impl<T: SliceTracee> Session<T> {
     }
 
     fn on_exit(&mut self) -> Result<(), String> {
+        if let Ok(regs) = self.tracee.get_regs() {
+            if is_restart(regs.x0()) {
+                self.tasks.leave_syscall(self.current_tid);
+                return self.tracee.resume(0);
+            }
+        }
         if self.cancel_awaiting_exit {
             self.cancel_awaiting_exit = false;
             if let Some(result) = self.pending_cancel {
@@ -1227,6 +1690,7 @@ impl<T: SliceTracee> Session<T> {
             self.pending_execve = false;
             self.pending_exe = None;
         }
+        self.tasks.leave_syscall(self.current_tid);
         self.tracee.resume(0)
     }
 
@@ -1602,13 +2066,18 @@ fn linux_minor(dev: u64) -> u32 {
     ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32
 }
 
-fn is_exe_name(path: &[u8], pid: i32) -> bool {
+fn is_exe_name(path: &[u8], tid: i32, tgid: i32) -> bool {
     if path == b"/proc/self/exe" || path == b"/proc/thread-self/exe" {
         return true;
     }
-    let pid_exe = format!("/proc/{pid}/exe");
-    let task_exe = format!("/proc/{pid}/task/{pid}/exe");
-    path == pid_exe.as_bytes() || path == task_exe.as_bytes()
+    let pid_exe = format!("/proc/{tgid}/exe");
+    let tid_exe = format!("/proc/{tid}/exe");
+    let task_exe = format!("/proc/{tgid}/task/{tid}/exe");
+    let leader_task = format!("/proc/{tgid}/task/{tgid}/exe");
+    path == pid_exe.as_bytes()
+        || path == tid_exe.as_bytes()
+        || path == task_exe.as_bytes()
+        || path == leader_task.as_bytes()
 }
 
 #[cfg(all(
@@ -1626,9 +2095,7 @@ mod real {
     use crate::mem;
     use crate::sys::aarch64::{get_regs, get_syscallno, set_regs, set_syscallno, syscall_info};
     use crate::sys::siginfo;
-    use crate::sys::uapi::{
-        WaitStatus, PTRACE_O_EXITKILL, PTRACE_O_TRACEEXEC, PTRACE_O_TRACESYSGOOD, SIGSTOP,
-    };
+    use crate::sys::uapi::{WaitStatus, SIGSTOP, TRACE_OPTIONS};
     use crate::sys::{self, GuestChild, GuestImage};
 
     pub(super) fn exec(spec: &RuntimeSpec) -> Result<i32, String> {
@@ -1706,12 +2173,18 @@ mod real {
             }
             (other, _) => return Err(format!("unexpected first wait: {other:?}")),
         }
-        sys::set_options(
-            child.pid(),
-            PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL | PTRACE_O_TRACEEXEC,
-        )
-        .map_err(|err| format!("setoptions: {err}"))?;
-        let mut session = Session::new(Live { child }, paths);
+        sys::set_options(child.pid(), TRACE_OPTIONS).map_err(|err| format!("setoptions: {err}"))?;
+        let _signals = sys::forward::SignalGuard::install()
+            .map_err(|err| format!("signal handlers: {err}"))?;
+        let leader = child.pid();
+        let mut session = Session::new(
+            Live {
+                child,
+                current: leader,
+                leader,
+            },
+            paths,
+        );
         session.configure_identity(spec)?;
         session.set_exe_guest(prepared.guest_elf.into_bytes());
         session.tracee.resume(0)?;
@@ -1728,48 +2201,62 @@ mod real {
 
     struct Live {
         child: GuestChild,
+        current: i32,
+        leader: i32,
     }
 
     impl SliceTracee for Live {
         fn pid(&self) -> i32 {
-            self.child.pid()
+            self.current
         }
         fn wait(&mut self) -> Result<(WaitStatus, i32), String> {
-            self.child.wait().map_err(|err| format!("wait: {err}"))
+            self.wait_any().map(|(_, status, event)| (status, event))
+        }
+        fn wait_any(&mut self) -> Result<(i32, WaitStatus, i32), String> {
+            self.child
+                .wait_any()
+                .map(|(tid, status, event)| {
+                    self.current = tid;
+                    (tid, status, event)
+                })
+                .map_err(|err| format!("wait: {err}"))
+        }
+        fn set_tid(&mut self, tid: i32) {
+            self.current = tid;
         }
         fn get_regs(&mut self) -> Result<crate::sys::uapi::UserPtRegs, String> {
-            get_regs(self.child.pid())
+            get_regs(self.current)
                 .map(|(regs, _)| regs)
                 .map_err(|err| format!("getregs: {err}"))
         }
         fn set_regs(&mut self, regs: &crate::sys::uapi::UserPtRegs) -> Result<(), String> {
-            set_regs(self.child.pid(), regs).map_err(|err| format!("setregs: {err}"))
+            set_regs(self.current, regs).map_err(|err| format!("setregs: {err}"))
         }
         fn get_syscallno(&mut self) -> Result<i32, String> {
-            get_syscallno(self.child.pid())
+            get_syscallno(self.current)
                 .map(|(nr, _)| nr)
                 .map_err(|err| format!("syscallno: {err}"))
         }
         fn set_syscallno(&mut self, nr: i32) -> Result<(), String> {
-            set_syscallno(self.child.pid(), nr).map_err(|err| format!("set syscallno: {err}"))
+            set_syscallno(self.current, nr).map_err(|err| format!("set syscallno: {err}"))
         }
         fn syscall_info_op(&mut self) -> Option<u8> {
-            syscall_info(self.child.pid()).ok().map(|info| info.op)
+            syscall_info(self.current).ok().map(|info| info.op)
         }
         fn sigsys(&mut self) -> Result<(i32, i32), String> {
-            siginfo(self.child.pid())
+            siginfo(self.current)
                 .map(|info| (info.code, info.syscall))
                 .map_err(|err| format!("siginfo: {err}"))
         }
         fn fault_info(&mut self) -> Result<(i32, u64), String> {
-            siginfo(self.child.pid())
+            siginfo(self.current)
                 .map(|info| (info.code, info.call_addr))
                 .map_err(|err| format!("siginfo: {err}"))
         }
         fn read_mem(&mut self, addr: u64, buf: &mut [u8]) -> Result<usize, String> {
             let pid = self
                 .child
-                .remote()
+                .remote_tid(self.current)
                 .map_err(|err| format!("remote: {err}"))?;
             match mem::read(mem::Path::ProcessVm, pid, addr, buf) {
                 Ok(n) => Ok(n),
@@ -1780,7 +2267,7 @@ mod real {
         fn write_mem(&mut self, addr: u64, buf: &[u8]) -> Result<(), String> {
             let pid = self
                 .child
-                .remote()
+                .remote_tid(self.current)
                 .map_err(|err| format!("remote: {err}"))?;
             let wrote = match mem::write(mem::Path::ProcessVm, pid, addr, buf) {
                 Ok(n) => n,
@@ -1793,17 +2280,20 @@ mod real {
             Ok(())
         }
         fn resume(&mut self, signal: i32) -> Result<(), String> {
-            sys::resume_syscall(self.child.pid(), signal).map_err(|err| format!("resume: {err}"))
+            sys::resume_syscall(self.current, signal).map_err(|err| format!("resume: {err}"))
+        }
+        fn resume_tid(&mut self, tid: i32, signal: i32) -> Result<(), String> {
+            sys::resume_syscall(tid, signal).map_err(|err| format!("resume: {err}"))
         }
         fn task_count(&mut self) -> usize {
-            sys::descendant_count(self.child.pid())
+            sys::descendant_count(self.leader)
         }
         fn kill_tree(&mut self) {
-            sys::kill_tree(self.child.pid());
+            sys::kill_tree(self.leader);
             self.child.kill();
         }
         fn fd_link(&mut self, fd: i32) -> Result<Vec<u8>, i32> {
-            crate::procfs::fd_path(self.child.pid(), fd)
+            crate::procfs::fd_path(self.current, fd)
                 .map(|path| path.as_os_str().as_bytes().to_vec())
                 .map_err(|err| {
                     if err.kind() == std::io::ErrorKind::NotFound {
@@ -1812,6 +2302,21 @@ mod real {
                         5
                     }
                 })
+        }
+        fn geteventmsg(&mut self) -> Result<u64, String> {
+            sys::geteventmsg(self.current).map_err(|err| format!("geteventmsg: {err}"))
+        }
+        fn follow_tid(&mut self, tid: i32) -> Result<(), String> {
+            sys::set_options(tid, TRACE_OPTIONS).map_err(|err| format!("setoptions: {err}"))
+        }
+        fn tgid_of(&self, tid: i32) -> i32 {
+            crate::procfs::tgid(tid)
+        }
+        fn take_forwarded(&mut self) -> u32 {
+            sys::forward::take_pending()
+        }
+        fn inject_leader(&mut self, signal: i32) -> Result<(), String> {
+            sys::forward::inject(self.leader, signal).map_err(|err| format!("inject: {err}"))
         }
     }
 }
@@ -1843,6 +2348,8 @@ mod tests {
         sigsys: (i32, i32),
         log: Vec<String>,
         fds: HashMap<i32, Vec<u8>>,
+        current: i32,
+        eventmsg: u64,
     }
 
     impl Script {
@@ -1862,6 +2369,8 @@ mod tests {
                 sigsys: (1, -1),
                 log: Vec::new(),
                 fds: HashMap::new(),
+                current: 1,
+                eventmsg: 0,
             }
         }
 
@@ -1877,7 +2386,13 @@ mod tests {
 
     impl SliceTracee for Script {
         fn pid(&self) -> i32 {
-            1
+            self.current
+        }
+        fn set_tid(&mut self, tid: i32) {
+            self.current = tid;
+        }
+        fn geteventmsg(&mut self) -> Result<u64, String> {
+            Ok(self.eventmsg)
         }
         fn wait(&mut self) -> Result<(WaitStatus, i32), String> {
             if self.syscallno == 222 {
@@ -2100,13 +2615,98 @@ mod tests {
     }
 
     #[test]
-    fn extra_task_kills_the_tree() {
+    fn extra_task_is_followed_instead_of_killing_the_tree() {
         let (_root, paths) = rootfs();
         let mut session = started(paths);
         session.tracee.tasks = 2;
-        let err = session.on_stop(SYSCALL_STOP, 0).unwrap_err();
-        assert!(err.contains("extra"));
-        assert!(session.tracee.killed);
+        session.tracee.info = Some(SYSCALL_INFO_ENTRY);
+        session.tracee.regs.regs[8] = 64;
+        session.on_stop(SYSCALL_STOP, 0).unwrap();
+        assert!(!session.tracee.killed);
+    }
+
+    #[test]
+    fn pending_child_stop_is_held_until_the_clone_event() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session
+            .tasks
+            .note_unknown_stop(2, WaitStatus::Stopped(SIGSTOP), 0);
+        session.tracee.eventmsg = 2;
+        session.clone_flags =
+            decode_clone_flags(crate::tasks::CLONE_VM | crate::tasks::CLONE_THREAD);
+        session
+            .on_stop(5, crate::sys::uapi::PTRACE_EVENT_CLONE)
+            .unwrap();
+        assert!(session.tasks.contains(2));
+        assert_eq!(
+            session.queued.front().copied(),
+            Some((2, WaitStatus::Stopped(SIGSTOP), 0))
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clone_event_without_pending_stop_records_the_new_tid() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.eventmsg = 3;
+        session.clone_flags =
+            decode_clone_flags(crate::tasks::CLONE_VM | crate::tasks::CLONE_THREAD);
+        session
+            .on_stop(5, crate::sys::uapi::PTRACE_EVENT_CLONE)
+            .unwrap();
+        assert!(session.tasks.contains(3));
+        assert!(session.tasks.get(3).unwrap().awaiting_first_stop);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn worker_openat_uses_its_own_scratch_slot() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.scratch_len = crate::scratch::map_len_for_slots(2);
+        session.clone_flags =
+            decode_clone_flags(crate::tasks::CLONE_VM | crate::tasks::CLONE_THREAD);
+        session.tracee.eventmsg = 2;
+        session
+            .on_stop(5, crate::sys::uapi::PTRACE_EVENT_CLONE)
+            .unwrap();
+        session.focus(2).unwrap();
+        session.tracee.regs.regs[0] = AT_FDCWD as u64;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[8] = NR_OPENAT;
+        session
+            .tracee
+            .write_mem(0x3000, b"/etc/hostname\0")
+            .unwrap();
+        session.on_entry().unwrap();
+        let slot = session.scratch_slot().unwrap();
+        assert_eq!(slot, 0x5000 + crate::scratch::SLOT_SIZE);
+        assert_eq!(session.tracee.regs.regs[1], slot);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn restart_exit_leaves_registers_unchanged() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.regs.set_x0(-512);
+        session.tracee.info = Some(SYSCALL_INFO_EXIT);
+        session.on_exit().unwrap();
+        assert_eq!(session.tracee.regs.x0(), -512);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clone3_flags_fault_is_efault() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.regs.regs[0] = 0;
+        session.tracee.regs.regs[8] = NR_CLONE3;
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.regs.x0(), -EFAULT);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2213,8 +2813,13 @@ mod tests {
     fn allowed_clone3_is_not_cancelled_at_entry() {
         let (root, paths) = rootfs();
         let mut session = started(paths);
+        session.tracee.regs.regs[0] = 0x3000;
         session.tracee.regs.regs[8] = 435;
         session.tracee.syscallno = 435;
+        session
+            .tracee
+            .write_mem(0x3000, &0u64.to_le_bytes())
+            .unwrap();
         session.tracee.info = Some(SYSCALL_INFO_ENTRY);
         session.on_entry().unwrap();
         assert_eq!(session.tracee.syscallno, 435);

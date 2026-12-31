@@ -1,9 +1,9 @@
 # Handoff: Threads, clone races, execve from a non-leader thread, and signals
 
-**Status:** spec  
+**Status:** implementing  
 **Created:** 2026-12-31  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** in progress
 
 The parent issue currently points Spec at `README.md`. The `ptrace-threads` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Threads, clone races, `execve` from a non-leader thread, signals". The implementable contract is this handoff, plus the design sources named below.
 

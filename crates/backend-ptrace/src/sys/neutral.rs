@@ -56,6 +56,14 @@ pub(crate) fn resume_syscall(pid: i32, signal: i32) -> io::Result<()> {
     unsafe { ptrace(PTRACE_SYSCALL, pid, 0, signal as usize) }.map(drop)
 }
 
+/// New TID reported by `PTRACE_EVENT_CLONE`, `FORK`, or `VFORK`.
+pub(crate) fn geteventmsg(pid: i32) -> io::Result<u64> {
+    let mut msg = 0u64;
+    // SAFETY: PTRACE_GETEVENTMSG writes one unsigned long through `data`.
+    unsafe { ptrace(PTRACE_GETEVENTMSG, pid, 0, ptr::addr_of_mut!(msg) as usize)? };
+    Ok(msg)
+}
+
 pub(crate) fn siginfo(pid: i32) -> io::Result<SigInfo> {
     let mut raw = RawSiginfo([0; 128]);
     // SAFETY: `raw` is a writable, aligned 128-byte siginfo_t buffer.
@@ -204,6 +212,13 @@ fn stat_ppid(stat: &str) -> Option<i32> {
 }
 
 /// Count threads of `pid` plus other processes whose parent is `pid`.
+#[cfg_attr(
+    not(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn descendant_count(pid: i32) -> usize {
     let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))
         .map(|entries| entries.count())

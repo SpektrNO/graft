@@ -16,15 +16,30 @@ pub(crate) const PTRACE_PEEKDATA: u32 = 2;
 pub(crate) const PTRACE_POKEDATA: u32 = 5;
 pub(crate) const PTRACE_SYSCALL: u32 = 24;
 pub(crate) const PTRACE_SETOPTIONS: u32 = 0x4200;
+pub(crate) const PTRACE_GETEVENTMSG: u32 = 0x4201;
 pub(crate) const PTRACE_GETSIGINFO: u32 = 0x4202;
 pub(crate) const PTRACE_GETREGSET: u32 = 0x4204;
 pub(crate) const PTRACE_SETREGSET: u32 = 0x4205;
 pub(crate) const PTRACE_GET_SYSCALL_INFO: u32 = 0x420e;
 
 pub(crate) const PTRACE_O_TRACESYSGOOD: u32 = 1;
+pub(crate) const PTRACE_O_TRACEFORK: u32 = 0x2;
+pub(crate) const PTRACE_O_TRACEVFORK: u32 = 0x4;
+pub(crate) const PTRACE_O_TRACECLONE: u32 = 0x8;
 pub(crate) const PTRACE_O_TRACEEXEC: u32 = 0x10;
 pub(crate) const PTRACE_O_EXITKILL: u32 = 0x10_0000;
+pub(crate) const PTRACE_EVENT_FORK: i32 = 1;
+pub(crate) const PTRACE_EVENT_VFORK: i32 = 2;
+pub(crate) const PTRACE_EVENT_CLONE: i32 = 3;
 pub(crate) const PTRACE_EVENT_EXEC: i32 = 4;
+
+/// Options every traced TID receives after the first stop.
+pub(crate) const TRACE_OPTIONS: u32 = PTRACE_O_TRACESYSGOOD
+    | PTRACE_O_EXITKILL
+    | PTRACE_O_TRACEEXEC
+    | PTRACE_O_TRACECLONE
+    | PTRACE_O_TRACEFORK
+    | PTRACE_O_TRACEVFORK;
 
 pub(crate) const NT_PRSTATUS: u32 = 1;
 pub(crate) const NT_ARM_SYSTEM_CALL: u32 = 0x404;

@@ -38,11 +38,13 @@ pub(crate) const NR_READLINKAT: u64 = 78;
 pub(crate) const NR_NEWFSTATAT: u64 = 79;
 pub(crate) const NR_FSTAT: u64 = 80;
 pub(crate) const NR_UTIMENSAT: u64 = 88;
+pub(crate) const NR_CLONE: u64 = 220;
 pub(crate) const NR_EXECVE: u64 = 221;
 pub(crate) const NR_RENAMEAT2: u64 = 276;
 pub(crate) const NR_EXECVEAT: u64 = 281;
 pub(crate) const NR_STATX: u64 = 291;
 pub(crate) const NR_CLOSE_RANGE: u64 = 436;
+pub(crate) const NR_CLONE3: u64 = 435;
 pub(crate) const NR_OPENAT2: u64 = 437;
 pub(crate) const AT_FDCWD: i64 = -100;
 

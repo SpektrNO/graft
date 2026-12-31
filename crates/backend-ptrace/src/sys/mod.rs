@@ -24,6 +24,12 @@ pub(crate) mod child;
 ))]
 pub(crate) mod load;
 
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "android")
+))]
+pub(crate) mod forward;
+
 #[cfg(any(
     all(
         target_arch = "aarch64",
