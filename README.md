@@ -112,6 +112,7 @@ cargo test -p graft --test device_loader_exec -- --ignored --nocapture
 cargo test -p graft --test device_vfs -- --ignored --nocapture
 cargo test -p graft --test device_fake_root -- --ignored --nocapture
 cargo test -p graft --test device_threads -- --ignored --nocapture
+cargo test -p graft --test device_unix_sockets -- --ignored --nocapture
 ```
 
 `graft selftest --probe` reports whether an aarch64 device supports the tracing the native backend needs. Bare `graft selftest` is not available yet.

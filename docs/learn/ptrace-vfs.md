@@ -63,7 +63,7 @@ Ordinary `readlinkat` paths are rewritten. A result that is a host path under th
 
 ### Why SCM_RIGHTS is a later reason procfs stays authoritative
 
-A Unix socket can pass an fd with `SCM_RIGHTS`. The receiver never called `open`, so a table updated only on `open` would miss the new fd. This slice does not implement `SCM_RIGHTS`; that stays with `ptrace-unix-sockets`. Procfs remains the source of truth so that later feature can reuse the same dirfd lookup. If a procfs read fails, D3 A falls back to the side table of directory-ness. If neither names a directory, the relative open returns `ENOENT` rather than guessing.
+A Unix socket can pass an fd with `SCM_RIGHTS`. The receiver never called `open`, so a table updated only on `open` would miss the new fd. Procfs remains the source of truth. After `ptrace-unix-sockets`, a received directory fd reverse-maps from `/proc/<tid>/fd` and a relative `openat` succeeds. If a procfs read fails, D3 A falls back to the side table of directory-ness. A received fd never entered that table through `open`, so the relative open returns `ENOENT` rather than guessing.
 
 ## Examples you can run on a Linux host
 

@@ -19,7 +19,7 @@ The plan’s source of truth for “which host path does this fd name?” is pro
 | --- | --- |
 | Crate | `backend-ptrace`, module `procfs`; path policy still in `oci-core` `vfs_policy` |
 | Plan | Decision 4, Virtual `fd_table`; Section 5.2 |
-| Status | The tracer reverse-maps `/proc/<tid>/fd`, returns guest `getcwd`, and keeps directory fds coherent across `dup3` and `close_range`. `readlinkat` of `/proc/self/exe` still returns the remembered guest ELF path. |
+| Status | The tracer reverse-maps `/proc/<tid>/fd`, returns guest `getcwd`, and keeps directory fds coherent across `dup3` and `close_range`. After `SCM_RIGHTS`, a received directory fd still reverse-maps from procfs. `readlinkat` of `/proc/self/exe` still returns the remembered guest ELF path. |
 | Device | Reading a child’s `/proc` is part of the phone probe. The same procfs files exist on a normal Linux host for processes you own. |
 
 ## Concepts

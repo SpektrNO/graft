@@ -39,7 +39,7 @@ If `si_syscall == -1` arrives with no pending cancel, this slice treats it as un
 
 ### ENOSYS versus EPERM
 
-`-ENOSYS` means "this call is not available; libc may fall back." `rseq`, `set_robust_list`, `accept`, `clone3`, and `faccessat2` use that result when they trap.
+`-ENOSYS` means "this call is not available; libc may fall back." `rseq`, `set_robust_list`, `clone3`, and `faccessat2` use that result when they trap. `accept` is rewritten to `accept4` at entry; see [ptrace-unix-sockets](ptrace-unix-sockets.md).
 
 `-EPERM` means "refused." Trapped `mount`, `chroot`, and credential setters such as `setuid` use that result. Fake root later returns 0 from those setters and updates virtual ids. This slice does not.
 
@@ -51,7 +51,7 @@ The allowlist changes by Android release. This phone's probe is one record. Repa
 
 ### Later features
 
-Returning `-ENOSYS` from `accept` lets a static guest survive. A glibc server still needs `accept` re-issued as `accept4`. Returning `-EPERM` from `setuid` lets the guest survive. Fake root later returns 0. Neither change belongs in this slice.
+Returning `-ENOSYS` from `accept` let a static guest survive this slice. `ptrace-unix-sockets` later rewrites `accept` to `accept4` at entry. Returning `-EPERM` from `setuid` lets the guest survive. Fake root later returns 0.
 
 ## Examples you can run on a Linux host
 
@@ -134,7 +134,7 @@ This phone allowed `openat2`. Why does the path slice still cancel it?
 
 Which errno should a trapped `accept` return, and which should a trapped `setuid` return? Why are those not the later virtual results?
 
-**Check.** `accept` returns `-ENOSYS`. With `fake_root` false, `setuid` returns `-EPERM`. With `fake_root` true, a trapped `setuid` updates virtual creds and returns 0. `accept4` re-issue stays a later feature.
+**Check.** This slice returned `-ENOSYS` for a trapped `accept`. `ptrace-unix-sockets` later rewrites `accept` to `accept4` at entry. With `fake_root` false, `setuid` returns `-EPERM`. With `fake_root` true, a trapped `setuid` updates virtual creds and returns 0.
 
 ### 6. Device run
 
