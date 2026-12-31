@@ -19,7 +19,7 @@ Decisions that need the user are listed under **Open decisions**. Recommended op
 |-------|-------|
 | Feature id | `ptrace-unix-sockets` |
 | Parent issue | #104 — https://github.com/SpektrNO/graft/issues/104 |
-| Open tasks | `oci` (#106), `runtime` (#107), `backend` (#108), `cli` (#109), `verify` (#110), `docs` (#111). Spec #105 is the current task. |
+| Open tasks | `oci` (#106), `runtime` (#107), `backend` (#108), `cli` (#109), `verify` (#110), `docs` (#111). Spec #105 is done. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
