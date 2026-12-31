@@ -36,4 +36,6 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-
 - The phone run of `device_threads` is manual.
 - Host tests cover the pending-stop map, slot assignment, clone flag decode, and restart codes. Real multi-TID `exec` runs on aarch64.
 - `PTRACE_SETOPTIONS` is applied on a new TID's first stop. The clone event can arrive while that TID is still running, and `setoptions` then fails with `ESRCH`.
+- Process state stays keyed by the remembered thread-group id after a worker exits. Looking up a reaped TID as if it were a TGID loses the leader's state.
+- A `clone` event uses the flags recorded at syscall entry. `clone(SIGCHLD)` is a new process, not a `CLONE_VM` thread.
 - Graft remains a compatibility shim.

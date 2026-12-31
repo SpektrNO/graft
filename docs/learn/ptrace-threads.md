@@ -51,7 +51,7 @@ The pending-stop map stores that stop under the child TID. When the clone, fork,
 
 Any live TID may call `execve`. On success the other threads in the group disappear, the address space is replaced, and the surviving thread becomes the leader. The tracer drops sibling TID state, drops the old mapping, remembers the new guest path, and answers `/proc/self/exe` with that path. A failed `execve` raises no `PTRACE_EVENT_EXEC` and leaves every thread in place.
 
-Threads in one group share guest cwd, virtual creds, sidecar, the `O_CLOEXEC` side table, and the remembered exe path (D3 A). A forked child copies that state and then owns its own copies. The sidecar file stays one `meta_db`.
+Threads in one group share guest cwd, virtual creds, sidecar, the `O_CLOEXEC` side table, and the remembered exe path (D3 A). A forked child copies that state and then owns its own copies. The sidecar file stays one `meta_db`. After a worker exits, the tracer still keys that shared state by the thread-group id. Treating the reaped worker TID as a new process loses the leader's state. The device guest forks with `clone(SIGCHLD)`, which is a new process, not a thread.
 
 ### Why the guest child called `setsid`, and why the tracer must forward `SIGINT` / `SIGTERM`
 
