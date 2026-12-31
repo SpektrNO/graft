@@ -567,9 +567,22 @@ impl<T: SliceTracee> Session<T> {
                         self.pending_open_flags = Some(flags);
                     }
                     if nr == NR_NEWFSTATAT || nr == NR_STATX {
-                        if let Some(backing) = hardlink::backing_of(&host).or_else(|| {
-                            hardlink::backing_of(&resolved_name_host(&self.paths, &guest))
-                        }) {
+                        // FollowLast walks through the emulated symlink to the
+                        // backing file. The guest name is the symlink, so look
+                        // that name up without following it.
+                        let named = resolve_guest_at(
+                            &self.paths,
+                            &start,
+                            &path,
+                            oci_core::Follow::NoFollowLast,
+                        )
+                        .ok()
+                        .map(|(name_host, _)| name_host);
+                        if let Some(backing) = named
+                            .as_ref()
+                            .and_then(|name_host| hardlink::backing_of(name_host))
+                            .or_else(|| hardlink::backing_of(&host))
+                        {
                             let buf_reg = if nr == NR_STATX { 4 } else { 2 };
                             self.pending_stat = Some(StatPatch {
                                 buf: untag(regs.regs[buf_reg]),
@@ -940,13 +953,6 @@ fn pack_argv(argv: &[Vec<u8>], base: u64) -> Result<Vec<u8>, String> {
         strings_at = out.len();
     }
     Ok(out)
-}
-
-fn resolved_name_host(paths: &RuntimePath, guest: &str) -> PathBuf {
-    paths
-        .resolve_at("/", guest.as_bytes(), oci_core::Follow::NoFollowLast)
-        .map(|resolved| resolved.host)
-        .unwrap_or_else(|_| paths.rootfs().to_path_buf())
 }
 
 fn is_exe_name(path: &[u8], pid: i32) -> bool {
@@ -1910,6 +1916,39 @@ mod tests {
         session.tracee.write_mem(0x3000, b"hostname\0").unwrap();
         session.on_entry().unwrap();
         assert_eq!(session.tracee.regs.x0(), -9);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn newfstatat_of_emulated_hard_link_reports_nlink_two() {
+        let (root, paths) = rootfs();
+        crate::hardlink::emulate_link(&root.join("etc/hostname"), &root.join("etc/hostname.link"))
+            .unwrap();
+        let mut session = started(paths);
+        session
+            .tracee
+            .write_mem(0x3000, b"/etc/hostname\0")
+            .unwrap();
+        session.tracee.regs.regs[0] = AT_FDCWD as u64;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = 0x3600;
+        session.tracee.regs.regs[3] = 0;
+        session.tracee.regs.regs[8] = NR_NEWFSTATAT;
+        session.on_entry().unwrap();
+        assert_ne!(session.tracee.syscallno, -1);
+        let mut st = vec![0u8; 128];
+        st[16..20].copy_from_slice(&0o100644u32.to_le_bytes());
+        st[20..24].copy_from_slice(&1u32.to_le_bytes());
+        session.tracee.write_mem(0x3600, &st).unwrap();
+        session.tracee.regs.set_x0(0);
+        session.tracee.info = Some(SYSCALL_INFO_EXIT);
+        session.on_exit().unwrap();
+        let mut patched = [0u8; 24];
+        session.tracee.read_mem(0x3600, &mut patched).unwrap();
+        let nlink = u32::from_le_bytes(patched[20..24].try_into().unwrap());
+        let mode = u32::from_le_bytes(patched[16..20].try_into().unwrap());
+        assert_eq!(nlink, 2);
+        assert_eq!(mode & 0o170000, 0o100000);
         let _ = fs::remove_dir_all(root);
     }
 
