@@ -1,6 +1,6 @@
 # Design Plan: Rust Userspace OCI Runner for Unrooted Android (Termux, aarch64)
 
-Audience: someone about to start implementation. This is a revised plan with locked decisions, not a critique. Non-goals are unchanged: not a security sandbox, no root, aarch64 only, no `dockerd` / image build / Compose / CNI in v1 or v2. Containers share Android’s network namespace.
+Audience: someone about to start implementation. This is a revised plan with locked decisions, not a critique. Non-goals are unchanged: not a security sandbox, no root, aarch64 only, no `dockerd` / image build / Compose / Docker CNI plugin API in v1 or v2. Until `ptrace-private-net`, containers share Android’s network namespace. Private networking and System V shared memory are later backlog features in [feature-backlog.md](./feature-backlog.md).
 
 ---
 
@@ -411,7 +411,8 @@ Unknown trapped syscalls become `ENOSYS`, and the number is logged once. A guest
 ## 7. What not to build
 
 - No root helper, no VM, no user namespaces.
-- No image build, no Compose, no CNI, no docker daemon API.
+- No image build, no Compose, no Docker CNI plugin API, no docker daemon API.
+- Private networking (`ptrace-private-net`) and System V shared memory (`ptrace-sysv-shm`) are scheduled after Phase 2. They are not Phase 2 exit criteria.
 - No x86_64 guests.
 - No claim of hostile-image isolation.
 - No proot replacement until Phase 1 exit passes on a device.

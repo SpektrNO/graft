@@ -15,9 +15,9 @@ Agents load the parent issue + ordered sub-tasks via `./scripts/load-feature-iss
 
 Shipped features: [feature-completed.md](./feature-completed.md) (updated when a feature finishes the pipeline).
 
-Rows below are the slices from the Graft design: Phase 1 pull and run on Termux `proot`, then Phase 2 native ptrace. Spec text for now is [README.md](../README.md) until a feature handoff exists.
+Rows below are the slices from the Graft design: Phase 1 pull and run on Termux `proot`, then Phase 2 native ptrace, then private networking and System V shared memory. Spec text for now is [README.md](../README.md) until a feature handoff exists.
 
-Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Compose, no CNI, aarch64 / `linux/arm64` only, not a security sandbox.
+Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Compose, no Docker CNI plugin API, aarch64 / `linux/arm64` only, not a security sandbox. Private networking is a userspace feature of the native tracer, not a CNI plugin.
 
 ---
 
@@ -65,6 +65,15 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | `ops-android-build` | Cross-compile `aarch64-linux-android`, PIE, 16 KB max page size | ⬜ | `README.md` |
 | `ops-device-matrix` | Record probe results for a 4 KB phone and a 16 KB page device | ⬜ | `README.md` |
 
+## E. After Phase 2 — networking and shared memory
+
+| ID | Feature | Status | Spec |
+|----|---------|--------|------|
+| `ptrace-private-net` | Private container network: guest addresses and names, published ports, and `bridge` / `private` / `none` modes | ⬜ | `README.md` |
+| `ptrace-sysv-shm` | Emulate System V shared memory (`shmget`, `shmat`, `shmdt`, `shmctl`) for guests such as PostgreSQL | ⬜ | `README.md` |
+
+**These rows start after Phase 2 exit and `cli-backend-select`.** Private networking needs the native tracer's socket rewrite. Shared memory needs `SIGSYS` repair, because Android traps `shmget` and its relatives. Until `ptrace-private-net` ships, containers share Android's network. They are not Phase 2 exit criteria.
+
 ---
 
 ## Suggested implementation waves
@@ -74,6 +83,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | **P1** | `oci-registry-pull` → `oci-layer-extract` → `oci-runtime-spec` → `proot-backend` → `cli-run` | Phase 1 exit on Termux `proot` |
 | **P2a** | `ptrace-device-probe` → `ptrace-path-slice` → `ptrace-sigsys` | Device and seccomp failures before a large VFS |
 | **P2b** | `ptrace-loader-exec` → `ptrace-vfs` → `ptrace-fake-root` → `ptrace-threads` → `ptrace-unix-sockets` | Native backend after the probe slice |
+| **P3** | `ptrace-private-net` → `ptrace-sysv-shm` | After Phase 2 exit and `cli-backend-select`: multi-container networking, then SysV shm for databases |
 | **CLI** | `cli-detach` after P1 | Background containers on the existing `cli-run` path |
 | **Ops** | `ops-android-build` with P1; `ops-device-matrix` with `ptrace-device-probe` | Phone builds and recorded probe output |
 
