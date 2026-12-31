@@ -24,3 +24,12 @@ clone_thread:
 signal_restorer:
     mov x8, #139
     svc #0
+
+/* Runtime address of the restorer. A PC-relative ADR keeps this
+ * static-pie guest free of GOT relocations: a kernel execve of a
+ * -nostdlib image does not apply R_AARCH64_RELATIVE. */
+    .global signal_restorer_addr
+    .type signal_restorer_addr, %function
+signal_restorer_addr:
+    adr x0, signal_restorer
+    ret

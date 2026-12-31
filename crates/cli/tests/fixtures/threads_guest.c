@@ -3,6 +3,8 @@
  * aarch64-linux-gnu-gcc -nostdlib -static-pie -fno-stack-protector \
  *   -fno-asynchronous-unwind-tables -Wl,-z,max-page-size=16384 -Wl,-e,_start \
  *   -o threads_guest threads_start.S threads_clone.S threads_guest.c
+ * Keep the image free of runtime relocations. This start has no crt
+ * relocator, and a kernel execve does not apply R_AARCH64_RELATIVE.
  */
 
 static long sys6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
@@ -48,7 +50,7 @@ static void fail(const char *msg, unsigned n, long code) {
 }
 
 long clone_thread(long flags, void *stack_top, void (*fn)(void));
-void signal_restorer(void);
+void *signal_restorer_addr(void);
 
 static void worker_open(void) {
     long pid = sys(172, 0, 0, 0);
@@ -157,7 +159,7 @@ void guest_main(long *sp) {
     unsigned long act[4];
     act[0] = (unsigned long)handler;
     act[1] = 0x04000000;
-    act[2] = (unsigned long)signal_restorer;
+    act[2] = (unsigned long)signal_restorer_addr();
     act[3] = 0;
     sys6(134, 10, (long)act, 0, 8, 0, 0);
     sys(129, sys(173, 0, 0, 0), 10, 0);
