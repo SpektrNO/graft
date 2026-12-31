@@ -65,3 +65,16 @@ pub(crate) use child::{spawn_guest, GuestChild, GuestImage};
     all(target_arch = "x86_64", target_os = "linux")
 ))]
 pub(crate) use neutral::*;
+
+/// Create a FIFO when the host allows it. Unsafe stays in this module.
+pub(crate) fn mkfifo(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(22))?;
+    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), (mode & 0o777) as libc::mode_t) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
