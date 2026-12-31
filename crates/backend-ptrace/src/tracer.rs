@@ -165,11 +165,6 @@ struct PendingExec {
     guest_elf: String,
 }
 
-enum TidWait {
-    Stopped,
-    Dead,
-}
-
 struct StatPatch {
     buf: u64,
     backing: Option<PathBuf>,
@@ -919,25 +914,46 @@ impl<T: SliceTracee> Session<T> {
             .filter(|tid| *tid != survivor)
             .collect();
         // `SIGKILL` is process-directed. Killing the leader also kills the
-        // stopped worker, and the next memory write then fails with `ESRCH`.
-        // End each sibling with `exit`, which leaves the rest of the group.
+        // stopped worker. Ending the leader with `exit` is worse for this
+        // wait loop: the group leader can stay unreaped while the worker
+        // lives, and a blocking `waitpid` for that death never returns.
+        // Stop the siblings and leave them stopped. The surviving thread
+        // replaces the address space, and `exit_group` ends the leftover
+        // threads with the process.
         let mut stopped = HashSet::new();
+        self.drop_gone_siblings(&siblings);
         self.take_queued_sibling_stops(&siblings, &mut stopped);
         while siblings
             .iter()
             .any(|tid| self.tasks.contains(*tid) && !stopped.contains(tid))
         {
+            self.drop_gone_siblings(&siblings);
+            if siblings
+                .iter()
+                .all(|tid| !self.tasks.contains(*tid) || stopped.contains(tid))
+            {
+                break;
+            }
             self.collect_sibling_stop(survivor, &siblings, &mut stopped)?;
         }
         for tid in siblings {
             if self.tasks.contains(tid) {
-                self.end_sibling_thread(tid, survivor)?;
+                self.drop_dead(tid);
             }
         }
         // `wait_any` points the tracee handle at the last waited TID. Later
         // writes must target the surviving thread.
         self.tracee.set_tid(survivor);
         Ok(())
+    }
+
+    fn drop_gone_siblings(&mut self, siblings: &[i32]) {
+        for tid in siblings {
+            if self.tasks.contains(*tid) && !std::path::Path::new(&format!("/proc/{tid}")).exists()
+            {
+                self.drop_dead(*tid);
+            }
+        }
     }
 
     fn take_queued_sibling_stops(&mut self, siblings: &[i32], stopped: &mut HashSet<i32>) {
@@ -966,7 +982,7 @@ impl<T: SliceTracee> Session<T> {
         match self.tracee.wait_any()? {
             (tid, WaitStatus::Exited(_) | WaitStatus::Killed(_), _) => {
                 if tid == survivor {
-                    return Err("surviving thread died while ending siblings".into());
+                    return Err("surviving thread died while stopping siblings".into());
                 }
                 if self.tasks.contains(tid) {
                     self.drop_dead(tid);
@@ -985,128 +1001,6 @@ impl<T: SliceTracee> Session<T> {
             }
         }
         Ok(())
-    }
-
-    /// Stop `tid` if needed, then make it call `exit` so only that thread ends.
-    fn end_sibling_thread(&mut self, tid: i32, survivor: i32) -> Result<(), String> {
-        use crate::sys::uapi::{
-            PTRACE_EVENT_EXIT, SYSCALL_INFO_ENTRY, SYSCALL_INFO_EXIT, SYSCALL_STOP,
-        };
-        const NR_EXIT: u64 = 93;
-        self.tracee.set_tid(tid);
-        loop {
-            match self.tracee.syscall_info_op() {
-                Some(op) if op == SYSCALL_INFO_EXIT => break,
-                Some(op) if op == SYSCALL_INFO_ENTRY => {
-                    self.tracee.resume_tid(tid, 0)?;
-                }
-                _ => {
-                    self.tracee.resume_tid(tid, 0)?;
-                }
-            }
-            match self.wait_for_tid(tid, survivor)? {
-                TidWait::Dead => {
-                    self.tracee.set_tid(survivor);
-                    return Ok(());
-                }
-                TidWait::Stopped => {
-                    self.tracee.set_tid(tid);
-                }
-            }
-        }
-        let mut regs = self.tracee.get_regs()?;
-        regs.pc = regs.pc.wrapping_sub(4);
-        regs.regs[0] = 0;
-        regs.regs[8] = NR_EXIT;
-        self.tracee.set_regs(&regs)?;
-        self.tracee.set_syscallno(NR_EXIT as i32)?;
-        self.tracee.resume_tid(tid, 0)?;
-        let mut saw_entry = false;
-        loop {
-            match self.tracee.wait_any()? {
-                (got, WaitStatus::Exited(_) | WaitStatus::Killed(_), _) if got == tid => {
-                    if self.tasks.contains(tid) {
-                        self.drop_dead(tid);
-                    }
-                    self.tracee.set_tid(survivor);
-                    return Ok(());
-                }
-                (got, WaitStatus::Stopped(_), event)
-                    if got == tid && event == PTRACE_EVENT_EXIT =>
-                {
-                    // Resume the exit stop. The group leader can stay a zombie
-                    // until the last thread exits, so do not wait for its death.
-                    self.tracee.resume_tid(tid, 0)?;
-                    if self.tasks.contains(tid) {
-                        self.drop_dead(tid);
-                    }
-                    self.tracee.set_tid(survivor);
-                    return Ok(());
-                }
-                (got, WaitStatus::Stopped(sig), _) if got == tid && sig == SYSCALL_STOP => {
-                    if !saw_entry {
-                        saw_entry = true;
-                        self.tracee.resume_tid(tid, 0)?;
-                        continue;
-                    }
-                    return Err("sibling thread exit returned".into());
-                }
-                (got, WaitStatus::Exited(_) | WaitStatus::Killed(_), _) => {
-                    if got == survivor {
-                        return Err("surviving thread died while ending a sibling".into());
-                    }
-                    if self.tasks.contains(got) {
-                        self.drop_dead(got);
-                    }
-                }
-                (got, status, event) if got == survivor => {
-                    let _ = (status, event);
-                }
-                (got, status, event) => {
-                    if got == tid {
-                        if let WaitStatus::Stopped(sig) = status {
-                            self.tracee.resume_tid(tid, sig)?;
-                        }
-                    } else if self.tasks.contains(got) {
-                        self.queued.push_back((got, status, event));
-                    } else if !matches!(status, WaitStatus::Exited(_) | WaitStatus::Killed(_)) {
-                        self.tasks.note_unknown_stop(got, status, event);
-                    }
-                }
-            }
-        }
-    }
-
-    fn wait_for_tid(&mut self, tid: i32, survivor: i32) -> Result<TidWait, String> {
-        loop {
-            match self.tracee.wait_any()? {
-                (got, WaitStatus::Exited(_) | WaitStatus::Killed(_), _) if got == tid => {
-                    if self.tasks.contains(tid) {
-                        self.drop_dead(tid);
-                    }
-                    return Ok(TidWait::Dead);
-                }
-                (got, WaitStatus::Stopped(_), _) if got == tid => return Ok(TidWait::Stopped),
-                (got, WaitStatus::Exited(_) | WaitStatus::Killed(_), _) => {
-                    if got == survivor {
-                        return Err("surviving thread died while ending a sibling".into());
-                    }
-                    if self.tasks.contains(got) {
-                        self.drop_dead(got);
-                    }
-                }
-                (got, status, event) if got == survivor => {
-                    let _ = (status, event);
-                }
-                (got, status, event) => {
-                    if self.tasks.contains(got) {
-                        self.queued.push_back((got, status, event));
-                    } else if !matches!(status, WaitStatus::Exited(_) | WaitStatus::Killed(_)) {
-                        self.tasks.note_unknown_stop(got, status, event);
-                    }
-                }
-            }
-        }
     }
 
     /// Start a static image when the kernel refuses `execve` with `EACCES`.
