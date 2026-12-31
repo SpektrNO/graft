@@ -55,6 +55,10 @@ impl RuntimePath {
         &self.cwd
     }
 
+    pub fn rootfs(&self) -> &Path {
+        &self.rootfs
+    }
+
     pub fn set_cwd(&mut self, guest: String) -> Result<(), i32> {
         if !guest.starts_with('/') {
             return Err(libc_errno::EINVAL);

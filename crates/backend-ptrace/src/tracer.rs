@@ -8,16 +8,23 @@
     allow(dead_code)
 )]
 
+use std::collections::HashSet;
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use oci_core::RuntimePath;
 use runtime_api::RuntimeSpec;
 
 use crate::exec::prepare_exec;
+use crate::hardlink;
+use crate::procfs::{classify_fd_link, FdLink};
 use crate::sys::uapi::{UserPtRegs, WaitStatus};
 use crate::syscalls::{
-    classify_entry, dirfd_arg, resolve_guest, EntryAction, AT_FDCWD, EFAULT, EINVAL, ENAMETOOLONG,
-    ENOENT, NR_CHDIR, NR_EXECVE, NR_NEWFSTATAT, NR_OPENAT, NR_READLINKAT,
+    dirfd_arg, flags_reg, path_args, resolve_guest_at, AT_EMPTY_PATH, AT_FDCWD, EACCES, EBADF,
+    EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, EPERM, ERANGE, NR_CHDIR, NR_CLOSE,
+    NR_CLOSE_RANGE, NR_DUP, NR_DUP3, NR_EXECVE, NR_EXECVEAT, NR_FCHDIR, NR_FSTAT, NR_GETCWD,
+    NR_GETDENTS64, NR_LINKAT, NR_NEWFSTATAT, NR_OPENAT, NR_OPENAT2, NR_READLINKAT, NR_RENAMEAT,
+    NR_RENAMEAT2, NR_STATX, NR_UNLINKAT, O_CLOEXEC,
 };
 
 const PATH_MAX: usize = 4096;
@@ -58,6 +65,7 @@ pub(crate) trait SliceTracee {
     fn resume(&mut self, signal: i32) -> Result<(), String>;
     fn task_count(&mut self) -> usize;
     fn kill_tree(&mut self);
+    fn fd_link(&mut self, fd: i32) -> Result<Vec<u8>, i32>;
 }
 
 pub(crate) struct Session<T: SliceTracee> {
@@ -77,6 +85,21 @@ pub(crate) struct Session<T: SliceTracee> {
     pending_execve: bool,
     last_syscall: u64,
     syscall_stops: u32,
+    cloexec: HashSet<i32>,
+    directories: HashSet<i32>,
+    pending_fchdir: Option<String>,
+    pending_open_flags: Option<u64>,
+    pending_stat: Option<StatPatch>,
+    pending_readlink: bool,
+    pending_linkat: Option<(PathBuf, PathBuf)>,
+    pending_rename: Option<(PathBuf, PathBuf)>,
+    pending_getdents: Option<PathBuf>,
+}
+
+struct StatPatch {
+    buf: u64,
+    backing: PathBuf,
+    statx: bool,
 }
 
 impl<T: SliceTracee> Session<T> {
@@ -98,6 +121,15 @@ impl<T: SliceTracee> Session<T> {
             pending_execve: false,
             last_syscall: 0,
             syscall_stops: 0,
+            cloexec: HashSet::new(),
+            directories: HashSet::new(),
+            pending_fchdir: None,
+            pending_open_flags: None,
+            pending_stat: None,
+            pending_readlink: false,
+            pending_linkat: None,
+            pending_rename: None,
+            pending_getdents: None,
         }
     }
 
@@ -131,6 +163,9 @@ impl<T: SliceTracee> Session<T> {
             self.pending_execve = false;
             if let Some(guest) = self.pending_exe.take() {
                 self.exe_guest = guest;
+            }
+            for fd in self.cloexec.drain() {
+                self.directories.remove(&fd);
             }
             return self.tracee.resume(0);
         }
@@ -300,43 +335,39 @@ impl<T: SliceTracee> Session<T> {
     fn on_entry(&mut self) -> Result<(), String> {
         let regs = self.tracee.get_regs()?;
         let nr = regs.x8();
+        if nr == NR_OPENAT2 || nr == NR_EXECVEAT {
+            return self.cancel(-crate::syscalls::ENOSYS);
+        }
         if nr == NR_EXECVE {
             return self.on_execve();
+        }
+        if nr == NR_GETCWD {
+            return self.on_getcwd();
+        }
+        if nr == NR_FCHDIR {
+            return self.on_fchdir();
         }
         if nr == NR_READLINKAT {
             return self.on_readlinkat();
         }
-        let path_reg = if nr == NR_CHDIR { 0 } else { 1 };
-        if matches!(nr, NR_OPENAT | NR_NEWFSTATAT | NR_CHDIR) {
-            match self.peek_first(regs.regs[path_reg]) {
-                Peek::Fault => return self.cancel(-EFAULT),
-                Peek::Byte(_) => {}
-            }
+        if nr == NR_FSTAT {
+            return self.on_fstat_entry();
         }
-        let dirfd = if nr == NR_OPENAT || nr == NR_NEWFSTATAT {
-            dirfd_arg(regs.regs[0])
-        } else {
-            AT_FDCWD
-        };
-        let flags = if nr == NR_OPENAT {
-            regs.regs[2]
-        } else if nr == NR_NEWFSTATAT {
-            regs.regs[3]
-        } else {
-            0
-        };
-        let path_is_absolute = if matches!(nr, NR_OPENAT | NR_NEWFSTATAT | NR_CHDIR) {
-            matches!(self.peek_first(regs.regs[path_reg]), Peek::Byte(b'/'))
-        } else {
-            false
-        };
-        match classify_entry(nr, dirfd, flags, path_is_absolute) {
-            EntryAction::Pass => self.tracee.resume(0),
-            EntryAction::Cancel(result) => self.cancel(result),
-            EntryAction::Rewrite { path_reg, follow } => {
-                self.rewrite(path_reg, follow, nr == NR_CHDIR)
-            }
+        if nr == NR_GETDENTS64 {
+            return self.on_getdents_entry();
         }
+        if matches!(
+            nr,
+            NR_DUP | NR_DUP3 | NR_CLOSE | NR_CLOSE_RANGE | crate::syscalls::NR_FCNTL
+        ) {
+            return self.tracee.resume(0);
+        }
+        let flags = flags_reg(nr).map(|reg| regs.regs[reg]).unwrap_or(0);
+        let args = path_args(nr, flags);
+        if args.is_empty() {
+            return self.tracee.resume(0);
+        }
+        self.rewrite_paths(nr, flags, &args)
     }
 
     fn on_execve(&mut self) -> Result<(), String> {
@@ -386,22 +417,242 @@ impl<T: SliceTracee> Session<T> {
             Ok(path) => path,
             Err(errno) => return self.cancel(-errno),
         };
-        if !is_exe_name(&path, self.tracee.pid()) {
-            return self.tracee.resume(0);
+        if is_exe_name(&path, self.tracee.pid()) {
+            let buf = untag(regs.regs[2]);
+            let bufsiz = regs.regs[3] as i64;
+            if buf == 0 {
+                return self.cancel(-EFAULT);
+            }
+            if bufsiz <= 0 {
+                return self.cancel(-EINVAL);
+            }
+            let n = (self.exe_guest.len() as i64).min(bufsiz) as usize;
+            if n > 0 && self.tracee.write_mem(buf, &self.exe_guest[..n]).is_err() {
+                return self.cancel(-EFAULT);
+            }
+            return self.cancel(n as i64);
         }
-        let buf = untag(regs.regs[2]);
-        let bufsiz = regs.regs[3] as i64;
+        let flags = 0;
+        let args = path_args(NR_READLINKAT, flags);
+        self.pending_readlink = true;
+        self.rewrite_paths(NR_READLINKAT, flags, &args)
+    }
+
+    fn on_getcwd(&mut self) -> Result<(), String> {
+        let regs = self.tracee.get_regs()?;
+        let buf = untag(regs.regs[0]);
+        let size = regs.regs[1] as i64;
         if buf == 0 {
             return self.cancel(-EFAULT);
         }
-        if bufsiz <= 0 {
+        if size <= 0 {
             return self.cancel(-EINVAL);
         }
-        let n = (self.exe_guest.len() as i64).min(bufsiz) as usize;
-        if n > 0 && self.tracee.write_mem(buf, &self.exe_guest[..n]).is_err() {
+        let mut bytes = self.paths.cwd().as_bytes().to_vec();
+        bytes.push(0);
+        if (bytes.len() as i64) > size {
+            return self.cancel(-ERANGE);
+        }
+        if self.tracee.write_mem(buf, &bytes).is_err() {
             return self.cancel(-EFAULT);
         }
-        self.cancel(n as i64)
+        self.cancel(bytes.len() as i64)
+    }
+
+    fn on_fchdir(&mut self) -> Result<(), String> {
+        let regs = self.tracee.get_regs()?;
+        let fd = dirfd_arg(regs.regs[0]);
+        match self.guest_dir_of_fd(fd) {
+            Ok(guest) => {
+                self.pending_fchdir = Some(guest);
+                self.tracee.resume(0)
+            }
+            Err(errno) => self.cancel(-errno),
+        }
+    }
+
+    fn on_fstat_entry(&mut self) -> Result<(), String> {
+        let regs = self.tracee.get_regs()?;
+        let fd = dirfd_arg(regs.regs[0]);
+        if let Ok(host) = self.host_path_of_fd(fd) {
+            if let Some(backing) = hardlink::backing_of(&host).or_else(|| {
+                if hardlink::is_backing_name(host.file_name()?.to_str()?) {
+                    Some(host.clone())
+                } else {
+                    None
+                }
+            }) {
+                self.pending_stat = Some(StatPatch {
+                    buf: untag(regs.regs[1]),
+                    backing,
+                    statx: false,
+                });
+            }
+        }
+        self.tracee.resume(0)
+    }
+
+    fn on_getdents_entry(&mut self) -> Result<(), String> {
+        let regs = self.tracee.get_regs()?;
+        let fd = dirfd_arg(regs.regs[0]);
+        if let Ok(host) = self.host_path_of_fd(fd) {
+            self.pending_getdents = Some(host);
+        }
+        self.tracee.resume(0)
+    }
+
+    fn rewrite_paths(
+        &mut self,
+        nr: u64,
+        flags: u64,
+        args: &[crate::syscalls::PathArg],
+    ) -> Result<(), String> {
+        let mut regs = self.tracee.get_regs()?;
+        let slot = match self.scratch {
+            Some(slot) => slot,
+            None => return Err("scratch mapping is missing".into()),
+        };
+        let mut offset = 0u64;
+        let mut resolved_hosts = Vec::new();
+        for arg in args {
+            match self.peek_first(regs.regs[arg.path_reg]) {
+                Peek::Fault => return self.cancel(-EFAULT),
+                Peek::Byte(0) => {
+                    if flags & AT_EMPTY_PATH != 0 {
+                        continue;
+                    }
+                    return self.cancel(-ENOENT);
+                }
+                Peek::Byte(_) => {}
+            }
+            let path = match self.read_path(untag(regs.regs[arg.path_reg])) {
+                Ok(path) => path,
+                Err(errno) => return self.cancel(-errno),
+            };
+            let dirfd = arg
+                .dirfd_reg
+                .map(|reg| dirfd_arg(regs.regs[reg]))
+                .unwrap_or(AT_FDCWD);
+            let start = if path.first() == Some(&b'/') {
+                "/".to_string()
+            } else if dirfd == AT_FDCWD {
+                self.paths.cwd().to_string()
+            } else {
+                match self.guest_dir_of_fd(dirfd) {
+                    Ok(guest) => guest,
+                    Err(errno) => return self.cancel(-errno),
+                }
+            };
+            match resolve_guest_at(&self.paths, &start, &path, arg.follow) {
+                Err(errno) => return self.cancel(errno),
+                Ok((mut host, guest)) => {
+                    if let Some(backing) = hardlink::backing_of(&host) {
+                        if matches!(
+                            nr,
+                            NR_OPENAT
+                                | NR_CHDIR
+                                | crate::syscalls::NR_FACCESSAT
+                                | crate::syscalls::NR_TRUNCATE
+                                | crate::syscalls::NR_FCHMODAT
+                                | crate::syscalls::NR_UTIMENSAT
+                                | crate::syscalls::NR_MKDIRAT
+                        ) {
+                            host = backing;
+                        }
+                    }
+                    if nr == NR_CHDIR {
+                        self.pending_chdir = Some(guest.clone());
+                    }
+                    if nr == NR_OPENAT {
+                        self.pending_open_flags = Some(flags);
+                    }
+                    if nr == NR_NEWFSTATAT || nr == NR_STATX {
+                        if let Some(backing) = hardlink::backing_of(&host).or_else(|| {
+                            hardlink::backing_of(&resolved_name_host(&self.paths, &guest))
+                        }) {
+                            let buf_reg = if nr == NR_STATX { 4 } else { 2 };
+                            self.pending_stat = Some(StatPatch {
+                                buf: untag(regs.regs[buf_reg]),
+                                backing,
+                                statx: nr == NR_STATX,
+                            });
+                        }
+                    }
+                    if nr == NR_UNLINKAT && hardlink::backing_of(&host).is_some() {
+                        return match hardlink::unlink_emulated(self.paths.rootfs(), &host) {
+                            Ok(()) => self.cancel(0),
+                            Err(errno) => self.cancel(-(errno as i64)),
+                        };
+                    }
+                    resolved_hosts.push(host.clone());
+                    let mut bytes = host.as_os_str().as_bytes().to_vec();
+                    if bytes.len() >= PATH_MAX {
+                        return self.cancel(-ENAMETOOLONG);
+                    }
+                    bytes.push(0);
+                    let at = slot + offset;
+                    self.tracee.write_mem(at, &bytes)?;
+                    regs.regs[arg.path_reg] = at;
+                    offset += align8(bytes.len() as u64);
+                }
+            }
+        }
+        if nr == NR_LINKAT && resolved_hosts.len() == 2 {
+            self.pending_linkat = Some((resolved_hosts[0].clone(), resolved_hosts[1].clone()));
+        }
+        if (nr == NR_RENAMEAT || nr == NR_RENAMEAT2) && resolved_hosts.len() == 2 {
+            if hardlink::backing_of(&resolved_hosts[0]).is_some() {
+                self.pending_rename = Some((resolved_hosts[0].clone(), resolved_hosts[1].clone()));
+            }
+        }
+        if nr == NR_READLINKAT && resolved_hosts.len() == 1 {
+            if hardlink::backing_of(&resolved_hosts[0]).is_some() {
+                return self.cancel(-EINVAL);
+            }
+        }
+        self.tracee.set_regs(&regs)?;
+        self.tracee.resume(0)
+    }
+
+    fn guest_dir_of_fd(&mut self, fd: i64) -> Result<String, i64> {
+        if fd == AT_FDCWD {
+            return Ok(self.paths.cwd().to_string());
+        }
+        if fd < 0 {
+            return Err(EBADF);
+        }
+        match self.host_path_of_fd(fd) {
+            Ok(host) => {
+                if let Some(guest) = self.paths.to_guest(&host) {
+                    Ok(guest)
+                } else {
+                    Err(ENOENT)
+                }
+            }
+            Err(errno) => Err(errno),
+        }
+    }
+
+    fn host_path_of_fd(&mut self, fd: i64) -> Result<PathBuf, i64> {
+        if fd < 0 {
+            return Err(EBADF);
+        }
+        match self.tracee.fd_link(fd as i32) {
+            Ok(bytes) => match classify_fd_link(&bytes) {
+                FdLink::Deleted => Err(ENOENT),
+                FdLink::NoPath => Err(ENOTDIR),
+                FdLink::HostPath(path) => {
+                    let host = PathBuf::from(std::ffi::OsStr::from_bytes(&path));
+                    if self.paths.to_guest(&host).is_none() {
+                        Err(ENOENT)
+                    } else {
+                        Ok(host)
+                    }
+                }
+            },
+            Err(9) => Err(EBADF),
+            Err(_) => Err(ENOENT),
+        }
     }
 
     fn read_argv(&mut self, addr: u64) -> Result<Vec<Vec<u8>>, i64> {
@@ -443,40 +694,6 @@ impl<T: SliceTracee> Session<T> {
         }
     }
 
-    fn rewrite(
-        &mut self,
-        path_reg: usize,
-        follow: oci_core::Follow,
-        is_chdir: bool,
-    ) -> Result<(), String> {
-        let mut regs = self.tracee.get_regs()?;
-        let addr = untag(regs.regs[path_reg]);
-        let path = match self.read_path(addr) {
-            Ok(path) => path,
-            Err(errno) => return self.cancel(-errno),
-        };
-        match resolve_guest(&self.paths, &path, follow) {
-            Err(errno) => self.cancel(errno),
-            Ok((host, guest)) => {
-                let slot = self
-                    .scratch
-                    .ok_or_else(|| "scratch mapping is missing".to_string())?;
-                let mut bytes = host.as_os_str().as_bytes().to_vec();
-                if bytes.len() >= PATH_MAX {
-                    return self.cancel(-ENAMETOOLONG);
-                }
-                bytes.push(0);
-                self.tracee.write_mem(slot, &bytes)?;
-                regs.regs[path_reg] = slot;
-                self.tracee.set_regs(&regs)?;
-                if is_chdir {
-                    self.pending_chdir = Some(guest);
-                }
-                self.tracee.resume(0)
-            }
-        }
-    }
-
     fn read_path(&mut self, addr: u64) -> Result<Vec<u8>, i64> {
         if addr == 0 {
             return Err(EFAULT);
@@ -510,11 +727,120 @@ impl<T: SliceTracee> Session<T> {
                 let _ = self.paths.set_cwd(guest);
             }
         }
+        if let Some(guest) = self.pending_fchdir.take() {
+            let regs = self.tracee.get_regs()?;
+            if regs.x0() == 0 {
+                let _ = self.paths.set_cwd(guest);
+            }
+        }
+        if let Some(flags) = self.pending_open_flags.take() {
+            let regs = self.tracee.get_regs()?;
+            let fd = regs.x0();
+            if fd >= 0 {
+                if flags & O_CLOEXEC != 0 {
+                    self.cloexec.insert(fd as i32);
+                }
+                if let Ok(host) = self.host_path_of_fd(fd) {
+                    if host.is_dir() {
+                        self.directories.insert(fd as i32);
+                    }
+                }
+            }
+        }
+        if let Some(patch) = self.pending_stat.take() {
+            let regs = self.tracee.get_regs()?;
+            if regs.x0() == 0 {
+                let nlink = hardlink::link_count(self.paths.rootfs(), &patch.backing);
+                let mut buf = vec![0u8; if patch.statx { 256 } else { 128 }];
+                if self.tracee.read_mem(patch.buf, &mut buf).is_ok() {
+                    let patched = if patch.statx {
+                        hardlink::patch_statx(&mut buf, &patch.backing, nlink)
+                    } else {
+                        hardlink::patch_stat(&mut buf, &patch.backing, nlink)
+                    };
+                    if patched.is_ok() {
+                        let _ = self.tracee.write_mem(patch.buf, &buf);
+                    }
+                }
+            }
+        }
+        if self.pending_readlink {
+            self.pending_readlink = false;
+            let regs = self.tracee.get_regs()?;
+            let n = regs.x0();
+            if n > 0 {
+                let mut buf = vec![0u8; n as usize];
+                let ptr = untag(regs.regs[2]);
+                if self.tracee.read_mem(ptr, &mut buf).is_ok() {
+                    if buf.first() == Some(&b'/') {
+                        if let Some(guest) = self.detranslate_readlink(&buf) {
+                            let out = guest.as_bytes();
+                            let n = out.len().min(regs.regs[3] as usize);
+                            let _ = self.tracee.write_mem(ptr, &out[..n]);
+                            let mut regs = regs;
+                            regs.set_x0(n as i64);
+                            self.tracee.set_regs(&regs)?;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((src, dst)) = self.pending_linkat.take() {
+            let mut regs = self.tracee.get_regs()?;
+            let result = regs.x0();
+            if result == -EACCES || result == -EPERM {
+                match hardlink::emulate_link(&src, &dst) {
+                    Ok(()) => {
+                        regs.set_x0(0);
+                        self.tracee.set_regs(&regs)?;
+                    }
+                    Err(errno) => {
+                        regs.set_x0(-(errno as i64));
+                        self.tracee.set_regs(&regs)?;
+                    }
+                }
+            }
+        }
+        if let Some((src, dst)) = self.pending_rename.take() {
+            let mut regs = self.tracee.get_regs()?;
+            if regs.x0() != 0 {
+                if hardlink::rename_emulated(self.paths.rootfs(), &src, &dst).is_ok() {
+                    regs.set_x0(0);
+                    self.tracee.set_regs(&regs)?;
+                }
+            }
+        }
+        if let Some(dir) = self.pending_getdents.take() {
+            let regs = self.tracee.get_regs()?;
+            let n = regs.x0();
+            if n > 0 {
+                let ptr = untag(regs.regs[1]);
+                let mut buf = vec![0u8; n as usize];
+                if self.tracee.read_mem(ptr, &mut buf).is_ok() {
+                    let kept = hardlink::patch_getdents64(&dir, &mut buf, n as usize);
+                    let _ = self.tracee.write_mem(ptr, &buf[..kept]);
+                    let mut regs = regs;
+                    regs.set_x0(kept as i64);
+                    self.tracee.set_regs(&regs)?;
+                }
+            }
+        }
         if self.pending_execve {
             self.pending_execve = false;
             self.pending_exe = None;
         }
         self.tracee.resume(0)
+    }
+
+    fn detranslate_readlink(&self, buf: &[u8]) -> Option<String> {
+        let host = PathBuf::from(std::ffi::OsStr::from_bytes(buf));
+        if let Some(guest) = self.paths.to_guest(&host) {
+            return Some(guest);
+        }
+        if let Some(backing) = hardlink::backing_of(&host) {
+            return self.paths.to_guest(&backing);
+        }
+        None
     }
 
     fn cancel(&mut self, result: i64) -> Result<(), String> {
@@ -614,6 +940,32 @@ fn pack_argv(argv: &[Vec<u8>], base: u64) -> Result<Vec<u8>, String> {
         strings_at = out.len();
     }
     Ok(out)
+}
+
+fn resolved_name_host(paths: &RuntimePath, guest: &str) -> PathBuf {
+    paths
+        .resolve_at("/", guest.as_bytes(), oci_core::Follow::NoFollowLast)
+        .map(|resolved| resolved.host)
+        .unwrap_or_else(|_| paths.rootfs().to_path_buf())
+}
+
+fn reap_dir(root: &Path, dir: &Path) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() && !path.is_symlink() {
+            reap_dir(root, &path);
+            continue;
+        }
+        if hardlink::is_backing_name(&name) && hardlink::guest_names(root, &path).is_empty() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 fn is_exe_name(path: &[u8], pid: i32) -> bool {
@@ -815,12 +1167,23 @@ mod real {
             sys::kill_tree(self.child.pid());
             self.child.kill();
         }
+        fn fd_link(&mut self, fd: i32) -> Result<Vec<u8>, i32> {
+            crate::procfs::fd_path(self.child.pid(), fd)
+                .map(|path| path.as_os_str().as_bytes().to_vec())
+                .map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        9
+                    } else {
+                        5
+                    }
+                })
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::collections::{HashMap, VecDeque};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -844,6 +1207,7 @@ mod tests {
         info: Option<u8>,
         sigsys: (i32, i32),
         log: Vec<String>,
+        fds: HashMap<i32, Vec<u8>>,
     }
 
     impl Script {
@@ -862,6 +1226,7 @@ mod tests {
                 info: None,
                 sigsys: (1, -1),
                 log: Vec::new(),
+                fds: HashMap::new(),
             }
         }
 
@@ -935,6 +1300,9 @@ mod tests {
         }
         fn kill_tree(&mut self) {
             self.killed = true;
+        }
+        fn fd_link(&mut self, fd: i32) -> Result<Vec<u8>, i32> {
+            self.fds.get(&fd).cloned().ok_or(9)
         }
     }
 
@@ -1024,27 +1392,29 @@ mod tests {
     }
 
     #[test]
-    fn dirfd_and_openat2_cancel_and_sigsys_restores_x0() {
-        let (_root, paths) = rootfs();
+    fn dirfd_relative_open_rewrites_and_openat2_stays_enosys() {
+        let (root, paths) = rootfs();
         let mut session = started(paths);
-        session.tracee.regs.regs[0] = 3;
+        session
+            .tracee
+            .fds
+            .insert(5, root.join("etc").as_os_str().as_bytes().to_vec());
+        session.tracee.regs.regs[0] = 5;
         session.tracee.regs.regs[1] = 0x3000;
         session.tracee.regs.regs[8] = NR_OPENAT;
         session.tracee.write_mem(0x3000, b"hostname\0").unwrap();
         session.on_entry().unwrap();
-        assert_eq!(session.tracee.syscallno, -1);
-        assert_eq!(session.tracee.regs.x0(), -38);
-        session.tracee.info = Some(SYSCALL_INFO_EXIT);
-        session.tracee.regs.set_x0(-38);
-        session.on_exit().unwrap();
-        session.tracee.regs.set_x0(3);
-        session.on_sigsys().unwrap();
-        assert_eq!(session.tracee.regs.x0(), -38);
+        assert_ne!(session.tracee.syscallno, -1);
+        assert_eq!(session.tracee.regs.regs[1], 0x5000);
+        let written = session.tracee.read_slot();
+        assert!(written.starts_with(root.join("etc/hostname").as_os_str().as_bytes()));
 
+        session.tracee.syscallno = 56;
         session.tracee.regs.regs[8] = 437;
         session.on_entry().unwrap();
         assert_eq!(session.tracee.syscallno, -1);
-        let _ = fs::remove_dir_all(session.paths_root());
+        assert_eq!(session.tracee.regs.x0(), -38);
+        let _ = fs::remove_dir_all(root);
     }
 
     impl<T: SliceTracee> Session<T> {
@@ -1475,6 +1845,113 @@ mod tests {
         session.on_entry().unwrap();
         assert_ne!(session.tracee.syscallno, -1);
         assert_eq!(session.tracee.last_resume, 0);
+        let written = session.tracee.read_slot();
+        assert!(written.starts_with(root.join("etc/hostname").as_os_str().as_bytes()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pipe_dirfd_relative_open_is_enotdir() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.fds.insert(5, b"pipe:[11]".to_vec());
+        session.tracee.regs.regs[0] = 5;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[8] = NR_OPENAT;
+        session.tracee.write_mem(0x3000, b"hostname\0").unwrap();
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.regs.x0(), -libc_enotdir());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn libc_enotdir() -> i64 {
+        crate::syscalls::ENOTDIR
+    }
+
+    #[test]
+    fn deleted_dirfd_relative_open_is_enoent() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        let mut link = root.join("etc").as_os_str().as_bytes().to_vec();
+        link.extend_from_slice(b" (deleted)");
+        session.tracee.fds.insert(5, link);
+        session.tracee.regs.regs[0] = 5;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[8] = NR_OPENAT;
+        session.tracee.write_mem(0x3000, b"hostname\0").unwrap();
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.regs.x0(), -2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn getcwd_writes_guest_cwd() {
+        let (root, mut paths) = rootfs();
+        paths.set_cwd("/etc".into()).unwrap();
+        let mut session = started(paths);
+        session.tracee.regs.regs[0] = 0x3600;
+        session.tracee.regs.regs[1] = 64;
+        session.tracee.regs.regs[8] = crate::syscalls::NR_GETCWD;
+        session.on_entry().unwrap();
+        let n = session.tracee.regs.x0() as usize;
+        let mut buf = vec![0u8; n];
+        session.tracee.read_mem(0x3600, &mut buf).unwrap();
+        assert_eq!(&buf, b"/etc\0");
+        assert!(!buf.starts_with(root.as_os_str().as_bytes()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fchdir_updates_cwd_for_the_next_at_fdcwd_open() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session
+            .tracee
+            .fds
+            .insert(7, root.join("etc").as_os_str().as_bytes().to_vec());
+        session.tracee.regs.regs[0] = 7;
+        session.tracee.regs.regs[8] = crate::syscalls::NR_FCHDIR;
+        session.on_entry().unwrap();
+        session.tracee.regs.set_x0(0);
+        session.tracee.info = Some(SYSCALL_INFO_EXIT);
+        session.on_exit().unwrap();
+        assert_eq!(session.paths.cwd(), "/etc");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn missing_dirfd_relative_open_is_ebadf() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.regs.regs[0] = 9;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[8] = NR_OPENAT;
+        session.tracee.write_mem(0x3000, b"hostname\0").unwrap();
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.regs.x0(), -9);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dup3_then_relative_open_uses_the_same_directory() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        let etc = root.join("etc").as_os_str().as_bytes().to_vec();
+        session.tracee.fds.insert(5, etc.clone());
+        session.tracee.regs.regs[8] = crate::syscalls::NR_DUP3;
+        session.tracee.regs.regs[0] = 5;
+        session.tracee.regs.regs[1] = 8;
+        session.on_entry().unwrap();
+        assert_ne!(session.tracee.syscallno, -1);
+        session.tracee.fds.insert(8, etc);
+        session.tracee.syscallno = 56;
+        session.tracee.regs.regs[0] = 8;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[8] = NR_OPENAT;
+        session.tracee.write_mem(0x3000, b"hostname\0").unwrap();
+        session.on_entry().unwrap();
+        let written = session.tracee.read_slot();
+        assert!(written.starts_with(root.join("etc/hostname").as_os_str().as_bytes()));
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -10,6 +10,7 @@
 
 pub mod elf;
 pub mod exec;
+pub mod hardlink;
 #[cfg(any(
     all(
         target_arch = "aarch64",

@@ -1,4 +1,4 @@
-//! Syscall entry and exit handlers for the static path slice.
+//! Syscall entry and exit handlers for the path, cwd, and hard-link slice.
 
 #![cfg_attr(
     not(all(
@@ -10,12 +10,32 @@
 
 use oci_core::{Follow, RuntimePath};
 
+pub(crate) const NR_GETCWD: u64 = 17;
+pub(crate) const NR_DUP: u64 = 23;
+pub(crate) const NR_DUP3: u64 = 24;
+pub(crate) const NR_FCNTL: u64 = 25;
+pub(crate) const NR_MKDIRAT: u64 = 34;
+pub(crate) const NR_UNLINKAT: u64 = 35;
+pub(crate) const NR_SYMLINKAT: u64 = 36;
+pub(crate) const NR_LINKAT: u64 = 37;
+pub(crate) const NR_RENAMEAT: u64 = 38;
+pub(crate) const NR_TRUNCATE: u64 = 45;
+pub(crate) const NR_FACCESSAT: u64 = 48;
 pub(crate) const NR_CHDIR: u64 = 49;
+pub(crate) const NR_FCHDIR: u64 = 50;
+pub(crate) const NR_FCHMODAT: u64 = 53;
 pub(crate) const NR_OPENAT: u64 = 56;
+pub(crate) const NR_CLOSE: u64 = 57;
+pub(crate) const NR_GETDENTS64: u64 = 61;
 pub(crate) const NR_READLINKAT: u64 = 78;
 pub(crate) const NR_NEWFSTATAT: u64 = 79;
+pub(crate) const NR_FSTAT: u64 = 80;
+pub(crate) const NR_UTIMENSAT: u64 = 88;
 pub(crate) const NR_EXECVE: u64 = 221;
+pub(crate) const NR_RENAMEAT2: u64 = 276;
 pub(crate) const NR_EXECVEAT: u64 = 281;
+pub(crate) const NR_STATX: u64 = 291;
+pub(crate) const NR_CLOSE_RANGE: u64 = 436;
 pub(crate) const NR_OPENAT2: u64 = 437;
 pub(crate) const AT_FDCWD: i64 = -100;
 
@@ -24,7 +44,10 @@ pub(crate) fn dirfd_arg(reg: u64) -> i64 {
     i64::from(reg as i32)
 }
 pub(crate) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+pub(crate) const AT_EMPTY_PATH: u64 = 0x1000;
 pub(crate) const O_NOFOLLOW: u64 = 0o400000;
+pub(crate) const O_CLOEXEC: u64 = 0o2000000;
+pub(crate) const O_DIRECTORY: u64 = 0o40000;
 
 #[cfg_attr(
     not(all(
@@ -34,6 +57,7 @@ pub(crate) const O_NOFOLLOW: u64 = 0o400000;
     allow(dead_code)
 )]
 pub(crate) const ENOENT: i64 = 2;
+pub(crate) const EBADF: i64 = 9;
 #[cfg_attr(
     not(all(
         target_arch = "aarch64",
@@ -42,23 +66,14 @@ pub(crate) const ENOENT: i64 = 2;
     allow(dead_code)
 )]
 pub(crate) const EFAULT: i64 = 14;
-pub(crate) const ENOSYS: i64 = 38;
-#[cfg_attr(
-    not(all(
-        target_arch = "aarch64",
-        any(target_os = "linux", target_os = "android")
-    )),
-    allow(dead_code)
-)]
+pub(crate) const EEXIST: i64 = 17;
+pub(crate) const ENOTDIR: i64 = 20;
 pub(crate) const EINVAL: i64 = 22;
-#[cfg_attr(
-    not(all(
-        target_arch = "aarch64",
-        any(target_os = "linux", target_os = "android")
-    )),
-    allow(dead_code)
-)]
+pub(crate) const ERANGE: i64 = 34;
 pub(crate) const ENAMETOOLONG: i64 = 36;
+pub(crate) const ENOSYS: i64 = 38;
+pub(crate) const EPERM: i64 = 1;
+pub(crate) const EACCES: i64 = 13;
 
 /// What the tracer should do at a syscall entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,18 +83,24 @@ pub(crate) enum EntryAction {
     Rewrite { path_reg: usize, follow: Follow },
 }
 
+/// One path argument of a D1 A syscall.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PathArg {
+    pub dirfd_reg: Option<usize>,
+    pub path_reg: usize,
+    pub follow: Follow,
+}
+
 pub(crate) fn classify_entry(
     nr: u64,
     dirfd: i64,
     flags: u64,
     path_is_absolute: bool,
 ) -> EntryAction {
+    let _ = (dirfd, path_is_absolute);
     match nr {
         NR_OPENAT2 => EntryAction::Cancel(-ENOSYS),
         NR_OPENAT => {
-            if !path_is_absolute && dirfd != AT_FDCWD {
-                return EntryAction::Cancel(-ENOSYS);
-            }
             let follow = if flags & O_NOFOLLOW != 0 {
                 Follow::NoFollowLast
             } else {
@@ -90,10 +111,7 @@ pub(crate) fn classify_entry(
                 follow,
             }
         }
-        NR_NEWFSTATAT => {
-            if !path_is_absolute && dirfd != AT_FDCWD {
-                return EntryAction::Cancel(-ENOSYS);
-            }
+        NR_NEWFSTATAT | NR_STATX => {
             let follow = if flags & AT_SYMLINK_NOFOLLOW != 0 {
                 Follow::NoFollowLast
             } else {
@@ -104,12 +122,108 @@ pub(crate) fn classify_entry(
                 follow,
             }
         }
-        NR_CHDIR => EntryAction::Rewrite {
+        NR_CHDIR | NR_TRUNCATE => EntryAction::Rewrite {
             path_reg: 0,
             follow: Follow::FollowLast,
         },
+        NR_FACCESSAT => EntryAction::Rewrite {
+            path_reg: 1,
+            follow: Follow::FollowLast,
+        },
+        NR_READLINKAT | NR_MKDIRAT | NR_UNLINKAT | NR_RENAMEAT | NR_RENAMEAT2 | NR_LINKAT
+        | NR_FCHMODAT | NR_UTIMENSAT => EntryAction::Rewrite {
+            path_reg: 1,
+            follow: Follow::NoFollowLast,
+        },
+        NR_SYMLINKAT => EntryAction::Rewrite {
+            path_reg: 2,
+            follow: Follow::NoFollowLast,
+        },
         NR_EXECVEAT => EntryAction::Cancel(-ENOSYS),
         _ => EntryAction::Pass,
+    }
+}
+
+pub(crate) fn path_args(nr: u64, flags: u64) -> Vec<PathArg> {
+    match nr {
+        NR_OPENAT => vec![PathArg {
+            dirfd_reg: Some(0),
+            path_reg: 1,
+            follow: if flags & O_NOFOLLOW != 0 {
+                Follow::NoFollowLast
+            } else {
+                Follow::FollowLast
+            },
+        }],
+        NR_NEWFSTATAT => vec![PathArg {
+            dirfd_reg: Some(0),
+            path_reg: 1,
+            follow: if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                Follow::NoFollowLast
+            } else {
+                Follow::FollowLast
+            },
+        }],
+        NR_STATX => vec![PathArg {
+            dirfd_reg: Some(0),
+            path_reg: 1,
+            follow: if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                Follow::NoFollowLast
+            } else {
+                Follow::FollowLast
+            },
+        }],
+        NR_CHDIR | NR_TRUNCATE => vec![PathArg {
+            dirfd_reg: None,
+            path_reg: 0,
+            follow: Follow::FollowLast,
+        }],
+        NR_FACCESSAT => vec![PathArg {
+            dirfd_reg: Some(0),
+            path_reg: 1,
+            follow: Follow::FollowLast,
+        }],
+        NR_READLINKAT | NR_MKDIRAT | NR_UNLINKAT | NR_FCHMODAT => vec![PathArg {
+            dirfd_reg: Some(0),
+            path_reg: 1,
+            follow: Follow::NoFollowLast,
+        }],
+        NR_UTIMENSAT => vec![PathArg {
+            dirfd_reg: Some(0),
+            path_reg: 1,
+            follow: if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                Follow::NoFollowLast
+            } else {
+                Follow::FollowLast
+            },
+        }],
+        NR_SYMLINKAT => vec![PathArg {
+            dirfd_reg: Some(1),
+            path_reg: 2,
+            follow: Follow::NoFollowLast,
+        }],
+        NR_RENAMEAT | NR_RENAMEAT2 | NR_LINKAT => vec![
+            PathArg {
+                dirfd_reg: Some(0),
+                path_reg: 1,
+                follow: Follow::NoFollowLast,
+            },
+            PathArg {
+                dirfd_reg: Some(2),
+                path_reg: 3,
+                follow: Follow::NoFollowLast,
+            },
+        ],
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn flags_reg(nr: u64) -> Option<usize> {
+    match nr {
+        NR_OPENAT | NR_STATX | NR_UNLINKAT => Some(2),
+        NR_NEWFSTATAT | NR_UTIMENSAT => Some(3),
+        NR_LINKAT => Some(4),
+        _ => None,
     }
 }
 
@@ -125,8 +239,17 @@ pub(crate) fn resolve_guest(
     path: &[u8],
     follow: Follow,
 ) -> Result<(std::path::PathBuf, String), i64> {
+    resolve_guest_at(paths, paths.cwd(), path, follow)
+}
+
+pub(crate) fn resolve_guest_at(
+    paths: &RuntimePath,
+    start: &str,
+    path: &[u8],
+    follow: Follow,
+) -> Result<(std::path::PathBuf, String), i64> {
     paths
-        .resolve(path, follow)
+        .resolve_at(start, path, follow)
         .map(|resolved| (resolved.host, resolved.guest))
         .map_err(|errno| -(errno as i64))
 }
@@ -136,14 +259,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn openat2_and_dirfd_relative_are_enosys() {
+    fn openat2_is_enosys_and_dirfd_relative_rewrites() {
         assert_eq!(
             classify_entry(NR_OPENAT2, AT_FDCWD, 0, true),
             EntryAction::Cancel(-ENOSYS)
         );
         assert_eq!(
             classify_entry(NR_OPENAT, 3, 0, false),
-            EntryAction::Cancel(-ENOSYS)
+            EntryAction::Rewrite {
+                path_reg: 1,
+                follow: Follow::FollowLast
+            }
         );
     }
 
@@ -174,6 +300,13 @@ mod tests {
         assert_eq!(
             classify_entry(NR_EXECVEAT, AT_FDCWD, 0, true),
             EntryAction::Cancel(-ENOSYS)
+        );
+        assert_eq!(
+            classify_entry(NR_MKDIRAT, AT_FDCWD, 0, true),
+            EntryAction::Rewrite {
+                path_reg: 1,
+                follow: Follow::NoFollowLast
+            }
         );
     }
 
