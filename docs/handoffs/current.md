@@ -1,61 +1,65 @@
-# Handoff: Threads, clone races, execve from a non-leader thread, and signals
+# Handoff: Unix sockets, `SCM_RIGHTS`, and `openat2` emulation if a guest needs it
 
-**Status:** done  
+**Status:** spec  
 **Created:** 2026-12-31  
 **Design agent:** spec complete  
-**Developer agent:** complete
+**Developer agent:** pending
 
-The parent issue currently points Spec at `README.md`. The `ptrace-threads` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Threads, clone races, `execve` from a non-leader thread, signals". The implementable contract is this handoff, plus the design sources named below.
+The parent issue currently points Spec at `README.md`. The `ptrace-unix-sockets` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Unix sockets, `SCM_RIGHTS`, `openat2` emulation if a guest needs it". The implementable contract is this handoff, plus the design sources named below.
 
-`PtraceBackend::exec` already runs a static or dynamic aarch64 guest, or a shebang whose interpreter resolves to one of those. It rewrites dirfd and `AT_FDCWD` paths, returns guest `getcwd`, emulates hard links, presents virtual uid 0 when `fake_root` is set, patches `stat` from the sidecar, emulates refused `chown` and `mknod`, repairs Android seccomp `SIGSYS`, and answers `/proc/self/exe`. It still traces one TID. An extra process or thread ends `exec` with `unexpected extra process or thread` and kills the tree. `waitpid` waits only on the original child pid. Ptrace options are `TRACESYSGOOD`, `EXITKILL`, and `TRACEEXEC`. `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK` stay off. Scratch is one 8 KiB slot. `clone` and `clone3` pass through. `--backend native` is rejected.
+`PtraceBackend::exec` already runs a static or dynamic aarch64 guest, or a shebang whose interpreter resolves to one of those. It rewrites dirfd and `AT_FDCWD` paths, returns guest `getcwd`, emulates hard links, presents virtual uid 0 when `fake_root` is set, patches `stat` from the sidecar, emulates refused `chown` and `mknod`, repairs Android seccomp `SIGSYS`, follows every TID, keeps per-TID scratch, lets a non-leader thread `execve`, and delivers ordinary signals. Pathname `AF_UNIX` `bind`, `connect`, `sendto`, and `sendmsg` still pass through, so a guest socket node can appear on the host filesystem. `getsockname`, `getpeername`, `accept4`, `recvfrom`, and `recvmsg` still return host paths when the kernel fills a pathname address. Trapped `accept` still returns `-ENOSYS`. `openat2` is still cancelled with `-ENOSYS`. `--backend native` is rejected.
 
-The skill’s canonical branch is `feature/ptrace-threads`. This spec PR uses `cursor/ptrace-threads-spec`.
+The skill’s canonical branch is `feature/ptrace-unix-sockets`. This spec PR uses `cursor/ptrace-unix-sockets-spec`.
 
-The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-31. Those choices are locked below. No open decisions remain. The decision record is [docs/decisions/015-ptrace-threads.md](../decisions/015-ptrace-threads.md).
+The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, and D7 A on 2026-12-31. Those choices are locked below. No open decisions remain. The decision record is [docs/decisions/016-ptrace-unix-sockets.md](../decisions/016-ptrace-unix-sockets.md).
 
 ## GitHub tracking
 
 | Field | Value |
 |-------|-------|
-| Feature id | `ptrace-threads` |
-| Parent issue | #96 — https://github.com/SpektrNO/graft/issues/96 |
-| Open tasks | none. Spec #97, oci #98, runtime #99, backend #100, cli #101, verify #102, and docs #103 are done. Parent feature: #96 stays open until this implementation lands. |
+| Feature id | `ptrace-unix-sockets` |
+| Parent issue | #104 — https://github.com/SpektrNO/graft/issues/104 |
+| Open tasks | `oci` (#106), `runtime` (#107), `backend` (#108), `cli` (#109), `verify` (#110), `docs` (#111). Spec #105 is done. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
-There is no `audit` task. Parent feature: #96. The parent issue stays open until implementation lands.
+There is no `audit` task. Parent feature: #104. The parent issue stays open until implementation lands.
 
 ## Intent
 
-After this feature, a guest under `PtraceBackend::exec` can create threads, fork, and vfork; the tracer follows every new TID, keeps per-TID syscall and scratch state, lets a non-leader thread `execve`, and delivers ordinary signals, including `SIGINT` and `SIGTERM`.
+After this feature, a guest under `PtraceBackend::exec` can bind, connect, and exchange pathname Unix sockets inside the guest tree, pass a directory fd with `SCM_RIGHTS` and then `openat` relative to that fd, and survive `accept` on Android because the tracer rewrites that call to `accept4`. `openat2` stays cancelled with `-ENOSYS`.
 
 ## Goal
 
-Prove multi-task tracing on a phone before Unix sockets. Alpine `sh` forks. glibc starts threads. `make -j` races clone stops. Phase 2 exit item 5 names threaded opens and `SIGINT` / `SIGTERM`. This slice is Phase 2 milestone 7. ADR 014 left one TID here.
+Prove pathname Unix sockets and fd passing on a phone after threads. Alpine `sh` and many package scripts talk over `/tmp` sockets. glibc calls `accept`. Plan Decision 4 made `/proc/<tid>/fd` the source of truth because `SCM_RIGHTS` installs an fd with no `open` in the receiver. This slice is Phase 2 milestone 8. ADR 011 left trapped `accept` as `-ENOSYS` here. ADR 010 through ADR 015 left `openat2` cancelled with `-ENOSYS`.
 
 ## Scope
 
 In scope for this feature:
 
-- Wait for every traced TID with `waitpid(-1, ..., __WALL)`.
-- Enable `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK` (D1 A), set the same options on each new TID, and keep a pending-stop map for a child stop that arrives before the clone, fork, or vfork event.
-- Give each live TID per-thread syscall state and a private scratch slot. Share one mapping inside a `CLONE_VM` group. Allocate a new mapping for a new address space.
-- Handle `execve` from a non-leader thread: surviving TID becomes the leader, vanished TIDs drop, scratch is allocated again after `PTRACE_EVENT_EXEC`.
-- Deliver ordinary signals. Repair `SIGSYS` as ADR 011 and ADR 014 already do. Leave kernel restart codes alone.
+- Translate a pathname `AF_UNIX` address on `bind`, `connect`, `sendto`, and `sendmsg`. Detranslate a pathname address on `getsockname`, `getpeername`, `accept4`, `recvfrom`, and `recvmsg`. Leave `sendmmsg` and `recvmmsg` on the kernel path unless a named guest test fails (D1 A).
+- Leave an abstract address (leading NUL) and an unnamed address (`addrlen` 2) unchanged.
+- Leave `AF_INET`, `AF_INET6`, and other non-`AF_UNIX` families unchanged. Containers still share Android’s network.
+- At the `accept` entry stop, rewrite the call to `accept4` with flags 0, then detranslate the peer address (D2 A).
+- Keep `/proc/<tid>/fd` as the source of truth after `SCM_RIGHTS`. A relative `openat` on a received directory fd must reverse-map.
+- Keep cancelling `openat2` with `-ENOSYS` (D3 A). Incomplete emulation returns `-ENOSYS`.
+- When a translated host path does not fit `sun_path`, bind or connect through a short alias and detranslate that alias back to the guest path (D4 A).
+- On a reverse-map miss, replace the returned address with an unnamed `AF_UNIX` address (D5 A).
+- Leave `SO_PEERCRED` and `SCM_CREDENTIALS` as kernel values (D6 A).
 - Host tests, an ignored device test that calls the backend directly, an ADR, and a lesson.
 
 Design sources:
 
-- [docs/feature-backlog.md](../feature-backlog.md) rows `ptrace-fake-root`, `ptrace-threads`, `ptrace-unix-sockets`, and `cli-backend-select`, and the Phase 2 gate
-- [docs/oci-android-runner-plan.md](../oci-android-runner-plan.md) Decision 2, Decision 3, Decision 4, Decision 6, Section 5.1, Section 5.3, and Phase 2 milestone 7
-- [docs/decisions/010-ptrace-path-slice.md](../decisions/010-ptrace-path-slice.md), [docs/decisions/011-ptrace-sigsys.md](../decisions/011-ptrace-sigsys.md), [docs/decisions/012-ptrace-loader-exec.md](../decisions/012-ptrace-loader-exec.md), [docs/decisions/013-ptrace-vfs.md](../decisions/013-ptrace-vfs.md), and [docs/decisions/014-ptrace-fake-root.md](../decisions/014-ptrace-fake-root.md)
-- [docs/learn/signals-and-threads.md](../learn/signals-and-threads.md), [docs/learn/scratch-memory.md](../learn/scratch-memory.md), [docs/learn/aarch64-ptrace-tracer.md](../learn/aarch64-ptrace-tracer.md), [docs/learn/ptrace-fake-root.md](../learn/ptrace-fake-root.md), [docs/learn/ptrace-sigsys.md](../learn/ptrace-sigsys.md)
+- [docs/feature-backlog.md](../feature-backlog.md) rows `ptrace-threads`, `ptrace-unix-sockets`, and `cli-backend-select`, and the Phase 2 gate
+- [docs/oci-android-runner-plan.md](../oci-android-runner-plan.md) Decision 2, Decision 3, Decision 4, Decision 6, Section 5.1, Section 5.5, Section 5.6, and Phase 2 milestone 8
+- [docs/decisions/010-ptrace-path-slice.md](../decisions/010-ptrace-path-slice.md), [docs/decisions/011-ptrace-sigsys.md](../decisions/011-ptrace-sigsys.md), [docs/decisions/012-ptrace-loader-exec.md](../decisions/012-ptrace-loader-exec.md), [docs/decisions/013-ptrace-vfs.md](../decisions/013-ptrace-vfs.md), [docs/decisions/014-ptrace-fake-root.md](../decisions/014-ptrace-fake-root.md), and [docs/decisions/015-ptrace-threads.md](../decisions/015-ptrace-threads.md)
+- [docs/learn/unix-sockets-and-scm-rights.md](../learn/unix-sockets-and-scm-rights.md), [docs/learn/fd-and-cwd-tracking.md](../learn/fd-and-cwd-tracking.md), [docs/learn/ptrace-vfs.md](../learn/ptrace-vfs.md), [docs/learn/ptrace-sigsys.md](../learn/ptrace-sigsys.md), [docs/learn/ptrace-threads.md](../learn/ptrace-threads.md)
 - [README.md](../../README.md), [CONTRIBUTING.md](../../CONTRIBUTING.md)
 - The recorded phone probe below
 
 ## Gates and the recorded phone probe
 
-The loader-exec handoff recorded this `graft selftest --probe` result. Every required check passed. This spec does not invent additional probe results. The assignment for this spec reported that `device_fake_root` passed after PR 185.
+The loader-exec handoff recorded this `graft selftest --probe` result. Every required check passed. This spec does not invent additional probe results. The assignment for this spec reported that `device_threads` passed after PR 196.
 
 ```text
 probe.version=1
@@ -77,53 +81,49 @@ Allowed: `openat2` (`-22`), `faccessat2` (`-22`), `fchmodat2` (`-22`), `close_ra
 Facts this feature uses from that record:
 
 - The phone is aarch64 Android 17, 4 KB pages, seccomp filter mode.
-- `clone3` is allowed on this phone and returned `-EINVAL` for the probe’s empty arguments. A later device can still trap it.
-- `clone`, `fork`, `vfork`, `wait4`, `waitid`, `kill`, and signal syscalls were not probe candidates. This spec does not claim a trap result for them.
-- `rseq` and `set_robust_list` trap. Glibc thread start needs those repairs, which ADR 011 already provides.
+- `accept` traps with `SIGSYS` on this phone. `accept4` was not a probe candidate. This spec does not claim a trap result for `accept4`. Plan Decision 6 and ADR 011 treat `accept4` as the Android accept call.
+- `openat2` is allowed on this phone and returned `-EINVAL` for the probe’s empty arguments. Path slice still cancels it so an untranslated open cannot reach a host path.
+- `bind`, `connect`, `sendto`, `sendmsg`, `getsockname`, `getpeername`, `recvfrom`, `recvmsg`, `sendmmsg`, and `recvmmsg` were not probe candidates. This spec does not claim a trap result for them.
+- The probe did not measure pathname Unix sockets, `sun_path` length, `SCM_RIGHTS`, or `/proc/<tid>/fd` of a received directory fd.
 - This recorded phone is 4 KB. `ops-device-matrix` still collects a 16 KB device.
-- The probe did not measure `TRACECLONE`, a child `SIGSTOP` race, or signal delivery during `exec`.
 
 ## Requirements from the design plan
 
 These are given and are not open:
 
-1. Phase 2 milestone 7 is threads, clone races, `execve` from a non-leader thread, and signals (Section 7).
-2. Inject one anonymous mapping per address space (`CLONE_VM` group). Give each live TID a private slot. Slot index is a dense id of the TID inside the `mm`. A TID keeps its slot from syscall entry until that TID’s syscall-exit stop (Decision 2).
-3. `execve` replaces the address space. Drop the mapping on `PTRACE_EVENT_EXEC` and allocate again at the next stop. A failed `execve` keeps the old mapping (Decision 2).
-4. `fork` / `clone` without `CLONE_VM` gets a new `mm` and a new mapping. `CLONE_VM` shares the mapping and the slot table (Decision 2).
-5. Do not write rewritten paths below `sp`. Stack scratch is not the default (Decision 2).
-6. Cancel with `NT_ARM_SYSTEM_CALL` `-1` and always set `x0`. Do not synthesize `-ERESTARTSYS` / `-ERESTARTNOINTR` / `-ERESTART_RESTARTBLOCK`. If a real syscall exits with one of those, leave registers alone so `SA_RESTART` works (Decision 3).
-7. `/proc/<tid>/fd` and `/proc/<tid>/cwd` stay the source of truth. Reads use the TID that stopped (Decision 4).
-8. Loop with `waitpid(-1, &status, __WALL)` (Section 5.1).
-9. Per-TID state is at least `Running` and `InSyscall { nr, orig_args, skip }`, plus a pending-stop map for a child `SIGSTOP` that arrives before `PTRACE_EVENT_CLONE` / `FORK` (Section 5.1).
-10. One tracer thread owns all mutation. Tracee threads may run in parallel (Section 5.1).
-11. `CLONE_VFORK` means the parent waits until the child execs or exits. The tracer must not assume the parent is runnable during that window (plan lesson notes; Section 5.1).
-12. `openat2` stays cancelled with `-ENOSYS`. Emulation stays with `ptrace-unix-sockets`.
-13. `execveat` stays cancelled with `-ENOSYS`.
-14. Unsafe ptrace code lives only in `backend-ptrace/src/sys/`. `oci-core` stays free of ptrace.
-15. The native backend is a compatibility shim. Do not describe Graft as a security sandbox.
-16. `--backend native` stays rejected until `cli-backend-select`.
-17. `ptrace-private-net` and `ptrace-sysv-shm` start after Phase 2 exit and `cli-backend-select`. They are out of this spec.
-18. Seccomp acceleration stays off until native exit tests pass.
-19. Repair Decision 6 stubs only on `SIGSYS`. An allowed call keeps the kernel result, except the fake-root intercepts ADR 014 already locked.
-20. Fake-root credentials, sidecar `stat` patch, and `chown` / `mknod` stay as ADR 014 implemented them. This slice makes that state follow threads and child processes according to the locked D3 choice.
-21. Path-slice rewrite, `SIGSYS` repair, loader exec, VFS, and fake root stay.
+1. Phase 2 milestone 8 is Unix sockets, `SCM_RIGHTS`, and `openat2` emulation if a guest needs `RESOLVE_IN_ROOT` (Section 7).
+2. Translate `bind`, `connect`, `sendto`, and `sendmsg` for `AF_UNIX` pathnames. Detranslate `getsockname`, `getpeername`, `accept`, `recvfrom`, and `recvmsg` (Decision 6).
+3. Abstract addresses are not filesystem paths. Do not rewrite a leading-NUL name as a guest path (lesson [unix-sockets-and-scm-rights.md](../learn/unix-sockets-and-scm-rights.md)).
+4. `/proc/<tid>/fd` stays the source of truth. `SCM_RIGHTS` is why a syscall-only fd table is the wrong default (Decision 4).
+5. `selftest` must cover `SCM_RIGHTS` then a relative open (Decision 4). Phase 2 exit item 5 names `SCM_RIGHTS`.
+6. If an OEM policy denies the child’s `/proc/<tid>/fd`, fall back as ADR 013 D3 A already does, and fail the `SCM_RIGHTS` selftest rather than guessing (Decision 4).
+7. `pidfd_getfd` stays `-ENOSYS` (Decision 4).
+8. `openat2` with `RESOLVE_IN_ROOT` or `RESOLVE_BENEATH` must not be flattened carelessly. If emulation is incomplete, return `ENOSYS` and let libc use `openat` (Section 5.5).
+9. Scratch stays remote `mmap` rewrite. Do not write rewritten socket addresses below `sp` (Decision 2).
+10. Cancel with `NT_ARM_SYSTEM_CALL` `-1` and always set `x0`. To change `accept` into `accept4`, write `NT_ARM_SYSTEM_CALL` with the new number (Decision 3).
+11. Per-TID scratch slots, `waitpid(-1, __WALL)`, clone follow, and signal forwarding stay as ADR 015 locked them.
+12. Path rewrite still uses the stopped TID’s cwd and fds.
+13. Unsafe ptrace code lives only in `backend-ptrace/src/sys/`. `oci-core` stays free of ptrace.
+14. The native backend is a compatibility shim. Do not describe Graft as a security sandbox.
+15. `--backend native` stays rejected until `cli-backend-select`.
+16. `ptrace-private-net` and `ptrace-sysv-shm` start after Phase 2 exit and `cli-backend-select`. They are out of this spec.
+17. Seccomp acceleration stays off until native exit tests pass.
+18. Repair Decision 6 stubs only on `SIGSYS`, except the D2 A `accept` rewrite at entry. An allowed call keeps the kernel result, except the fake-root intercepts ADR 014 already locked.
+19. Path-slice rewrite, `SIGSYS` repair, loader exec, VFS, fake root, and threads stay.
+20. `execveat` stays cancelled with `-ENOSYS`.
+21. Until `ptrace-private-net`, containers share Android’s network. This slice does not rewrite `AF_INET` or `AF_INET6` addresses.
 
 ## Established behavior
 
 1. `graft` parses `run`, `ps`, `logs`, `stop`, `rm`, `tui`, and `selftest --probe`. `--backend native` is rejected as not available yet.
-2. `RuntimeSpec` already carries `rootfs`, `entrypoint_argv`, `env`, `cwd`, `binds`, `fake_root`, and `meta_db`. No field names a thread or process limit.
-3. `PtraceBackend::exec` starts one guest child. The child calls `setsid`, `PTRACE_TRACEME`, and `SIGSTOP`. The parent sets `TRACESYSGOOD | EXITKILL | TRACEEXEC`.
-4. `GuestChild::wait` calls `waitpid(self.pid, ..., __WALL)`. Register, memory, resume, and procfs helpers use that same original pid.
-5. After the guest has started, `task_count() > 1` makes `exec` return `unexpected extra process or thread` and kill the tree. `descendant_count` counts `/proc/<pid>/task` plus other processes whose parent is that pid.
-6. `classify_entry` does not name `clone` or `clone3`. Both pass through. A trapped `clone3` returns `-ENOSYS`. An allowed `clone3` is not cancelled at entry. The existing host test `allowed_clone3_is_not_cancelled_at_entry` and `extra_task_kills_the_tree` record that one-TID rule.
-7. Scratch is `SLOT_COUNT = 1`. The mapping grows when a rewritten `execve` does not fit. `slot_addr` returns the base.
-8. Session state is one set of syscall flags, one pending cancel, one guest cwd, one `exe_guest`, one `VirtualCreds`, and one sidecar index. `is_exe_name` compares `/proc/<pid>/exe` against `self.tracee.pid()`, which is the original child.
-9. Ordinary ptrace signal stops currently resume with that signal, except startup `SIGSTOP`. `SIGSYS` with `si_code == SYS_SECCOMP` is repaired. The tracer does not catch `SIGINT` or `SIGTERM` in the Graft process. The guest child left the terminal process group with `setsid`, so a terminal Ctrl-C does not reach that child by process group.
-10. `backend-proot` forwards `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` when `si_code` is not `SI_KERNEL`.
-11. Guest `execve` is rewritten for the one TID. A later guest `execve` that returns `EACCES` still returns that errno to the guest, as ADR 012 records.
-12. Device tests live in `crates/cli/tests/device_*.rs`, are ignored by default, and refuse to run on a non-aarch64 host. `device_fake_root` is the latest of those tests.
-13. Earlier features passed `verify` on host tests and recorded phone checks as manual when a phone run was required.
+2. `RuntimeSpec` already carries `rootfs`, `entrypoint_argv`, `env`, `cwd`, `binds`, `fake_root`, and `meta_db`. No field names a socket root or an abstract-namespace prefix.
+3. `PtraceBackend::exec` follows every TID. Options include `TRACECLONE`, `TRACEFORK`, `TRACEVFORK`, and `TRACEEXEC`. Scratch has one slot per live TID.
+4. `classify_entry` rewrites the VFS and fake-root path calls. Socket syscalls other than trapped `accept` pass through. `openat2` and `execveat` cancel with `-ENOSYS`.
+5. `seccomp::repair(202)` returns `-ENOSYS`. Host tests `accept_is_enosys` and `trapped_accept_is_repaired_as_enosys` record that ADR 011 rule.
+6. `RuntimePath::resolve`, `resolve_at`, and `to_guest` already turn a guest path into a host path and reverse-map a host path. `oci-core` stays free of ptrace.
+7. `procfs::classify_fd_link` treats `socket:[…]` as `NoPath`. A directory fd still reverse-maps from its host path.
+8. Device tests live in `crates/cli/tests/device_*.rs`, are ignored by default, and refuse to run on a non-aarch64 host. `device_threads` is the latest of those tests.
+9. Earlier features passed `verify` on host tests and recorded phone checks as manual when a phone run was required. This assignment reports that `device_threads` passed after PR 196.
 
 ## Locked prior decisions
 
@@ -131,13 +131,14 @@ Do not reopen these:
 
 - Device test only. `graft run --backend native` stays rejected until `cli-backend-select`.
 - Scratch is remote `mmap` rewrite and replay. Stack scratch is not the default.
-- `openat2` stays cancelled with `-ENOSYS`.
 - `execveat` stays cancelled with `-ENOSYS`.
 - Repair unnamed traps only on `SIGSYS`.
 - Sidecar v1 bytes stay as ADR 002 locked them.
 - Hard-link backing files stay `.graft-hl.` names.
-- Path-slice, `SIGSYS` repair, loader exec, VFS, and fake root stay.
+- Path-slice, `SIGSYS` repair, loader exec, VFS, fake root, and threads stay.
 - Guest pids stay the real kernel ids. This feature does not add a pid namespace.
+- Procfs stays the source of truth for dirfd lookup. ADR 013 D3 A fallback stays.
+- `pidfd_getfd` stays `-ENOSYS`.
 
 ## Crate contract
 
@@ -145,29 +146,29 @@ Exact internal names may vary. The public entry points below must exist.
 
 ### `oci-core`
 
-No change. Path resolution, reverse-map, and the sidecar index already exist. Task #98 is a no-op unless a later locked choice names a new helper.
+No change. Path resolution and reverse-map already exist. Task #106 is a no-op.
 
 ### `runtime-api`
 
-No change. Task #99 is a no-op.
+No change. Task #107 is a no-op.
 
 ### `backend-ptrace`
 
 | Field / API | Type | Source | Notes |
 |-------------|------|--------|-------|
-| `PtraceBackend::exec` | `RuntimeBackend` | tests, later CLI | Fake-root slice plus this multi-task slice. |
-| per-TID table | module or session state | tracer loop | Host-testable `Running` / `InSyscall`, pending-stop map, dense scratch slot. No ptrace in the bookkeeping helpers. |
-| `syscalls` | module | tracer | `clone` / `clone3` classification and flag decode. Path rewrite still uses the stopped TID’s cwd and fds. |
-| `seccomp` | module | `SIGSYS` | Existing table. A trap on a non-leader TID is repaired for that TID. |
-| `tracer` | module | `exec` | `waitpid(-1, __WALL)`, clone/fork/vfork events, per-TID rewrite, non-leader `execve`, and signal delivery. |
-| `scratch` | module | tracer | More than one slot. Grow the mapping when the live TID count needs it. |
-| `sys` | module | wait, options, event messages | `PTRACE_O_TRACECLONE`, `TRACEFORK`, and `TRACEVFORK` (D1 A). `PTRACE_GETEVENTMSG` for the new TID. Wait returns the stopped TID. |
+| `PtraceBackend::exec` | `RuntimeBackend` | tests, later CLI | Threads slice plus this socket slice. |
+| `syscalls` | module | tracer | Classify pathname `AF_UNIX` calls. Decode `sockaddr_un`. Abstract and unnamed addresses stay untranslated. Path rewrite still uses the stopped TID’s cwd. |
+| `seccomp` | module | `SIGSYS` | D2 A rewrites `accept` at entry, so this slice does not keep the ADR 011 `-ENOSYS` repair for that call. Other named repairs stay. |
+| `tracer` | module | `exec` | Read guest `sockaddr` and `msghdr`, write rewritten addresses into that TID’s scratch slot, keep a D4 A alias table, detranslate returned addresses, and keep `SCM_RIGHTS` on the kernel path. |
+| `scratch` | module | tracer | Existing per-TID slots. A rewritten `sockaddr_un` and a rewritten host path must fit. Grow the mapping when they do not, as ADR 012 and ADR 015 already do. |
+| `procfs` | module | dirfd lookup | Unchanged source of truth after `SCM_RIGHTS`. |
+| `sys` | module | registers, memory, syscall number | `NT_ARM_SYSTEM_CALL` rewrites `accept` to `accept4` (D2 A). |
 
 `unsafe` remains denied outside `sys/`. `elf.rs` stays free of ptrace.
 
 ### `graft` (cli)
 
-No parser change. Add `crates/cli/tests/device_threads.rs`. `--backend native` stays rejected.
+No parser change. Add `crates/cli/tests/device_unix_sockets.rs`. `--backend native` stays rejected.
 
 ### Other crates
 
@@ -181,27 +182,28 @@ Host tests need no `proot`, image pull, or network.
 
 On every host, in `backend-ptrace`, with scripted or pure helpers:
 
-- A pending `SIGSTOP` for an unknown TID is stored. The matching clone or fork event then applies that stop.
-- A clone event with no pending stop creates per-TID state and waits for the new TID’s first stop.
-- Two TIDs in one `CLONE_VM` group receive different scratch slots. Each slot stays reserved until that TID’s exit stop.
-- A TID’s syscall state is not advanced by another TID’s stop.
-- `clone` flags decode `CLONE_VM`, `CLONE_THREAD`, and `CLONE_VFORK` from the aarch64 `clone` argument.
-- `clone3` flags decode from a `clone_args` buffer whose first field is `flags`.
-- A trapped `clone3` is still repaired as `-ENOSYS`.
-- An allowed `clone3` is not cancelled at entry.
-- `openat2` is still cancelled with `-ENOSYS`.
+- An absolute pathname `AF_UNIX` address translates to the host path under the rootfs or a bind.
+- A relative pathname `AF_UNIX` address resolves against the stopped process guest cwd.
+- An abstract address (leading NUL) is left unchanged.
+- An unnamed address (`addrlen` 2) is left unchanged.
+- An `AF_INET` address is left unchanged.
+- A returned pathname that reverse-maps becomes the guest path. A reverse-map miss becomes an unnamed `AF_UNIX` address (D5 A).
+- A translated host path that does not fit `sun_path` uses a short alias (D4 A).
+- `openat2` is still cancelled with `-ENOSYS` (D3 A).
 - `execveat` is still cancelled with `-ENOSYS`.
-- `/proc/self/exe` still returns the remembered guest path of the stopped process.
+- `accept` is rewritten to `accept4` at entry (D2 A). The existing host tests that expect trapped `accept` to return `-ENOSYS` are updated.
 - A trapped `rseq` is still repaired.
 - Fake-root `getuid` still returns 0 when `fake_root` is true.
+- `/proc/self/exe` still returns the remembered guest path of the stopped process.
 - A syscall exit of `-ERESTARTSYS` leaves registers unchanged.
 
 On aarch64 hosts only, a real `exec` of a small guest:
 
 - The path-slice containment check still holds.
-- The guest can create a thread and a child process, open a file from more than one TID, and exit 0 (D1 A).
-- A non-leader `execve` replaces the thread group and the surviving guest still sees guest paths.
-- An ordinary signal reaches a guest handler (D4 A).
+- A guest can bind a pathname socket under `/tmp`, connect to it, and read a guest `getsockname`.
+- `accept` is rewritten to `accept4` and no longer returns `-ENOSYS` (D2 A).
+- A child can pass a directory fd with `SCM_RIGHTS`; the parent `openat`s a file relative to that received fd.
+- An abstract socket still connects.
 
 Because the development machine is x86_64, `verify` also type-checks:
 
@@ -215,49 +217,53 @@ The Android check of `backend-ptrace` needs the NDK C compiler because the crate
 
 ## Device test
 
-File: `crates/cli/tests/device_threads.rs`. One test named `device_threads`, marked `#[test]` and `#[ignore = "needs an aarch64 Termux device"]`.
+File: `crates/cli/tests/device_unix_sockets.rs`. One test named `device_unix_sockets`, marked `#[test]` and `#[ignore = "needs an aarch64 Termux device"]`. D7 A sets the guest depth.
 
 ```bash
-cargo test -p graft --test device_threads -- --ignored --nocapture
+cargo test -p graft --test device_unix_sockets -- --ignored --nocapture
 ```
 
 Steps inside the test (D7 A):
 
 1. Fail immediately unless `cfg!(target_arch = "aarch64")`.
-2. Create a temporary rootfs with `/etc/hostname` and the checked-in freestanding static guest. Bind host `/proc` at guest `/proc`. Set `fake_root: true`. Do not use `proot` or `--backend native`.
-3. Call `PtraceBackend::exec`. The guest starts a `CLONE_VM | CLONE_THREAD` thread. Both TIDs `openat` `/etc/hostname` and write a result line. The leader joins. `gettid` of the worker differs from `getpid`. The open succeeds.
-4. The guest forks, the child writes its own result, the parent `wait4`s, and both lines appear (D1 A).
-5. A worker thread that is not the leader `execve`s a second static image in the same rootfs. That image writes a result and exits 0. Sibling threads are gone.
-6. The guest installs a handler and receives an injected signal from the D4 A forwarded set. The handler runs.
-7. A second `exec` runs the existing path-slice containment check: opening `/system/bin/sh` must observe `ENOENT` when that path is absent from the rootfs. A child or thread that tries the same open must also observe `ENOENT`.
-8. Print `device.page_size`. Assert the results. Print enough to save.
+2. Create a temporary rootfs with `/etc/hostname`, `/tmp`, and the checked-in freestanding static guest. Bind host `/proc` at guest `/proc`. Set `fake_root: true`. Do not use `proot` or `--backend native`.
+3. Call `PtraceBackend::exec`. The guest binds `/tmp/graft.sock`, listens, and a forked child connects. The socket node exists under the rootfs `/tmp`, not as a host path outside the guest tree.
+4. `getsockname` of the listening fd returns a guest path. The guest must not observe the host rootfs prefix.
+5. The parent calls `accept`. The tracer rewrites that call to `accept4` (D2 A). The peers exchange one payload byte.
+6. The child opens `/etc` and sends that directory fd with `SCM_RIGHTS`. The parent receives the fd, `openat`s `hostname` relative to it, and reads the file. The parent never called `open` on that directory.
+7. The guest connects an abstract `AF_UNIX` socket and exchanges one payload byte.
+8. `openat2` of `/etc/hostname` still returns `-ENOSYS` (D3 A).
+9. A second `exec` runs the existing path-slice containment check: opening `/system/bin/sh` must observe `ENOENT` when that path is absent from the rootfs. Binding `/system/bin/graft.sock` must also fail when that guest path does not exist in the rootfs.
+10. Print `device.page_size`. Assert the results. Print enough to save.
 
-The test needs neither network access nor a pulled image. Keep `device_path_slice`, `device_sigsys`, `device_loader_exec`, `device_vfs`, and `device_fake_root` as regressions.
+The test needs neither network access nor a pulled image. Keep `device_path_slice`, `device_sigsys`, `device_loader_exec`, `device_vfs`, `device_fake_root`, and `device_threads` as regressions.
 
 ## Acceptance criteria
 
 Host tests must cover at least the following.
 
-1. **Multi-TID wait:** `exec` follows threads, fork, and vfork (D1 A). An extra accepted task no longer ends `exec` with `unexpected extra process or thread`.
-2. **Clone race:** a child `SIGSTOP` that arrives before the clone, fork, or vfork event is held in the pending-stop map and applied when the event arrives. The new TID is not left stopped forever.
-3. **Scratch:** `CLONE_VM` threads share one mapping and use distinct slots. A new address space gets a new mapping. `execve` drops the old mapping and allocates again. Failed `execve` keeps the old mapping. The mapping grows when live TIDs need more slots (D8 A).
-4. **Per-TID rewrite:** a relative `openat` on a worker TID uses that TID’s dirfd and the process guest cwd. Two TIDs in flight do not overwrite each other’s rewritten paths.
-5. **Non-leader `execve`:** a successful `execve` from a non-leader drops sibling TID state, keeps the execing TID as the new leader, rewrites the path, and answers `/proc/self/exe` with the new guest path. A failed `execve` leaves every thread in place.
-6. **clone3:** a trap stays `-ENOSYS`. An allowed `clone3` keeps the kernel result, and a task it creates is followed like `clone` (D2 A).
-7. **Signals:** ptrace signal-delivery stops resume with that signal, except `SIGSYS` repair and the pre-start `SIGSTOP`. The tracer also catches and injects the D4 A forwarded set into the thread-group leader (D5 A). `SIGSYS` repair still swallows seccomp traps and cancel `SIGSYS`. Restart codes are left alone.
-8. **Shared process state:** threads in one group share guest cwd, fd table, virtual creds, sidecar, and `/proc/self/exe`. A forked child copies that state and then owns its own copies (D3 A).
-9. **Exit of `exec`:** return when the original guest process exits or is killed, then kill and reap remaining traced descendants (D6 A). A worker `exit` does not end `exec` while the process still lives.
-10. **Containment:** a missing guest `/system/bin/sh` does not open from the leader, a worker thread, or a child process.
-11. **Prior slices:** dirfd rewrite, `getcwd`, hard links, fake root, `openat2` cancel, `/proc/self/exe`, loader rewrite, and trapped-call repair still hold.
-12. **CLI:** `--backend native` is still rejected; `graft run` still uses `proot`.
-13. **Boundaries:** `oci-core` stays free of ptrace. `unsafe` in `backend-ptrace` appears only in `src/sys/`. `runtime-api` is unchanged.
-14. **Workspace:** `cargo fmt --all -- --check`, `cargo build --workspace`, and `cargo test --workspace` succeed, and the two aarch64 `cargo check` commands succeed. Device tests are reported as ignored.
+1. **Pathname translate:** `bind`, `connect`, `sendto`, and `sendmsg` rewrite a pathname `AF_UNIX` address to the host path. The socket node is created under the rootfs or a bind.
+2. **Pathname detranslate:** `getsockname`, `getpeername`, `accept4`, `recvfrom`, and `recvmsg` rewrite a returned pathname address to the guest path. After the D2 A rewrite, `accept` does the same.
+3. **Abstract and unnamed:** a leading-NUL address and an `addrlen` 2 address are not rewritten.
+4. **Other families:** an `AF_INET` or `AF_INET6` address is not rewritten.
+5. **Relative pathname:** a relative `sun_path` resolves against the stopped process guest cwd.
+6. **`SCM_RIGHTS`:** after `recvmsg`, `/proc/<tid>/fd/<n>` of the received directory fd reverse-maps, and a relative `openat` on that fd succeeds.
+7. **`accept`:** at entry, rewrite `accept` to `accept4` with flags 0 (D2 A). Returning `-ENOSYS` is no longer the rule. The existing host tests that expect `-ENOSYS` are updated to match.
+8. **`openat2`:** still cancelled with `-ENOSYS` (D3 A).
+9. **`sun_path` length:** a translated host path that does not fit uses a short alias, and detranslation returns the guest path (D4 A).
+10. **Reverse-map miss:** a returned pathname that does not reverse-map becomes an unnamed `AF_UNIX` address (D5 A).
+11. **Call set extras:** `sendmmsg` and `recvmmsg` stay on the kernel path unless a named guest test fails (D1 A). `SO_PEERCRED` and `SCM_CREDENTIALS` stay kernel values (D6 A).
+12. **Containment:** a missing guest `/system/bin/sh` does not open. A bind of a missing guest socket path does not create a host node outside the guest tree.
+13. **Prior slices:** dirfd rewrite, `getcwd`, hard links, fake root, threads, `/proc/self/exe`, loader rewrite, and trapped-call repair still hold.
+14. **CLI:** `--backend native` is still rejected; `graft run` still uses `proot`.
+15. **Boundaries:** `oci-core` stays free of ptrace. `unsafe` in `backend-ptrace` appears only in `src/sys/`. `runtime-api` is unchanged.
+16. **Workspace:** `cargo fmt --all -- --check`, `cargo build --workspace`, and `cargo test --workspace` succeed, and the two aarch64 `cargo check` commands succeed. Device tests are reported as ignored.
 
-Manual device acceptance: on a phone, `cargo test -p graft --test device_threads -- --ignored --nocapture` reports `1 passed`, and its output is saved.
+Manual device acceptance: on a phone, `cargo test -p graft --test device_unix_sockets -- --ignored --nocapture` reports `1 passed`, and its output is saved.
 
 ## How this fits the roadmap
 
-`ptrace-device-probe` measured the phone. `ptrace-path-slice` proved rootfs translation for one static guest. `ptrace-sigsys` repairs Android traps. `ptrace-loader-exec` starts a dynamic guest. `ptrace-vfs` added dirfd resolution, guest cwd, and hard links. `ptrace-fake-root` added virtual credentials. This feature is Phase 2 milestone 7. `ptrace-unix-sockets` adds `accept` repair, `SCM_RIGHTS`, and `openat2` emulation if a guest needs it. `cli-backend-select` lets `graft run --backend native` call this `exec`. `ptrace-private-net` and `ptrace-sysv-shm` stay after Phase 2.
+`ptrace-device-probe` measured the phone. `ptrace-path-slice` proved rootfs translation for one static guest. `ptrace-sigsys` repairs Android traps. `ptrace-loader-exec` starts a dynamic guest. `ptrace-vfs` added dirfd resolution, guest cwd, and hard links. `ptrace-fake-root` added virtual credentials. `ptrace-threads` follows every TID. This feature is Phase 2 milestone 8. `cli-backend-select` lets `graft run --backend native` call this `exec`. `ptrace-private-net` and `ptrace-sysv-shm` stay after Phase 2.
 
 Alpine `sh` and Debian `python3` are later gates. They need this slice. D7 A stops this device test at the freestanding guest.
 
@@ -265,96 +271,98 @@ Alpine `sh` and Debian `python3` are later gates. They need this slice. D7 A sto
 
 | Task | Issue | This feature |
 |------|-------|----------------|
-| `oci` | #98 | **No-op.** Path policy and the sidecar index already exist. |
-| `runtime` | #99 | **No-op.** `RuntimeSpec` needs no new field. |
-| `backend` | #100 | **Implement** multi-TID wait, clone-race handling, per-TID scratch, non-leader `execve`, and signal delivery in `backend-ptrace`. |
-| `cli` | #101 | **Add** `device_threads`. Leave `--backend native` rejected. |
-| `verify` | #102 | **Run** workspace format, build, and test, the aarch64 type-checks, and the acceptance list. Record the phone run as manual. |
-| `docs` | #103 | **Update** README and `docs/learn/ptrace-threads.md`, refresh stale status lines in existing lessons, and keep `docs/decisions/015-ptrace-threads.md` aligned with the implementation. Do not describe Graft as a sandbox. |
+| `oci` | #106 | **No-op.** Path policy and reverse-map already exist. |
+| `runtime` | #107 | **No-op.** `RuntimeSpec` needs no new field. |
+| `backend` | #108 | **Implement** pathname `AF_UNIX` rewrite, the `accept` to `accept4` rewrite, `SCM_RIGHTS` dirfd follow-up, the D4 A alias table, and the D3 A `openat2` cancel in `backend-ptrace`. |
+| `cli` | #109 | **Add** `device_unix_sockets`. Leave `--backend native` rejected. |
+| `verify` | #110 | **Run** workspace format, build, and test, the aarch64 type-checks, and the acceptance list. Record the phone run as manual. |
+| `docs` | #111 | **Update** README and `docs/learn/ptrace-unix-sockets.md`, refresh stale status lines in existing lessons, and keep `docs/decisions/016-ptrace-unix-sockets.md` aligned with the implementation. Do not describe Graft as a sandbox. |
 
 ## Teaching (spec-level)
 
-Implementation must include an instructional document with exercises and examples at `docs/learn/ptrace-threads.md`. It teaches the Rust, Linux kernel, and operating-system ideas behind this feature, in the format of `docs/learn/cli-detach.md`: what the feature is, where it lives, concepts, runnable examples, and exercises with checks. Do not write the lesson during spec.
+Implementation must include an instructional document with exercises and examples at `docs/learn/ptrace-unix-sockets.md`. It teaches the Rust, Linux kernel, and operating-system ideas behind this feature, in the format of `docs/learn/cli-detach.md`: what the feature is, where it lives, concepts, runnable examples, and exercises with checks. Do not write the lesson during spec.
 
 Relationship to existing lessons:
 
-- [signals-and-threads.md](../learn/signals-and-threads.md) stays the concept note. The new lesson shows how Graft’s tracer follows every TID.
-- [scratch-memory.md](../learn/scratch-memory.md) is the prerequisite for per-TID slots.
-- [aarch64-ptrace-tracer.md](../learn/aarch64-ptrace-tracer.md) is the prerequisite for `waitpid`, ptrace options, and per-TID state.
-- [ptrace-fake-root.md](../learn/ptrace-fake-root.md) is the prerequisite for virtual creds that threads in one group must share.
-- [ptrace-sigsys.md](../learn/ptrace-sigsys.md) is the prerequisite for `rseq` and `set_robust_list` at thread start.
+- [unix-sockets-and-scm-rights.md](../learn/unix-sockets-and-scm-rights.md) stays the concept note. The new lesson shows how Graft’s tracer rewrites pathname sockets and why procfs stays authoritative after `SCM_RIGHTS`.
+- [fd-and-cwd-tracking.md](../learn/fd-and-cwd-tracking.md) is the prerequisite for received fds.
+- [ptrace-vfs.md](../learn/ptrace-vfs.md) is the prerequisite for reverse-map and relative `openat`.
+- [ptrace-sigsys.md](../learn/ptrace-sigsys.md) is the prerequisite for trapped `accept`.
+- [ptrace-threads.md](../learn/ptrace-threads.md) is the prerequisite for a forked child that connects and passes an fd.
 
 Concepts the lesson should cover:
 
-- Why a TID is what `waitpid` reports, and why `getpid` returns the TGID.
-- Why `CLONE_VM` shares scratch mapping and still needs a private slot per TID.
-- Why a child `SIGSTOP` can arrive before `PTRACE_EVENT_CLONE`.
-- Why `waitpid` must use `-1` and `__WALL` once more than one TID exists.
-- Why `execve` from a worker kills sibling threads and replaces the address space.
-- Why the guest child called `setsid`, and why the tracer must forward `SIGINT` / `SIGTERM`.
-- Why a syscall restart code must not be overwritten.
-- Why `clone3` may run on this phone and still needs the same follow-up as `clone`.
+- Why a pathname Unix socket is a filesystem path, and why `bind` must create that node inside the guest tree.
+- Why an abstract address is not a guest path.
+- Why `getsockname` must not show the host rootfs prefix.
+- Why Android traps `accept` and why `accept4` is the repair.
+- Why `SCM_RIGHTS` installs an fd with no `open` in the receiver.
+- Why `/proc/<tid>/fd` stays the source of truth after that receive.
+- Why a translated host path can exceed the 108-byte `sun_path`.
+- Why incomplete `openat2` emulation returns `-ENOSYS`.
+- Why `AF_INET` stays unchanged until `ptrace-private-net`.
 
-Include host examples that run with `sh`, `python3`, or `rustc`, and one phone exercise that runs the device test and explains the thread, fork, non-leader `execve`, and signal checks.
+Include host examples that run with `sh`, `python3`, or `rustc`, and one phone exercise that runs the device test and explains the bind, `getsockname`, `SCM_RIGHTS`, abstract-socket, and containment checks.
 
 The `docs` task also:
 
-- Keeps `docs/decisions/015-ptrace-threads.md` aligned with the implementation.
+- Keeps `docs/decisions/016-ptrace-unix-sockets.md` aligned with the implementation.
 - Adds the lesson to `docs/learn/README.md` and updates its `backend-ptrace` status row.
-- Updates stale status lines in `docs/learn/signals-and-threads.md`, `docs/learn/scratch-memory.md`, `docs/learn/aarch64-ptrace-tracer.md`, `docs/learn/ptrace-fake-root.md`, `docs/learn/graft-cli-and-runtime-backend.md`, and `docs/learn/README.md`.
+- Updates stale status lines in `docs/learn/unix-sockets-and-scm-rights.md`, `docs/learn/fd-and-cwd-tracking.md`, `docs/learn/ptrace-vfs.md`, `docs/learn/ptrace-sigsys.md`, `docs/learn/graft-cli-and-runtime-backend.md`, and `docs/learn/README.md`. The concept lesson still says `backend-ptrace` syscall code is a stub; that line is stale.
 
 ## Touchpoints
 
-- Likely edits: `crates/backend-ptrace/src/tracer.rs`, `src/scratch.rs`, `src/syscalls.rs`, `src/procfs.rs`, `src/lib.rs`, `src/sys/` wait and options, a per-TID helper, host tests, and new `crates/cli/tests/device_threads.rs` plus a guest fixture.
-- Docs edits: `README.md`, `docs/decisions/015-ptrace-threads.md`, new `docs/learn/ptrace-threads.md`, and the lessons listed under **Teaching**.
-- Host tests vs device tests: pending-stop, slot assignment, and flag decode run on any host. Real multi-TID `exec` runs on aarch64. Phone `TRACECLONE` and signal delivery are observed on a device.
+- Likely edits: `crates/backend-ptrace/src/tracer.rs`, `src/syscalls.rs`, `src/seccomp.rs`, `src/scratch.rs`, a sockaddr helper, host tests, and new `crates/cli/tests/device_unix_sockets.rs` plus a guest fixture.
+- Docs edits: `README.md`, `docs/decisions/016-ptrace-unix-sockets.md`, new `docs/learn/ptrace-unix-sockets.md`, and the lessons listed under **Teaching**.
+- Host tests vs device tests: sockaddr classify, abstract-address pass-through, and reverse-map run on any host. Real socket `exec` runs on aarch64. Phone `accept` repair and `SCM_RIGHTS` procfs reads are observed on a device.
 - Must not contradict [README.md](../../README.md) workspace boundaries (`oci-core` stays free of ptrace).
 
 Current state (do not pretend stubs work):
 
-- An extra process or thread still ends `exec` with an error.
-- `waitpid` still waits only on the original pid.
-- Scratch still has one slot.
-- `clone` and `clone3` still pass through with no follow-up attach options.
-- Register and procfs helpers still use the original child pid.
-- Path slice, `SIGSYS` repair, loader exec, VFS, and fake root **are** implemented.
+- Pathname `AF_UNIX` calls still pass through.
+- Returned socket pathnames still show host paths.
+- Trapped `accept` still returns `-ENOSYS`.
+- `openat2` is still cancelled with `-ENOSYS`.
+- Path slice, `SIGSYS` repair, loader exec, VFS, fake root, and threads **are** implemented.
 - `--backend native` is rejected.
 - Pull, store, extract, container preparation, `graft run`, `graft tui`, detached containers, and `graft selftest --probe` **are** implemented.
 
 ## Risks
 
-- The x86_64 development machine type-checks aarch64 tracer code and runs the scripted tests. Real multi-TID exec needs an aarch64 host or the phone.
-- The probe did not measure `TRACECLONE`, the child-stop race, or forwarded `SIGINT` during `exec`. The device test is the first record of those on the phone.
-- `GuestChild::wait` today waits only on the original pid. A new TID can stop without the current loop seeing it.
-- Live helpers bind registers, memory, and `/proc/<tid>/fd` to the original pid. A worker TID’s rewrite would otherwise read the leader’s registers.
-- `is_exe_name` currently matches `/proc/<leader>/exe`. A forked child needs its own remembered guest path.
-- One `VirtualCreds` and one guest cwd are correct for threads because D3 A shares them inside the thread group.
-- The guest child called `setsid`. Without tracer forwarding, Ctrl-C may never reach the guest.
-- `inject_mmap` currently waits without naming a TID. Multi-TID inject must not consume another thread’s stop.
-- An allowed `clone3` that creates a thread will currently kill the tree after the extra-task check.
-- Alpine `sh` may still fail after this slice if it needs Unix sockets.
-- A later guest `execve` that returns `EACCES` on the recorded phone still cannot start a second program, as ADR 012 records.
+- The x86_64 development machine type-checks aarch64 tracer code and runs the scripted tests. Real socket `exec` needs an aarch64 host or the phone.
+- The probe did not measure pathname sockets, `accept4`, `sun_path` overflow, or `SCM_RIGHTS`. The device test is the first record of those on the phone.
+- A Termux rootfs path plus a guest `/tmp` name often exceeds 108 bytes. D4 A uses a short alias so ordinary `/tmp` sockets can bind on a phone.
+- An untranslated `bind` creates a socket node on the host filesystem. That is a containment leak for this compatibility shim.
+- `sendmsg` and `recvmsg` carry both a destination address and ancillary data. Rewriting the address must leave `SCM_RIGHTS` fds intact.
+- `msg_namelen` is in-out. Detranslation must write the guest length back.
+- `SCM_RIGHTS` can install more than one fd. The next relative open on any received directory fd must reverse-map.
+- If `/proc/<tid>/fd` of a received fd cannot be read, ADR 013 D3 A falls back to the side table. A received fd never entered that table through `open`, so the relative open returns `ENOENT` rather than a guessed host path. The device test fails instead of guessing, as Decision 4 requires.
+- `socket:[…]` procfs links have no path. A relative `openat` on a socket fd stays `ENOTDIR`.
+- Alpine `sh` may still fail after this slice if a later gate needs a call this spec leaves out.
+- A later guest `execve` that returns `EACCES` on the recorded phone still cannot start a second program, as ADR 012 records. The threads slice added a userspace start for a later static `execve` that returns `EACCES`.
 - `ops-android-build` is not done, so a phone run uses a native Termux build.
-- Android may cap threads or processes for the app UID. This spec does not invent a Graft thread limit.
+- Abstract sockets stay in the host abstract namespace. Two guests on one phone can collide until a later isolation feature. This spec does not invent a Graft abstract prefix.
 
 ## Out of scope
 
-- Unix sockets, `SCM_RIGHTS`, `accept` as `accept4`, and `openat2` emulation (`ptrace-unix-sockets`)
 - `--backend native` (`cli-backend-select`)
 - Private networking and System V shared memory (`ptrace-private-net`, `ptrace-sysv-shm`)
+- Rewriting `AF_INET` or `AF_INET6` addresses
 - Seccomp acceleration
 - Play Store Termux `/system/bin/linker64` trampoline
 - A userspace ELF mapper for 16 KB `ENOEXEC`
 - Pid namespaces or virtual guest pids
 - Changing sidecar v1 bytes
 - Restitching extract-time hard-link copies into shared inodes
-- Marking `ptrace-threads` implemented or ✅ in the backlog during spec
+- `SO_PEERCRED` or `SCM_CREDENTIALS` rewrite, unless a named test fails
+- xattr path translation
+- Marking `ptrace-unix-sockets` implemented or ✅ in the backlog during spec
 
 ## Behavior spec
 
 | Field | Value |
 |-------|-------|
-| Trigger | A caller invokes `PtraceBackend::exec` with a `RuntimeSpec`. A running guest issues `clone`, `clone3`, `fork`, `vfork`, `execve` from any live TID, `exit`, `exit_group`, `wait4`, `waitid`, or receives a signal. |
+| Trigger | A caller invokes `PtraceBackend::exec` with a `RuntimeSpec`. A running guest issues a socket syscall that carries an `AF_UNIX` address, `accept`, `accept4`, `recvmsg` with `SCM_RIGHTS`, or `openat2`. |
 | Inputs | `RuntimeSpec` fields. `graft run` does not select this backend yet. |
 | Outputs | The guest's exit status, or an error string. Guest stdio is inherited. |
 | Acceptance | See **Acceptance criteria**. Host tests and an aarch64 type-check are required for `verify`. The phone run is manual. |
@@ -363,64 +371,64 @@ Current state (do not pretend stubs work):
 
 - `exec` runs when the binary is built for `target_arch = "aarch64"` and `target_os` is `linux` or `android`.
 - On any other target, `exec` returns `backend-ptrace needs an aarch64 Linux or Android host`.
-- Host tests of pending-stop, slot assignment, and flag decode run on every architecture.
+- Host tests of sockaddr classify, abstract pass-through, and reverse-map run on every architecture.
 - Real tracer tests of `exec` run on aarch64 hosts only.
 
 ### Spec checks before tracing
 
-Unchanged from fake root. Missing rootfs, empty argv, non-absolute cwd, a missing bind host, an unclassifiable entrypoint, or an unreadable present `meta_db` when `fake_root` is true still make `exec` return an error and start no guest.
+Unchanged from threads. Missing rootfs, empty argv, non-absolute cwd, a missing bind host, an unclassifiable entrypoint, or an unreadable present `meta_db` when `fake_root` is true still make `exec` return an error and start no guest.
 
 ### Process start and prior slices
 
-Fork, handshake, scratch inject, path rewrite, tracked cwd, hard links, `SIGSYS` repair, fake root, shebang, `PT_INTERP` rewrite, and `/proc/self/exe` stay. After the initial `SIGSTOP`, set `TRACESYSGOOD | EXITKILL | TRACEEXEC | TRACECLONE | TRACEFORK | TRACEVFORK` (D1 A). Resume the leader with `PTRACE_SYSCALL`.
+Fork, handshake, scratch inject, path rewrite, tracked cwd, hard links, `SIGSYS` repair, fake root, shebang, `PT_INTERP` rewrite, `/proc/self/exe`, multi-TID wait, and signal forwarding stay.
 
-### Wait loop
+### sockaddr_un decode
 
-`wait` returns the stopped TID, the decoded `WaitStatus`, and the ptrace event. Use `waitpid(-1, ..., __WALL)`. A stop for a TID with no table entry goes to the pending-stop map unless the stop is a death of an already reaped task.
+aarch64 numbers: `socket` 198, `socketpair` 199, `bind` 200, `listen` 201, `accept` 202, `connect` 203, `getsockname` 204, `getpeername` 205, `sendto` 206, `recvfrom` 207, `sendmsg` 211, `recvmsg` 212, `accept4` 242, `recvmmsg` 243, `sendmmsg` 269, `openat2` 437.
 
-When a `PTRACE_EVENT_CLONE`, `FORK`, or `VFORK` arrives, read the new TID from `PTRACE_GETEVENTMSG`, create its state, set the same ptrace options on that TID, and apply any pending stop. Resume both TIDs according to their own state.
+`sockaddr_un` is `sun_family` (2 bytes) then `sun_path` (108 bytes). A pathname address has a non-NUL first `sun_path` byte. The path is the bytes up to the first NUL, or 108 bytes if there is no NUL. An abstract address has `sun_path[0] == 0`. An unnamed address has `addrlen == 2`.
 
-Death of a non-leader thread drops that TID’s state and scratch slot. Death of the original guest process ends `exec` and then kills leftover descendants (D6 A).
+Read `addrlen` from the guest. A negative `addrlen`, an `addrlen` larger than 128, or a fault reading the address is `EFAULT` or `EINVAL` as the kernel would report for that call. If `sa_family` is not `AF_UNIX` (1), leave the address unchanged.
 
-### clone and clone3
+A relative pathname resolves against the stopped process guest cwd with the same resolver `openat` uses. `bind` does not follow the last symlink. `connect`, `sendto`, and `sendmsg` follow the last symlink, matching a lookup. The translated host path is written into the stopped TID’s scratch slot, and the syscall’s address pointer is updated to that slot. `addrlen` becomes `2 + host_path_len + 1`.
 
-aarch64 numbers: `clone` 220, `clone3` 435.
+### Translate in
 
-`clone` flags are the first argument. `clone3` flags are the first `u64` of the `clone_args` buffer. A fault reading `clone3` args is `EFAULT`.
+On entry of `bind`, `connect`, `sendto`, and `sendmsg`, if the address is a pathname `AF_UNIX` address, rewrite it. `sendto` and `sendmsg` with a null address pointer pass through. `sendmmsg` and `recvmmsg` stay on the kernel path (D1 A). If the translated host path does not fit `sun_path`, use a short alias (D4 A).
 
-Both calls otherwise run on the kernel. A trapped `clone3` stays `-ENOSYS`. An allowed `clone3` keeps the kernel result, and a task it creates is followed like `clone` (D2 A). The tracer does not rewrite clone flags. Nested pid namespaces are out of scope.
+`listen`, `shutdown`, `setsockopt`, `socket`, and `socketpair` pass through.
 
-On successful task creation the kernel reports the matching ptrace event because the follow options are set. The parent’s clone exit returns the new TID, or 0 in the child, as the kernel already does.
+A `bind` of a guest path that does not exist as a parent directory returns the resolver errno. A `bind` must not create a node outside the rootfs and binds.
 
-`CLONE_VFORK` keeps the parent blocked in the kernel until the child execs or exits. The tracer continues to service the child.
+### Detranslate out
 
-### Per-TID syscall state
+On successful exit of `getsockname`, `getpeername`, `accept`, `accept4`, `recvfrom`, and `recvmsg`, if the kernel wrote a pathname `AF_UNIX` address, reverse-map the host path, including a D4 A alias, and write the guest path back. Update the guest `addrlen`. A reverse-map miss becomes an unnamed `AF_UNIX` address (D5 A). An abstract or unnamed result stays unchanged.
 
-Each TID has its own `expecting_exit`, pending cancel, cancel `SIGSYS` wait, and scratch slot. Path rewrite reads paths from that TID’s memory. Dirfd lookup uses `/proc/<tid>/fd/<n>` for the stopped TID. Guest cwd is process state shared by threads in the group (D3 A). Grow the mapping when a new TID needs a slot the current mapping does not hold (D8 A).
+`recvmsg` with `MSG_CMSG_CLOEXEC` keeps that flag. The kernel already applies it to received fds.
 
-`inject_mmap` for a new address space runs on the TID that needs the mapping. Stops of other TIDs during that inject are queued, not consumed as the mmap exit.
+### accept
 
-### execve from a non-leader
+The recorded phone traps `accept`. ADR 011 currently returns `-ENOSYS`. D2 A rewrites `accept` to `accept4` at the entry stop. An allowed `accept` on a later device still takes that rewrite and detranslates the peer address. `accept4` keeps the kernel result after detranslation. `accept4` flags pass through.
 
-`execve` rewrite stays the ADR 012 classifier. Any live TID may call it. On `PTRACE_EVENT_EXEC`, drop sibling TIDs in that thread group, drop the old mapping, remember the new guest path for the surviving process, drop `CLOEXEC` side-table entries, and allocate scratch again at the next stop. A failed `execve` does not raise `PTRACE_EVENT_EXEC` and leaves the group unchanged.
+Changing `accept` into `accept4` writes `NT_ARM_SYSTEM_CALL` with 242 and sets the flags argument to 0 unless the guest already called `accept4`. Do not poke `x8` alone.
 
-`/proc/self/exe`, `/proc/<pid>/exe`, `/proc/thread-self/exe`, and `/proc/<pid>/task/<tid>/exe` answer with the remembered guest path of the stopped TID’s process.
+### SCM_RIGHTS
 
-### Signals
+`sendmsg` and `recvmsg` run on the kernel after any pathname rewrite. The tracer does not copy fds itself. After a successful `recvmsg` that installed fds, the next dirfd lookup of those fds reads `/proc/<tid>/fd/<n>` and reverse-maps as ADR 013 already does. A received directory fd must support a relative `openat`.
 
-`SIGSYS` repair stays per stopped TID. Startup `SIGSTOP` before the guest has started still starts a userspace-mapped guest. After start, a ptrace signal-delivery stop resumes with that signal, except `SIGSYS` repair. The tracer also catches `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` and injects each caught signal into the current thread-group leader (D4 A, D5 A).
+`pidfd_getfd` stays `-ENOSYS`.
 
-Leave `-ERESTARTSYS` and the other restart codes unchanged at syscall exit.
+### openat2
 
-`exit` 93 and `exit_group` 94 pass through. The tracer notices the death stops.
-
-`kill`, `tkill`, `tgkill`, `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `wait4`, `waitid`, `getpid`, `gettid`, and `getppid` pass through. Guest pids stay real.
+`openat2` stays cancelled with `-ENOSYS` (D3 A). This slice does not emulate `RESOLVE_IN_ROOT` or `RESOLVE_BENEATH`.
 
 ### Exit status of `exec`
 
+Unchanged from threads: return when the original guest process exits or is killed, then kill and reap remaining traced descendants.
+
 | Outcome | Result |
 |---------|--------|
-| Waited guest exited | `Ok(status)` with the guest's exit code, or `128 + signal` if it was killed. Remaining traced descendants are then killed and reaped (D6 A). |
+| Waited guest exited | `Ok(status)` with the guest's exit code, or `128 + signal` if it was killed. Remaining traced descendants are then killed and reaped. |
 | Spec or host error | `Err(...)` |
 | Tracer failure, failed scratch `mmap`, lost TID, unreadable `SIGSYS` siginfo, unreadable required sidecar | `Err(...)`, traced tree killed and reaped |
 
@@ -428,16 +436,15 @@ Leave `-ERESTARTSYS` and the other restart codes unchanged at syscall exit.
 
 ## Locked decisions
 
-The user accepted these on 2026-12-31. Implement them as written. See [docs/decisions/015-ptrace-threads.md](../decisions/015-ptrace-threads.md).
+The user accepted these on 2026-12-31. Implement them as written. See [docs/decisions/016-ptrace-unix-sockets.md](../decisions/016-ptrace-unix-sockets.md).
 
-- **D1. Which new tasks this slice follows (option A).** Follow threads (`CLONE_VM` with or without `CLONE_THREAD`), `fork` / `clone` without `CLONE_VM`, and `vfork`. Enable `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK`.
-- **D2. `clone3` (option A).** Keep ADR 011: a trapped `clone3` returns `-ENOSYS`; an allowed `clone3` keeps the kernel result. If that allowed call creates a task, follow it with the same event path as `clone`. Decode flags from the guest `clone_args`.
-- **D3. Which state threads and child processes share (option A).** Threads in one group share guest cwd, virtual creds, sidecar, `O_CLOEXEC` side table, and remembered `/proc/self/exe`. A forked child copies cwd, virtual creds, sidecar view, and the parent’s remembered exe, then owns its own copies. The sidecar file stays one `meta_db`; writes stay atomic.
-- **D4. Signal delivery (option A).** Keep delivering a ptrace signal-delivery stop by resuming with that signal, except `SIGSYS` repair and the pre-start `SIGSTOP`. Also catch `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` in the tracer and inject each caught signal into the guest, matching `backend-proot`’s forwarded set.
-- **D5. Which TID receives a process-directed injected signal (option A).** Inject into the current thread-group leader. Thread-directed signals the guest sends itself stay kernel-delivered and appear as ptrace stops.
-- **D6. When `exec` returns, and what happens to leftover descendants (option A).** Return when the original guest process exits or is killed. Then kill and reap remaining traced descendants.
-- **D7. How far the device test goes (option A).** Freestanding static guest: thread create plus `openat` from both TIDs, `fork` plus `wait4`, non-leader `execve`, one delivered signal, and containment of `/system/bin/sh` from a worker or child.
-- **D8. Scratch growth when the live TID count rises (option A).** Start with enough slots for the current live TIDs of that `mm`, at least one. When a new TID needs a slot and the mapping is full, inject a larger anonymous mapping, copy live slot bytes, and use the new base. Slot size stays 8 KiB.
+- **D1. Which socket calls this slice rewrites, besides the Decision 6 names (option A).** Rewrite the Decision 6 names, and also `accept4`. Leave `sendmmsg` and `recvmmsg` on the kernel path unless a named guest test fails.
+- **D2. How trapped `accept` is repaired (option A).** At the `accept` entry stop, rewrite the call to `accept4` with flags 0 by writing `NT_ARM_SYSTEM_CALL`, then detranslate the peer address on exit.
+- **D3. Whether this slice emulates `openat2` (option A).** Keep cancelling `openat2` with `-ENOSYS`.
+- **D4. What happens when the translated host path does not fit `sun_path` (option A).** Bind or connect through a short alias path that fits `sun_path`, remember the guest path, and detranslate the alias back to that guest path.
+- **D5. What a returned pathname does when reverse-map misses (option A).** Replace the address with an unnamed `AF_UNIX` address (`addrlen` 2).
+- **D6. `SO_PEERCRED` and `SCM_CREDENTIALS` while `fake_root` is set (option A).** Leave the kernel credentials. Patch them only if a named guest test fails.
+- **D7. How far the device test goes (option A).** Freestanding static guest: pathname `bind` plus `connect` under guest `/tmp`, guest `getsockname`, rewritten `accept`, `SCM_RIGHTS` then relative `openat`, one abstract-socket exchange, `openat2` `-ENOSYS`, and containment of a missing `/system/bin/sh` plus a bind of a missing guest socket path.
 
 No open decisions remain.
 
@@ -449,32 +456,27 @@ No open decisions remain.
 
 ### Changes
 
-- `backend-ptrace` waits with `waitpid(-1, __WALL)`, enables `TRACECLONE` / `TRACEFORK` / `TRACEVFORK`, holds a pending-stop map, and keeps per-TID syscall state plus private scratch slots.
-- `CLONE_VM` threads share one mapping. A new address space gets a new mapping. `execve` drops the mapping and allocates again. The mapping grows when live TIDs need more 8 KiB slots.
-- A non-leader `execve` drops sibling TID state. Ordinary signals, including the D4 A forwarded set, reach the guest. Restart codes are left alone.
-- `oci-core` and `runtime-api` are unchanged. `--backend native` stays rejected.
-- Added ignored `device_threads` and `docs/learn/ptrace-threads.md`.
+-
 
 ### Verification
 
-- [x] How tested: `cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo test --workspace --locked`, `cargo check -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu --locked`, and the same check for `aarch64-linux-android` with the NDK clang. Device tests were ignored on this x86_64 host.
-- [ ] What remains manual: `cargo test -p graft --test device_threads -- --ignored --nocapture` on an aarch64 Termux phone. Save the output.
+- [ ] How tested
+- [ ] What remains manual (including device checks)
 
 ### Deviations from spec
 
-- None.
+- None / list with rationale
 
 ### Follow-ups
 
-- Phone run of `device_threads`.
-- `ptrace-unix-sockets` is the next Phase 2 slice.
+-
 
 ---
 
 ## Handoff summary
 
-- Follow every guest TID: clone races, per-TID scratch slots, `execve` from a non-leader thread, and ordinary signals. One TID is no longer the rule.
-- `waitpid(-1, __WALL)`, pending-stop map, and `TRACECLONE` / `TRACEFORK` / `TRACEVFORK` replace the extra-task kill.
+- Translate pathname `AF_UNIX` addresses into the guest tree, detranslate returned names, pass abstract sockets through, and keep `SCM_RIGHTS` on procfs dirfd lookup.
+- Rewrite `accept` to `accept4` at entry. Keep `openat2` cancelled with `-ENOSYS`. Use a short alias when the host path exceeds `sun_path`.
 - `oci-core` and `runtime-api` stay unchanged. `--backend native` stays rejected.
-- D1–D8 are locked as option A. No open decisions remain.
-- The docs task writes `docs/learn/ptrace-threads.md`. Phone proof is ignored `device_threads`. `ptrace-private-net` and `ptrace-sysv-shm` stay out of this spec.
+- D1–D7 are locked as option A. No open decisions remain.
+- The docs task writes `docs/learn/ptrace-unix-sockets.md`. Phone proof is ignored `device_unix_sockets`. `ptrace-private-net` and `ptrace-sysv-shm` stay out of this spec.
