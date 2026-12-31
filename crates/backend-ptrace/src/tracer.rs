@@ -807,6 +807,7 @@ impl<T: SliceTracee> Session<T> {
                 }
             }
         }
+        self.tracee.set_tid(inject_tid);
         let after = self.tracee.get_regs()?;
         let mapped = after.x0();
         if mapped < 0 {
@@ -884,6 +885,7 @@ impl<T: SliceTracee> Session<T> {
             }
         }
         self.expecting_exit = false;
+        self.tracee.set_tid(inject_tid);
         Ok(result)
     }
 
@@ -913,6 +915,9 @@ impl<T: SliceTracee> Session<T> {
                 (_, WaitStatus::Stopped(_), _) => {}
             }
         }
+        // `wait_any` points the tracee handle at the last waited TID. The
+        // leader's death must not leave later writes aimed at that gone TID.
+        self.tracee.set_tid(survivor);
         Ok(())
     }
 
