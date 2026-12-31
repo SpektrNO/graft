@@ -19,7 +19,7 @@ Decisions that need the user are listed under **Open decisions**. Recommended op
 |-------|-------|
 | Feature id | `ptrace-threads` |
 | Parent issue | #96 — https://github.com/SpektrNO/graft/issues/96 |
-| Open tasks | `oci` (#98), `runtime` (#99), `backend` (#100), `cli` (#101), `verify` (#102), `docs` (#103). Spec #97 is the current task. |
+| Open tasks | `oci` (#98), `runtime` (#99), `backend` (#100), `cli` (#101), `verify` (#102), `docs` (#103). Spec #97 is done. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
