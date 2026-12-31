@@ -1,9 +1,9 @@
 # Handoff: Virtual uid 0, sidecar stat patch, and chown / mknod emulation
 
-**Status:** implementing  
+**Status:** done  
 **Created:** 2026-12-31  
 **Design agent:** spec complete  
-**Developer agent:** implementing
+**Developer agent:** implementation complete
 
 The parent issue currently points Spec at `README.md`. The `ptrace-fake-root` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Virtual uid 0, sidecar stat patch, `chown` / `mknod` emulation". The implementable contract is this handoff, plus the design sources named below.
 
@@ -19,7 +19,7 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, D8 A, D9 A, D10 A, D
 |-------|-------|
 | Feature id | `ptrace-fake-root` |
 | Parent issue | #88 — https://github.com/SpektrNO/graft/issues/88 |
-| Open tasks | `oci` (#90), `runtime` (#91), `backend` (#92), `cli` (#93), `verify` (#94), `docs` (#95). Spec #89 is done. |
+| Open tasks | None. Spec #89, `oci` (#90), `runtime` (#91), `backend` (#92), `cli` (#93), `verify` (#94), and `docs` (#95) are done. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -503,20 +503,26 @@ No open decisions remain.
 
 ### Changes
 
--
+- `oci` (#90): `SidecarIndex` loads v1 records, looks up a guest path with last-record-wins, replaces or removes a path, and rewrites the file atomically.
+- `runtime` (#91): no-op. `RuntimeSpec` already has `fake_root` and `meta_db`. `BindMount` is unchanged.
+- `backend` (#92): virtual credentials, sidecar `stat` patch after the hard-link patch, leftover path translation, `chown` / `mknod` emulation, and `statfs` translation in `backend-ptrace`. `RuntimePath::maps_to_bind` keeps bind stats unpatched.
+- `cli` (#93): added ignored `crates/cli/tests/device_fake_root.rs` and the freestanding `fake_root_guest` fixture. `--backend native` stays rejected.
+- `docs` (#95): lesson `docs/learn/ptrace-fake-root.md`, README device-test command, ADR 014 index note, and status lines in the lessons named by the spec.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] How tested: `cargo fmt --all -- --check`; `cargo build --workspace --locked`; `cargo test --workspace --locked` (384 passed, 9 ignored device tests); `cargo test --locked -p backend-ptrace --lib` (107 passed); `cargo test --locked -p oci-core --lib sidecar` (3 passed); `cargo check --locked -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu`; `cargo check --locked -p backend-ptrace --all-targets --target aarch64-linux-android` with the NDK C compiler. Acceptance host tests for virtual ids, setters, capabilities helpers, sidecar `stat` patch, bind stats, `chown`, `mknod`, `statfs` rewrite, containment rewrite, prior slices, `--backend native` rejection, and crate boundaries passed. `device_fake_root` is ignored on this x86_64 host. Lesson host examples ran.
+- [x] What remains manual: phone run of `cargo test -p graft --test device_fake_root -- --ignored --nocapture`. `device_path_slice`, `device_sigsys`, `device_loader_exec`, and `device_vfs` remain regressions.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None.
 
 ### Follow-ups
 
--
+- Phone `device_fake_root`, and the earlier `device_path_slice` / `device_sigsys` / `device_loader_exec` / `device_vfs` runs.
+- Alpine `sh` and Debian `python3` remain later gates.
+- Threads and Unix sockets stay later features.
 
 ---
 

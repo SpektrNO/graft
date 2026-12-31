@@ -27,6 +27,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | 2026-12-29 | `ptrace-sigsys` | Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel | #64 | Host-verified; phone device_sigsys remains manual |
 | 2026-12-29 | `ptrace-loader-exec` | Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe` | #72 | Host-verified; phone device_loader_exec remains manual |
 | 2026-12-31 | `ptrace-vfs` | dirfd + procfs resolver, `chdir` / `getcwd`, `dup3` / `close_range`, hard-link emulation | #80 | Host-verified; phone device_vfs remains manual |
+| 2026-12-31 | `ptrace-fake-root` | Virtual uid 0, sidecar stat patch, `chown` / `mknod` emulation | #88 | Host-verified; phone device_fake_root remains manual |
 | _—_ | _pipeline completions append here (newest first)_ | | | |
 
 ## A. Phase 1 — OCI on proot
@@ -48,6 +49,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | `ptrace-sigsys` | Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel | 2026-12-29 | `README.md` | Host-verified; phone device_sigsys remains manual |
 | `ptrace-loader-exec` | Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe` | 2026-12-29 | `docs/decisions/012-ptrace-loader-exec.md` | Host-verified; phone device_loader_exec remains manual |
 | `ptrace-vfs` | dirfd + procfs resolver, `chdir` / `getcwd`, `dup3` / `close_range`, hard-link emulation | 2026-12-31 | `README.md` | Host-verified; phone device_vfs remains manual |
+| `ptrace-fake-root` | Virtual uid 0, sidecar stat patch, `chown` / `mknod` emulation | 2026-12-31 | `README.md` | Host-verified; phone device_fake_root remains manual |
 ## C. CLI
 
 | ID | Feature | Completed | Spec | Notes |

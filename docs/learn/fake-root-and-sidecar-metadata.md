@@ -10,7 +10,7 @@ On this tree:
 
 - extract writes a version-1 sidecar beside the rootfs (`oci-core` `extract`)
 - `RuntimeSpec` already has `fake_root: bool` and `meta_db: Option<PathBuf>`
-- the native backend does not yet patch credentials or stat results
+- `PtraceBackend::exec` presents virtual uid 0 when `fake_root` is set, patches `stat` from the sidecar, and emulates refused `chown` and `mknod`
 
 Plan Section 4.2 (what extract records) and Section 5.4 (identity) are the spec. Backlog ids: `oci-layer-extract` records metadata; `ptrace-fake-root` emulates it at runtime. Phase 1 `proot -0` is the earlier, external form of fake root.
 
@@ -21,7 +21,7 @@ Plan Section 4.2 (what extract records) and Section 5.4 (identity) are the spec.
 | Extract-time record | `oci-core` `extract`, sidecar path in `RuntimeSpec.meta_db` |
 | Runtime emulation | `backend-ptrace` syscall and `SIGSYS` handlers; Phase 1 uses `proot -0` |
 | Plan | Sections 4.2, 4.4, and 5.4; Decision 6 identity calls |
-| Status | Extract writes sidecar v1. Runtime fake-root emulation is not implemented. A trapped credential setter currently returns `-EPERM`. Exact bytes: [docs/decisions/002-oci-layer-extract.md](../decisions/002-oci-layer-extract.md). |
+| Status | Extract writes sidecar v1. Runtime fake-root emulation is implemented in `backend-ptrace`. See [ptrace-fake-root](ptrace-fake-root.md). Exact bytes: [docs/decisions/002-oci-layer-extract.md](../decisions/002-oci-layer-extract.md). |
 
 ## Concepts
 
@@ -172,4 +172,4 @@ In Graft `main`, which `RuntimeSpec` fields carry fake root and the sidecar path
 
 ## Phone note
 
-`id` in Termux shows the app user. **Needs an Android phone** to observe that `chown` to uid 0 fails and that `proot -0 id` reports uid 0 in Phase 1. Do not treat that report as real root. Native fake root is a Phase 2 feature and is not implemented in the scaffold.
+`id` in Termux shows the app user. **Needs an Android phone** to observe that `chown` to uid 0 fails and that `proot -0 id` reports uid 0 in Phase 1. Do not treat that report as real root. Native fake root is [ptrace-fake-root](ptrace-fake-root.md).
