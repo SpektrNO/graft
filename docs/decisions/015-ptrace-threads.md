@@ -38,5 +38,6 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-
 - `PTRACE_SETOPTIONS` is applied on a new TID's first stop. The clone event can arrive while that TID is still running, and `setoptions` then fails with `ESRCH`.
 - Process state stays keyed by the remembered thread-group id after a worker exits. Looking up a reaped TID as if it were a TGID loses the leader's state.
 - A `clone` event uses the flags recorded at syscall entry. `clone(SIGCHLD)` is a new process, not a `CLONE_VM` thread.
-- The device guest is `-nostdlib -static-pie`. A kernel `execve` of that image maps it and does not apply `R_AARCH64_RELATIVE`. The `SIGUSR1` restorer address is taken with a PC-relative `ADR`, so the handler return does not jump to the link-time address `0x2b8`.
+- Caught signals are stored as `1 << signal`. Delivery injects that same signal number. Walking the mask from bit 0 as signal 1 injected `SIGUSR1` as `SIGSEGV`.
+- The device guest is `-nostdlib -static-pie`. A kernel `execve` of that image maps it and does not apply `R_AARCH64_RELATIVE`. The `SIGUSR1` restorer address is taken with a PC-relative `ADR`, so a kernel start does not depend on a GOT relocator.
 - Graft remains a compatibility shim.

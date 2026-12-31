@@ -66,8 +66,17 @@ impl Drop for SignalGuard {
 }
 
 /// Take the set of caught forwarded signals.
+///
+/// Bit `signal` is set for signal number `signal`, matching `1 << signal`.
 pub(crate) fn take_pending() -> u32 {
     PENDING.swap(0, Ordering::SeqCst)
+}
+
+/// Signals whose bits are set in a `take_pending` mask.
+pub(crate) fn pending_signals(pending: u32) -> impl Iterator<Item = i32> {
+    FORWARDED
+        .into_iter()
+        .filter(move |&signal| pending & (1 << signal) != 0)
 }
 
 /// Inject `signal` into `tid`.
@@ -77,5 +86,28 @@ pub(crate) fn inject(tid: i32, signal: i32) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_bit_keeps_the_signal_number() {
+        let pending = 1 << libc::SIGUSR1;
+        let signals: Vec<i32> = pending_signals(pending).collect();
+        assert_eq!(signals, vec![libc::SIGUSR1]);
+        assert_ne!(signals, vec![libc::SIGSEGV]);
+    }
+
+    #[test]
+    fn pending_bits_keep_every_forwarded_signal() {
+        let mut pending = 0;
+        for signal in FORWARDED {
+            pending |= 1 << signal;
+        }
+        let signals: Vec<i32> = pending_signals(pending).collect();
+        assert_eq!(signals, FORWARDED);
     }
 }

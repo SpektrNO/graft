@@ -341,14 +341,11 @@ impl<T: SliceTracee> Session<T> {
     }
 
     fn deliver_forwarded(&mut self) -> Result<(), String> {
-        let mut pending = self.tracee.take_forwarded();
-        let mut signal = 1;
-        while pending != 0 {
-            if pending & 1 != 0 {
-                self.tracee.inject_leader(signal)?;
-            }
-            pending >>= 1;
-            signal += 1;
+        let pending = self.tracee.take_forwarded();
+        // `record` stores signal N in bit N. Walking bits from 1 injected N+1,
+        // so `SIGUSR1` became `SIGSEGV`.
+        for signal in crate::sys::forward::pending_signals(pending) {
+            self.tracee.inject_leader(signal)?;
         }
         Ok(())
     }
