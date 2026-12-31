@@ -11,7 +11,7 @@ The parent issue currently points Spec at `README.md`. The `ptrace-threads` row 
 
 The skill’s canonical branch is `feature/ptrace-threads`. This spec PR uses `cursor/ptrace-threads-spec`.
 
-Decisions that need the user are listed under **Open decisions**. Recommended options are named. None of those choices is locked in this spec. Implementation waits until the user accepts them.
+The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-31. Those choices are locked below. No open decisions remain. The decision record is [docs/decisions/015-ptrace-threads.md](../decisions/015-ptrace-threads.md).
 
 ## GitHub tracking
 
@@ -27,7 +27,7 @@ There is no `audit` task. Parent feature: #96. The parent issue stays open until
 
 ## Intent
 
-After this feature, a guest under `PtraceBackend::exec` can create threads and, according to the locked D1 choice, child processes; the tracer follows every new TID, keeps per-TID syscall and scratch state, lets a non-leader thread `execve`, and delivers ordinary signals, including `SIGINT` and `SIGTERM`.
+After this feature, a guest under `PtraceBackend::exec` can create threads, fork, and vfork; the tracer follows every new TID, keeps per-TID syscall and scratch state, lets a non-leader thread `execve`, and delivers ordinary signals, including `SIGINT` and `SIGTERM`.
 
 ## Goal
 
@@ -38,11 +38,11 @@ Prove multi-task tracing on a phone before Unix sockets. Alpine `sh` forks. glib
 In scope for this feature:
 
 - Wait for every traced TID with `waitpid(-1, ..., __WALL)`.
-- Enable the ptrace options D1 needs, set the same options on each new TID, and keep a pending-stop map for a child stop that arrives before the clone, fork, or vfork event.
+- Enable `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK` (D1 A), set the same options on each new TID, and keep a pending-stop map for a child stop that arrives before the clone, fork, or vfork event.
 - Give each live TID per-thread syscall state and a private scratch slot. Share one mapping inside a `CLONE_VM` group. Allocate a new mapping for a new address space.
 - Handle `execve` from a non-leader thread: surviving TID becomes the leader, vanished TIDs drop, scratch is allocated again after `PTRACE_EVENT_EXEC`.
 - Deliver ordinary signals. Repair `SIGSYS` as ADR 011 and ADR 014 already do. Leave kernel restart codes alone.
-- Host tests, an ignored device test that calls the backend directly, an ADR after the user locks decisions, and a lesson.
+- Host tests, an ignored device test that calls the backend directly, an ADR, and a lesson.
 
 Design sources:
 
@@ -161,7 +161,7 @@ No change. Task #99 is a no-op.
 | `seccomp` | module | `SIGSYS` | Existing table. A trap on a non-leader TID is repaired for that TID. |
 | `tracer` | module | `exec` | `waitpid(-1, __WALL)`, clone/fork/vfork events, per-TID rewrite, non-leader `execve`, and signal delivery. |
 | `scratch` | module | tracer | More than one slot. Grow the mapping when the live TID count needs it. |
-| `sys` | module | wait, options, event messages | `PTRACE_O_TRACECLONE` and, if D1 requires them, `TRACEFORK` / `TRACEVFORK`. `PTRACE_GETEVENTMSG` for the new TID. Wait returns the stopped TID. |
+| `sys` | module | wait, options, event messages | `PTRACE_O_TRACECLONE`, `TRACEFORK`, and `TRACEVFORK` (D1 A). `PTRACE_GETEVENTMSG` for the new TID. Wait returns the stopped TID. |
 
 `unsafe` remains denied outside `sys/`. `elf.rs` stays free of ptrace.
 
@@ -199,9 +199,9 @@ On every host, in `backend-ptrace`, with scripted or pure helpers:
 On aarch64 hosts only, a real `exec` of a small guest:
 
 - The path-slice containment check still holds.
-- The guest can create the tasks D1 accepts, open a file from more than one TID, and exit 0.
+- The guest can create a thread and a child process, open a file from more than one TID, and exit 0 (D1 A).
 - A non-leader `execve` replaces the thread group and the surviving guest still sees guest paths.
-- An ordinary signal reaches a guest handler, according to D4.
+- An ordinary signal reaches a guest handler (D4 A).
 
 Because the development machine is x86_64, `verify` also type-checks:
 
@@ -221,14 +221,14 @@ File: `crates/cli/tests/device_threads.rs`. One test named `device_threads`, mar
 cargo test -p graft --test device_threads -- --ignored --nocapture
 ```
 
-Steps inside the test follow D7. The recommended D7 A steps are:
+Steps inside the test (D7 A):
 
 1. Fail immediately unless `cfg!(target_arch = "aarch64")`.
 2. Create a temporary rootfs with `/etc/hostname` and the checked-in freestanding static guest. Bind host `/proc` at guest `/proc`. Set `fake_root: true`. Do not use `proot` or `--backend native`.
 3. Call `PtraceBackend::exec`. The guest starts a `CLONE_VM | CLONE_THREAD` thread. Both TIDs `openat` `/etc/hostname` and write a result line. The leader joins. `gettid` of the worker differs from `getpid`. The open succeeds.
-4. If D1 includes processes: the guest forks, the child writes its own result, the parent `wait4`s, and both lines appear.
+4. The guest forks, the child writes its own result, the parent `wait4`s, and both lines appear (D1 A).
 5. A worker thread that is not the leader `execve`s a second static image in the same rootfs. That image writes a result and exits 0. Sibling threads are gone.
-6. The guest installs a handler and receives the signal D4 names. The handler runs.
+6. The guest installs a handler and receives an injected signal from the D4 A forwarded set. The handler runs.
 7. A second `exec` runs the existing path-slice containment check: opening `/system/bin/sh` must observe `ENOENT` when that path is absent from the rootfs. A child or thread that tries the same open must also observe `ENOENT`.
 8. Print `device.page_size`. Assert the results. Print enough to save.
 
@@ -236,17 +236,17 @@ The test needs neither network access nor a pulled image. Keep `device_path_slic
 
 ## Acceptance criteria
 
-Host tests must cover at least the following. Where a criterion names a D item, apply the option the user locks.
+Host tests must cover at least the following.
 
-1. **Multi-TID wait:** `exec` follows every TID D1 accepts. An extra accepted task no longer ends `exec` with `unexpected extra process or thread`.
+1. **Multi-TID wait:** `exec` follows threads, fork, and vfork (D1 A). An extra accepted task no longer ends `exec` with `unexpected extra process or thread`.
 2. **Clone race:** a child `SIGSTOP` that arrives before the clone, fork, or vfork event is held in the pending-stop map and applied when the event arrives. The new TID is not left stopped forever.
-3. **Scratch:** `CLONE_VM` threads share one mapping and use distinct slots. A new address space gets a new mapping. `execve` drops the old mapping and allocates again. Failed `execve` keeps the old mapping.
+3. **Scratch:** `CLONE_VM` threads share one mapping and use distinct slots. A new address space gets a new mapping. `execve` drops the old mapping and allocates again. Failed `execve` keeps the old mapping. The mapping grows when live TIDs need more slots (D8 A).
 4. **Per-TID rewrite:** a relative `openat` on a worker TID uses that TID’s dirfd and the process guest cwd. Two TIDs in flight do not overwrite each other’s rewritten paths.
 5. **Non-leader `execve`:** a successful `execve` from a non-leader drops sibling TID state, keeps the execing TID as the new leader, rewrites the path, and answers `/proc/self/exe` with the new guest path. A failed `execve` leaves every thread in place.
-6. **clone3:** follow D2. A trap stays `-ENOSYS` unless D2 chooses otherwise. An allowed `clone3` that creates a task is followed like `clone`.
-7. **Signals:** ordinary signals are delivered according to D4. `SIGSYS` repair still swallows seccomp traps and cancel `SIGSYS`. Restart codes are left alone.
-8. **Shared process state:** threads in one group share guest cwd, fd table, virtual creds, sidecar, and `/proc/self/exe`, according to D3. A forked child copies or shares that state according to D3.
-9. **Exit of `exec`:** follow D6. A worker `exit` does not end `exec` while the process still lives. `exit_group` or death of the waited guest ends `exec` with that status.
+6. **clone3:** a trap stays `-ENOSYS`. An allowed `clone3` keeps the kernel result, and a task it creates is followed like `clone` (D2 A).
+7. **Signals:** ptrace signal-delivery stops resume with that signal, except `SIGSYS` repair and the pre-start `SIGSTOP`. The tracer also catches and injects the D4 A forwarded set into the thread-group leader (D5 A). `SIGSYS` repair still swallows seccomp traps and cancel `SIGSYS`. Restart codes are left alone.
+8. **Shared process state:** threads in one group share guest cwd, fd table, virtual creds, sidecar, and `/proc/self/exe`. A forked child copies that state and then owns its own copies (D3 A).
+9. **Exit of `exec`:** return when the original guest process exits or is killed, then kill and reap remaining traced descendants (D6 A). A worker `exit` does not end `exec` while the process still lives.
 10. **Containment:** a missing guest `/system/bin/sh` does not open from the leader, a worker thread, or a child process.
 11. **Prior slices:** dirfd rewrite, `getcwd`, hard links, fake root, `openat2` cancel, `/proc/self/exe`, loader rewrite, and trapped-call repair still hold.
 12. **CLI:** `--backend native` is still rejected; `graft run` still uses `proot`.
@@ -270,7 +270,7 @@ Alpine `sh` and Debian `python3` are later gates. They need this slice. D7 A sto
 | `backend` | #100 | **Implement** multi-TID wait, clone-race handling, per-TID scratch, non-leader `execve`, and signal delivery in `backend-ptrace`. |
 | `cli` | #101 | **Add** `device_threads`. Leave `--backend native` rejected. |
 | `verify` | #102 | **Run** workspace format, build, and test, the aarch64 type-checks, and the acceptance list. Record the phone run as manual. |
-| `docs` | #103 | **Update** README and `docs/learn/ptrace-threads.md`, refresh stale status lines in existing lessons, and write `docs/decisions/015-ptrace-threads.md` from the locked choices. Do not describe Graft as a sandbox. |
+| `docs` | #103 | **Update** README and `docs/learn/ptrace-threads.md`, refresh stale status lines in existing lessons, and keep `docs/decisions/015-ptrace-threads.md` aligned with the implementation. Do not describe Graft as a sandbox. |
 
 ## Teaching (spec-level)
 
@@ -299,14 +299,14 @@ Include host examples that run with `sh`, `python3`, or `rustc`, and one phone e
 
 The `docs` task also:
 
-- Writes `docs/decisions/015-ptrace-threads.md` after the user locks D1–D8.
+- Keeps `docs/decisions/015-ptrace-threads.md` aligned with the implementation.
 - Adds the lesson to `docs/learn/README.md` and updates its `backend-ptrace` status row.
 - Updates stale status lines in `docs/learn/signals-and-threads.md`, `docs/learn/scratch-memory.md`, `docs/learn/aarch64-ptrace-tracer.md`, `docs/learn/ptrace-fake-root.md`, `docs/learn/graft-cli-and-runtime-backend.md`, and `docs/learn/README.md`.
 
 ## Touchpoints
 
 - Likely edits: `crates/backend-ptrace/src/tracer.rs`, `src/scratch.rs`, `src/syscalls.rs`, `src/procfs.rs`, `src/lib.rs`, `src/sys/` wait and options, a per-TID helper, host tests, and new `crates/cli/tests/device_threads.rs` plus a guest fixture.
-- Docs edits: `README.md`, new `docs/decisions/015-ptrace-threads.md` after lock, new `docs/learn/ptrace-threads.md`, and the lessons listed under **Teaching**.
+- Docs edits: `README.md`, `docs/decisions/015-ptrace-threads.md`, new `docs/learn/ptrace-threads.md`, and the lessons listed under **Teaching**.
 - Host tests vs device tests: pending-stop, slot assignment, and flag decode run on any host. Real multi-TID `exec` runs on aarch64. Phone `TRACECLONE` and signal delivery are observed on a device.
 - Must not contradict [README.md](../../README.md) workspace boundaries (`oci-core` stays free of ptrace).
 
@@ -328,7 +328,7 @@ Current state (do not pretend stubs work):
 - `GuestChild::wait` today waits only on the original pid. A new TID can stop without the current loop seeing it.
 - Live helpers bind registers, memory, and `/proc/<tid>/fd` to the original pid. A worker TID’s rewrite would otherwise read the leader’s registers.
 - `is_exe_name` currently matches `/proc/<leader>/exe`. A forked child needs its own remembered guest path.
-- One `VirtualCreds` and one guest cwd are correct for threads only if D3 shares them inside the thread group.
+- One `VirtualCreds` and one guest cwd are correct for threads because D3 A shares them inside the thread group.
 - The guest child called `setsid`. Without tracer forwarding, Ctrl-C may never reach the guest.
 - `inject_mmap` currently waits without naming a TID. Multi-TID inject must not consume another thread’s stop.
 - An allowed `clone3` that creates a thread will currently kill the tree after the extra-task check.
@@ -372,7 +372,7 @@ Unchanged from fake root. Missing rootfs, empty argv, non-absolute cwd, a missin
 
 ### Process start and prior slices
 
-Fork, handshake, scratch inject, path rewrite, tracked cwd, hard links, `SIGSYS` repair, fake root, shebang, `PT_INTERP` rewrite, and `/proc/self/exe` stay. After the initial `SIGSTOP`, set `TRACESYSGOOD | EXITKILL | TRACEEXEC` and the D1 follow options. Resume the leader with `PTRACE_SYSCALL`.
+Fork, handshake, scratch inject, path rewrite, tracked cwd, hard links, `SIGSYS` repair, fake root, shebang, `PT_INTERP` rewrite, and `/proc/self/exe` stay. After the initial `SIGSTOP`, set `TRACESYSGOOD | EXITKILL | TRACEEXEC | TRACECLONE | TRACEFORK | TRACEVFORK` (D1 A). Resume the leader with `PTRACE_SYSCALL`.
 
 ### Wait loop
 
@@ -380,7 +380,7 @@ Fork, handshake, scratch inject, path rewrite, tracked cwd, hard links, `SIGSYS`
 
 When a `PTRACE_EVENT_CLONE`, `FORK`, or `VFORK` arrives, read the new TID from `PTRACE_GETEVENTMSG`, create its state, set the same ptrace options on that TID, and apply any pending stop. Resume both TIDs according to their own state.
 
-Death of a non-leader thread drops that TID’s state and scratch slot. Death of a process follows D6.
+Death of a non-leader thread drops that TID’s state and scratch slot. Death of the original guest process ends `exec` and then kills leftover descendants (D6 A).
 
 ### clone and clone3
 
@@ -388,7 +388,7 @@ aarch64 numbers: `clone` 220, `clone3` 435.
 
 `clone` flags are the first argument. `clone3` flags are the first `u64` of the `clone_args` buffer. A fault reading `clone3` args is `EFAULT`.
 
-Both calls otherwise run on the kernel, subject to D2. The tracer does not rewrite clone flags. Nested pid namespaces are out of scope.
+Both calls otherwise run on the kernel. A trapped `clone3` stays `-ENOSYS`. An allowed `clone3` keeps the kernel result, and a task it creates is followed like `clone` (D2 A). The tracer does not rewrite clone flags. Nested pid namespaces are out of scope.
 
 On successful task creation the kernel reports the matching ptrace event because the follow options are set. The parent’s clone exit returns the new TID, or 0 in the child, as the kernel already does.
 
@@ -396,7 +396,7 @@ On successful task creation the kernel reports the matching ptrace event because
 
 ### Per-TID syscall state
 
-Each TID has its own `expecting_exit`, pending cancel, cancel `SIGSYS` wait, and scratch slot. Path rewrite reads paths from that TID’s memory. Dirfd lookup uses `/proc/<tid>/fd/<n>` for the stopped TID. Guest cwd is process state under D3.
+Each TID has its own `expecting_exit`, pending cancel, cancel `SIGSYS` wait, and scratch slot. Path rewrite reads paths from that TID’s memory. Dirfd lookup uses `/proc/<tid>/fd/<n>` for the stopped TID. Guest cwd is process state shared by threads in the group (D3 A). Grow the mapping when a new TID needs a slot the current mapping does not hold (D8 A).
 
 `inject_mmap` for a new address space runs on the TID that needs the mapping. Stops of other TIDs during that inject are queued, not consumed as the mmap exit.
 
@@ -408,7 +408,7 @@ Each TID has its own `expecting_exit`, pending cancel, cancel `SIGSYS` wait, and
 
 ### Signals
 
-`SIGSYS` repair stays per stopped TID. Startup `SIGSTOP` before the guest has started still starts a userspace-mapped guest. After start, a ptrace signal-delivery stop resumes with that signal unless the tracer is injecting or suppressing it under D4.
+`SIGSYS` repair stays per stopped TID. Startup `SIGSTOP` before the guest has started still starts a userspace-mapped guest. After start, a ptrace signal-delivery stop resumes with that signal, except `SIGSYS` repair. The tracer also catches `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` and injects each caught signal into the current thread-group leader (D4 A, D5 A).
 
 Leave `-ERESTARTSYS` and the other restart codes unchanged at syscall exit.
 
@@ -420,50 +420,26 @@ Leave `-ERESTARTSYS` and the other restart codes unchanged at syscall exit.
 
 | Outcome | Result |
 |---------|--------|
-| Waited guest exited | `Ok(status)` with the guest's exit code, or `128 + signal` if it was killed. Remaining traced descendants follow D6. |
+| Waited guest exited | `Ok(status)` with the guest's exit code, or `128 + signal` if it was killed. Remaining traced descendants are then killed and reaped (D6 A). |
 | Spec or host error | `Err(...)` |
 | Tracer failure, failed scratch `mmap`, lost TID, unreadable `SIGSYS` siginfo, unreadable required sidecar | `Err(...)`, traced tree killed and reaped |
 
 `graft run` is unchanged, so CLI exit 125 rules do not apply to this slice yet.
 
-## Open decisions
+## Locked decisions
 
-The user needs to choose these. Recommended options are marked. This spec does not lock them.
+The user accepted these on 2026-12-31. Implement them as written. See [docs/decisions/015-ptrace-threads.md](../decisions/015-ptrace-threads.md).
 
-- **D1. Which new tasks this slice follows.**
-  - **A (recommended).** Follow threads (`CLONE_VM` with or without `CLONE_THREAD`), `fork` / `clone` without `CLONE_VM`, and `vfork`. Enable `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK`. Alpine `sh` forks. Plan Section 5.1 names all three options.
-  - **B.** Follow threads only. A guest `fork` still ends `exec` with an error.
-  - **C.** Follow threads and `fork`. Leave `vfork` as an error until a later slice.
-- **D2. `clone3`.**
-  - **A (recommended).** Keep ADR 011: a trapped `clone3` returns `-ENOSYS`; an allowed `clone3` keeps the kernel result. If that allowed call creates a task, follow it with the same event path as `clone`. Decode flags from the guest `clone_args`.
-  - **B.** Cancel every `clone3` at entry and return `-ENOSYS`, so libc falls back to `clone`.
-  - **C.** Rewrite an allowed `clone3` into `clone` before the kernel runs it.
-- **D3. Which state threads and child processes share.**
-  - **A (recommended).** Threads in one group share guest cwd, virtual creds, sidecar, `O_CLOEXEC` side table, and remembered `/proc/self/exe`. A forked child copies cwd, virtual creds, sidecar view, and the parent’s remembered exe, then owns its own copies. The sidecar file stays one `meta_db`; writes stay atomic.
-  - **B.** Give every TID its own cwd and virtual creds, including threads.
-  - **C.** Share cwd and creds across fork as well as threads.
-- **D4. Signal delivery.**
-  - **A (recommended).** Keep delivering a ptrace signal-delivery stop by resuming with that signal, except `SIGSYS` repair and the pre-start `SIGSTOP`. Also catch `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` in the tracer and inject each caught signal into the guest, matching `backend-proot`’s forwarded set. The guest child called `setsid`, so a terminal signal does not reach it by process group. Phase 2 exit names `SIGINT` and `SIGTERM`.
-  - **B.** Only resume ptrace signal stops. Do not catch signals in the Graft process.
-  - **C.** Catch and inject only `SIGINT` and `SIGTERM`.
-- **D5. Which TID receives a process-directed injected signal.**
-  - **A (recommended).** Inject into the current thread-group leader. Thread-directed signals the guest sends itself stay kernel-delivered and appear as ptrace stops.
-  - **B.** Inject into every live TID of that group.
-  - **C.** Inject into the TID that most recently stopped.
-- **D6. When `exec` returns, and what happens to leftover descendants.**
-  - **A (recommended).** Return when the original guest process exits or is killed. Then kill and reap remaining traced descendants. A shell that has already waited for its children is the usual case; leftover children should not outlive `exec`.
-  - **B.** Wait until every traced descendant has exited, then return the original process’s status.
-  - **C.** Return when the original process exits and leave descendants running.
-- **D7. How far the device test goes.**
-  - **A (recommended).** Freestanding static guest: thread create plus `openat` from both TIDs, `fork` plus `wait4` if D1 includes processes, non-leader `execve`, one delivered signal, and containment of `/system/bin/sh` from a worker or child.
-  - **B.** Threads and signals only. No `fork` and no non-leader `execve` on the phone.
-  - **C.** Also run Alpine `sh -c` from a pulled image.
-- **D8. Scratch growth when the live TID count rises.**
-  - **A (recommended).** Start with enough slots for the current live TIDs of that `mm`, at least one. When a new TID needs a slot and the mapping is full, inject a larger anonymous mapping, copy live slot bytes, and use the new base. Slot size stays 8 KiB. Decision 2 already requires per-TID slots; this choice is only the grow rule.
-  - **B.** Preallocate a fixed large slot count at the first mapping, and fail `exec` if the guest exceeds it.
-  - **C.** Keep one slot and serialize every rewritten syscall across TIDs.
+- **D1. Which new tasks this slice follows (option A).** Follow threads (`CLONE_VM` with or without `CLONE_THREAD`), `fork` / `clone` without `CLONE_VM`, and `vfork`. Enable `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK`.
+- **D2. `clone3` (option A).** Keep ADR 011: a trapped `clone3` returns `-ENOSYS`; an allowed `clone3` keeps the kernel result. If that allowed call creates a task, follow it with the same event path as `clone`. Decode flags from the guest `clone_args`.
+- **D3. Which state threads and child processes share (option A).** Threads in one group share guest cwd, virtual creds, sidecar, `O_CLOEXEC` side table, and remembered `/proc/self/exe`. A forked child copies cwd, virtual creds, sidecar view, and the parent’s remembered exe, then owns its own copies. The sidecar file stays one `meta_db`; writes stay atomic.
+- **D4. Signal delivery (option A).** Keep delivering a ptrace signal-delivery stop by resuming with that signal, except `SIGSYS` repair and the pre-start `SIGSTOP`. Also catch `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` in the tracer and inject each caught signal into the guest, matching `backend-proot`’s forwarded set.
+- **D5. Which TID receives a process-directed injected signal (option A).** Inject into the current thread-group leader. Thread-directed signals the guest sends itself stay kernel-delivered and appear as ptrace stops.
+- **D6. When `exec` returns, and what happens to leftover descendants (option A).** Return when the original guest process exits or is killed. Then kill and reap remaining traced descendants.
+- **D7. How far the device test goes (option A).** Freestanding static guest: thread create plus `openat` from both TIDs, `fork` plus `wait4`, non-leader `execve`, one delivered signal, and containment of `/system/bin/sh` from a worker or child.
+- **D8. Scratch growth when the live TID count rises (option A).** Start with enough slots for the current live TIDs of that `mm`, at least one. When a new TID needs a slot and the mapping is full, inject a larger anonymous mapping, copy live slot bytes, and use the new base. Slot size stays 8 KiB.
 
-No open decision is locked. Implementation starts after the user accepts a choice for each item.
+No open decisions remain.
 
 ---
 
@@ -493,7 +469,7 @@ No open decision is locked. Implementation starts after the user accepts a choic
 ## Handoff summary
 
 - Follow every guest TID: clone races, per-TID scratch slots, `execve` from a non-leader thread, and ordinary signals. One TID is no longer the rule.
-- `waitpid(-1, __WALL)`, pending-stop map, and `TRACECLONE` (plus fork/vfork if D1 A) replace the extra-task kill.
+- `waitpid(-1, __WALL)`, pending-stop map, and `TRACECLONE` / `TRACEFORK` / `TRACEVFORK` replace the extra-task kill.
 - `oci-core` and `runtime-api` stay unchanged. `--backend native` stays rejected.
-- D1–D8 are open, each with a recommended option. Implementation waits for the user to lock them.
+- D1–D8 are locked as option A. No open decisions remain.
 - The docs task writes `docs/learn/ptrace-threads.md`. Phone proof is ignored `device_threads`. `ptrace-private-net` and `ptrace-sysv-shm` stay out of this spec.

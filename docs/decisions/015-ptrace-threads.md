@@ -1,0 +1,37 @@
+# 015 — Threads, clone races, execve from a non-leader thread, and signals
+
+## Context
+
+The fake-root slice runs a static or dynamic aarch64 guest with virtual uid 0, sidecar `stat` patching, and `chown` / `mknod` emulation. `PtraceBackend::exec` still traces one TID. An extra process or thread ends `exec` with an error. `waitpid` waits only on the original child pid. Scratch is one slot. `clone` and `clone3` pass through. Phase 2 milestone 7 is threads, clone races, `execve` from a non-leader thread, and signals. ADR 014 left one TID here.
+
+## Decision
+
+The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-31.
+
+- **New tasks (D1 A).** Follow threads, `fork` / `clone` without `CLONE_VM`, and `vfork`. Enable `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK`.
+- **`clone3` (D2 A).** Keep ADR 011: a trapped `clone3` returns `-ENOSYS`; an allowed `clone3` keeps the kernel result. Follow a task that an allowed `clone3` creates. Decode flags from guest `clone_args`.
+- **Shared state (D3 A).** Threads in one group share guest cwd, virtual creds, sidecar, `O_CLOEXEC` side table, and remembered `/proc/self/exe`. A forked child copies that state and then owns its own copies. Sidecar writes stay atomic on one `meta_db`.
+- **Signals (D4 A).** Resume a ptrace signal-delivery stop with that signal, except `SIGSYS` repair and the pre-start `SIGSTOP`. Catch `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` in the tracer and inject each caught signal into the guest.
+- **Inject target (D5 A).** Inject a process-directed signal into the current thread-group leader.
+- **`exec` return (D6 A).** Return when the original guest process exits or is killed. Then kill and reap remaining traced descendants.
+- **Device depth (D7 A).** Freestanding static guest: thread create plus `openat` from both TIDs, `fork` plus `wait4`, non-leader `execve`, one delivered signal, and containment of `/system/bin/sh` from a worker or child.
+- **Scratch grow (D8 A).** Start with enough slots for the current live TIDs of that `mm`. When the mapping is full, inject a larger mapping, copy live slot bytes, and use the new base. Slot size stays 8 KiB.
+- **Unchanged.** Path-slice rewrite, `SIGSYS` repair, loader exec, VFS, fake root, `openat2` `-ENOSYS`, `execveat` `-ENOSYS`, sidecar v1 bytes, and `runtime-api` stay as they were. `--backend native` stays rejected. `ptrace-private-net` and `ptrace-sysv-shm` stay after Phase 2.
+
+## Alternatives considered
+
+- Following threads only. Rejected: Alpine `sh` forks, and plan Section 5.1 names `TRACEFORK` and `TRACEVFORK`.
+- Cancelling every `clone3` so libc falls back to `clone`. Rejected: this phone allows `clone3`, and an allowed call should keep the kernel result.
+- Giving every TID its own cwd and virtual creds. Rejected: threads in one group share those on Linux.
+- Delivering only ptrace signal stops, with no tracer catch. Rejected: the guest child called `setsid`, so a terminal `SIGINT` would not reach it.
+- Waiting until every descendant exits before `exec` returns. Rejected: leftover children should not outlive the original guest process.
+- Preallocating a fixed large slot count. Rejected: Decision 2 already grows scratch when a rewrite does not fit; live TID count uses the same grow idea.
+
+## Consequences
+
+- A guest under `PtraceBackend::exec` can create threads and child processes. The tracer follows every new TID, including a child stop that arrives before the clone event.
+- A non-leader `execve` replaces the thread group. Ordinary signals, including `SIGINT` and `SIGTERM`, reach the guest.
+- `oci-core` stays free of ptrace. `runtime-api` stays unchanged.
+- `--backend native` remains unavailable from the CLI.
+- The phone run of `device_threads` is manual.
+- Graft remains a compatibility shim.
