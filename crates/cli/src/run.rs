@@ -6,6 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use backend_proot::{OutputStream, ProotBackend, StopHandle};
+use backend_ptrace::PtraceBackend;
 use oci_core::{
     cached_image, default_store_root, extract, merge_config, parse_bind, prepare_container,
     pull_and_record, remove_container, Error, ExtractResult, HostContext, ImageConfig, ImageRef,
@@ -13,7 +14,7 @@ use oci_core::{
 };
 use runtime_api::RuntimeBackend;
 
-use crate::args::RunRequest;
+use crate::args::{Backend, RunRequest};
 use crate::spec::to_runtime_spec;
 
 /// Exit status for a failure of Graft itself.
@@ -144,7 +145,10 @@ fn execute_with(
     let spec = to_runtime_spec(container.clone());
 
     let result = match capture {
-        None => Some(RuntimeBackend::exec(&context.backend, &spec)),
+        None => Some(match request.backend {
+            Backend::Proot => RuntimeBackend::exec(&context.backend, &spec),
+            Backend::Native => RuntimeBackend::exec(&PtraceBackend, &spec),
+        }),
         Some(capture) if capture.stop.is_requested() => None,
         Some(capture) => {
             (capture.started)();
@@ -179,7 +183,10 @@ impl Setup {
             .credentials
             .clone()?
             .filter(|credentials| credentials.applies_to(&image));
-        context.backend.check_host()?;
+        match request.backend {
+            Backend::Proot => context.backend.check_host()?,
+            Backend::Native => PtraceBackend.check_host()?,
+        }
 
         let store_root = context.store_root.clone()?;
         let store = Store::open(&store_root).map_err(text)?;
@@ -568,6 +575,7 @@ mod tests {
             image: "alpine".into(),
             pull: false,
             detach: false,
+            backend: crate::args::Backend::Proot,
             options: RunOptions::default(),
             binds: vec!["/:/../x".into()],
         };
@@ -666,6 +674,7 @@ mod tests {
             image: "alice/app".into(),
             pull: false,
             detach: false,
+            backend: crate::args::Backend::Proot,
             options: RunOptions::default(),
             binds: Vec::new(),
         };

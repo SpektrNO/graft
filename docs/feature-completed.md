@@ -30,6 +30,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | 2026-12-31 | `ptrace-fake-root` | Virtual uid 0, sidecar stat patch, `chown` / `mknod` emulation | #88 | Host-verified; phone device_fake_root remains manual |
 | 2026-12-31 | `ptrace-threads` | Threads, clone races, `execve` from a non-leader thread, signals | #96 | Multi-TID tracer, clone races, non-leader execve, and signals. Phone run of device_threads remains manual. |
 | 2026-12-31 | `ptrace-unix-sockets` | Unix sockets, `SCM_RIGHTS`, `openat2` emulation if a guest needs it | #104 | Pathname AF_UNIX rewrite, accept4 repair, SCM_RIGHTS dirfd follow-up. Phone run of device_unix_sockets remains manual. |
+| 2027-01-01 | `cli-backend-select` | `--backend proot\|native` selects the runtime implementation | #112 | Foreground native run via PtraceBackend::exec. Phone Alpine command remains manual. |
 | _—_ | _pipeline completions append here (newest first)_ | | | |
 
 ## A. Phase 1 — OCI on proot
@@ -59,6 +60,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | ID | Feature | Completed | Spec | Notes |
 |----|---------|-----------|------|-------|
 | `cli-detach` | Start a container in the background, write its PID and log under the store, and return; commands to list running containers, show their logs, and stop them; remove stale records after a crash or killed Termux session | 2026-12-28 | `README.md` | Host tests pass; device_detach and phone checks remain manual |
+| `cli-backend-select` | `--backend proot\|native` selects the runtime implementation | 2027-01-01 | `README.md` | Foreground native run via PtraceBackend::exec. Phone Alpine command remains manual. |
 ## D. Ops and device validation
 
 | ID | Feature | Completed | Spec | Notes |

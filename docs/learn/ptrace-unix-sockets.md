@@ -6,7 +6,7 @@ A pathname Unix socket is a filesystem node. If a guest binds `/tmp/graft.sock`,
 
 After this feature, `PtraceBackend::exec` translates pathname `AF_UNIX` addresses on `bind`, `connect`, `sendto`, and `sendmsg`, detranslates returned pathnames, leaves abstract and unnamed addresses alone, rewrites `accept` to `accept4`, and keeps `openat2` cancelled with `-ENOSYS`. `SCM_RIGHTS` stays on the kernel path. The next relative `openat` on a received directory fd still reverse-maps `/proc/<tid>/fd`.
 
-`graft run --backend native` is still rejected. The ignored `device_unix_sockets` test calls `PtraceBackend::exec` directly.
+The ignored `device_unix_sockets` test calls `PtraceBackend::exec` directly. A phone can also start a foreground guest with `graft --backend native run`; see [CLI backend selection](cli-backend-select.md).
 
 [Unix sockets and SCM_RIGHTS](unix-sockets-and-scm-rights.md) is the concept note. [fd and cwd tracking](fd-and-cwd-tracking.md) is the prerequisite for received fds. [Dirfds, guest cwd, and hard links](ptrace-vfs.md) is the prerequisite for reverse-map and relative `openat`. [Android SIGSYS repair](ptrace-sigsys.md) is the prerequisite for trapped `accept`. [Threads, clone races, non-leader execve, and signals](ptrace-threads.md) is the prerequisite for a forked child that connects and passes an fd.
 
@@ -198,4 +198,4 @@ The test installs the freestanding guest, binds host `/proc`, sets `fake_root: t
 
 ## Scope
 
-The host examples inspect Unix sockets and tests in this repository. They do not start Graft’s tracer. The native backend is a compatibility shim. `ptrace-private-net` and `ptrace-sysv-shm` stay after Phase 2. `--backend native` stays rejected until `cli-backend-select`.
+The host examples inspect Unix sockets and tests in this repository. They do not start Graft’s tracer. The native backend is a compatibility shim. `ptrace-private-net` and `ptrace-sysv-shm` stay after Phase 2. Foreground `graft --backend native run` is [CLI backend selection](cli-backend-select.md).

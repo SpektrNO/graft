@@ -6,7 +6,7 @@ Graft is one Git repository and several Rust crates. The CLI is the only binary.
 
 A **workspace** is Cargo’s way to build those crates together. One `Cargo.lock` pins every dependency. `cargo test --workspace` checks every member.
 
-The Phase 1 crates and `graft run` are implemented. `backend-ptrace` contains the device probe, and its `exec` is still a stub. The boundary rule is: `oci-core` stays free of ptrace so a Linux host can unit-test pull, extract, and path policy. Anything that talks to a traced process belongs in `backend-ptrace`. Its logic and architecture-neutral wrappers are tested on the host, and the aarch64 probe runs on an aarch64 host or the phone.
+The Phase 1 crates and `graft run` are implemented. `backend-ptrace` contains the device probe and `PtraceBackend::exec`. The boundary rule is: `oci-core` stays free of ptrace so a Linux host can unit-test pull, extract, and path policy. Anything that talks to a traced process belongs in `backend-ptrace`. Its logic and architecture-neutral wrappers are tested on the host, and the aarch64 probe runs on an aarch64 host or the phone.
 
 ## Where it lives
 
@@ -119,9 +119,9 @@ Open `crates/oci-core/src/lib.rs` and `crates/backend-ptrace/src/lib.rs`. Which 
 
 ### 3. See where backend selection happens
 
-Run `cargo run -p graft -- --backend native run alpine`. Record the exit status with `echo $?`. Which crate rejects this request?
+Run `cargo run -p graft -- --backend native run alpine`. Record the exit status with `echo $?`. Which crate reports the failure on this host?
 
-**Check.** The process prints `graft: the native backend is not available yet` and a usage hint on stderr, and `$?` is `125`. `crates/cli` rejects the request while parsing arguments, before it looks for `proot` or opens the store, so the result is the same on a host and on a phone. `--help` is the success path and exits `0`.
+**Check.** On this x86_64 host the process prints `graft: backend-ptrace needs an aarch64 Linux or Android host` and `$?` is `125`. `crates/cli` accepts `--backend native` while parsing, then `PtraceBackend::check_host` fails before the store opens. `--help` is the success path and exits `0`. `--backend native tui` prints `the native backend does not support this command yet`.
 
 ### 4. Add a host-only unit test to the practice workspace
 

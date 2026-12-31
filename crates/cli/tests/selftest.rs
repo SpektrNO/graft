@@ -58,6 +58,11 @@ fn selftest_probe() {
             "graft: selftest --probe needs an aarch64 Linux or Android host\n"
         );
     }
+
+    let native = graft(&["--backend", "native", "selftest", "--probe"]);
+    assert_eq!(native.status, out.status);
+    assert_eq!(native.stdout, out.stdout);
+    assert_eq!(native.stderr, out.stderr);
 }
 
 #[test]
@@ -66,7 +71,6 @@ fn selftest_usage() {
         &["selftest"][..],
         &["selftest", "--bogus"],
         &["selftest", "--probe", "extra"],
-        &["--backend", "native", "selftest", "--probe"],
     ] {
         let out = graft(args);
         assert_eq!(out.status, 125, "{args:?}");

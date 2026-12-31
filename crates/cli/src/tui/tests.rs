@@ -429,6 +429,7 @@ fn captured_runs_do_not_bind_the_terminal() {
         image: "alpine".into(),
         pull: false,
         detach: false,
+        backend: crate::args::Backend::Proot,
         options: RunOptions::default(),
         binds: Vec::new(),
     };

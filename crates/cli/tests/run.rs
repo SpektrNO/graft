@@ -81,6 +81,7 @@ fn help_goes_to_stdout() {
         let output = run(&f, args);
         assert_eq!(output.status, 0);
         assert!(output.stdout.contains("Usage:"));
+        assert!(output.stdout.contains("proot|native"));
         assert!(output.stdout.contains("GRAFT_STORE"));
         assert_eq!(output.stderr, "");
     }
@@ -103,7 +104,7 @@ fn tui_needs_a_terminal() {
 fn usage_errors_exit_125() {
     let _lock = script_lock();
     let f = Fixture::new();
-    let cases: [&[&str]; 9] = [
+    let cases: [&[&str]; 10] = [
         &[],
         &["bogus"],
         &["run"],
@@ -111,16 +112,24 @@ fn usage_errors_exit_125() {
         &["run", "-it", IMAGE],
         &["run", "-e"],
         &["--backend"],
-        &["--backend", "native", "run", IMAGE],
         &["--backend", "other", "run", IMAGE],
+        &["--backend", "ptrace", "run", IMAGE],
+        &["--backend", "native", "run", "-d", IMAGE],
     ];
     for case in cases {
         let output = run(&f, case);
         assert_failure(&output);
         assert_eq!(output.stderr.lines().count(), 2, "{}", output.stderr);
     }
-    let output = run(&f, &["--backend", "native", "run", IMAGE]);
-    assert!(output.stderr.contains("not available yet"));
+    let output = run(&f, &["--backend", "native", "tui"]);
+    assert_failure(&output);
+    assert!(
+        output
+            .stderr
+            .contains("the native backend does not support this command yet"),
+        "{}",
+        output.stderr
+    );
 
     let bad = [OsString::from("run"), OsString::from_vec(vec![0xff])];
     assert_failure(&run(&f, &bad));
@@ -171,6 +180,42 @@ fn missing_proot_is_reported_before_the_store() {
     assert_failure(&output);
     assert!(output.stderr.contains("GRAFT_PROOT_NO_SECCOMP"));
     assert!(!f.store().exists());
+}
+
+#[test]
+fn native_run_checks_the_host_before_the_store() {
+    let _lock = script_lock();
+    let f = Fixture::new();
+    f.fake_proot(0);
+    let output = run(&f, &["--backend", "native", "run", IMAGE]);
+    if cfg!(all(
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "android")
+    )) {
+        // A real native run needs a stored or pulled image on this host.
+        return;
+    }
+    assert_failure(&output);
+    assert!(
+        output
+            .stderr
+            .contains("backend-ptrace needs an aarch64 Linux or Android host"),
+        "{}",
+        output.stderr
+    );
+    assert!(!f.store().exists());
+    assert!(!f.was_run());
+}
+
+#[test]
+fn native_management_commands_ignore_the_backend_flag() {
+    let _lock = script_lock();
+    let f = Fixture::new();
+    let plain = run(&f, &["ps"]);
+    let native = run(&f, &["--backend", "native", "ps"]);
+    assert_eq!(plain.status, native.status);
+    assert_eq!(plain.stdout, native.stdout);
+    assert_eq!(plain.stderr, native.stderr);
 }
 
 #[test]

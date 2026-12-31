@@ -4,7 +4,7 @@
 
 Android apps run under a seccomp filter. A blocked syscall does not run. The kernel reports it as `SIGSYS` with `si_code == SYS_SECCOMP`. If the guest treats that signal as fatal, the process dies. Graft's native backend now repairs those traps: it swallows `SIGSYS`, writes `-ENOSYS` or `-EPERM` into `x0`, and lets the guest continue.
 
-This slice still repaired traps for the path-slice guest. Path rewrite, scratch slots, and the `openat2` cancel stay as the path slice left them. Loader exec is [ptrace-loader-exec](ptrace-loader-exec.md). When `fake_root` is set, a trapped credential setter now updates virtual creds and returns 0; see [ptrace-fake-root](ptrace-fake-root.md). `graft run --backend native` is still rejected; the device test calls `PtraceBackend::exec` directly.
+This slice still repaired traps for the path-slice guest. Path rewrite, scratch slots, and the `openat2` cancel stay as the path slice left them. Loader exec is [ptrace-loader-exec](ptrace-loader-exec.md). When `fake_root` is set, a trapped credential setter now updates virtual creds and returns 0; see [ptrace-fake-root](ptrace-fake-root.md). The ignored device test still calls `PtraceBackend::exec` directly. A phone can also start a foreground guest with `graft --backend native run`; see [CLI backend selection](cli-backend-select.md).
 
 [Syscall cancel and SIGSYS](syscall-cancel-and-sigsys.md) explains cancel and the observed stop order. [The device probe](ptrace-device-probe.md) recorded which calls this phone traps. [Static path slice](ptrace-path-slice.md) is the tracer loop this feature extends.
 

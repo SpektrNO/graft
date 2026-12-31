@@ -239,6 +239,7 @@ impl App {
                 image: reference,
                 pull,
                 detach: false,
+                backend: crate::args::Backend::Proot,
                 options: RunOptions::default(),
                 binds: Vec::new(),
             },

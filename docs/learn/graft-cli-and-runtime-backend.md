@@ -5,7 +5,7 @@
 `graft run` is the command a user types to start a container. One invocation finds or pulls an image, unpacks it, prepares a private copy, runs a program in that copy, removes the copy, and exits with the program’s status. This lesson covers that foreground run. `graft run -d` starts a container that keeps running after the command returns; see [Detached containers](cli-detach.md).
 
 ```text
-graft [--backend proot] run [-d|--detach] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
+graft [--backend proot|native] run [-d|--detach] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
 ```
 
 The CLI coordinates work that other crates own. `oci-core` pulls, extracts, and prepares. `backend-proot` starts the guest. The CLI parses arguments, calls those pieces in order, and turns the outcome into an exit status.
@@ -19,7 +19,7 @@ On `main`:
 - `crates/oci-core/src/registry.rs` adds `cached_image` and `pull_and_record`.
 - `crates/backend-proot/src/lib.rs` adds `ProotBackend::check_host`.
 
-Backlog id: `cli-run`. Locked choices: [docs/decisions/005-cli-run.md](../decisions/005-cli-run.md). `cli-backend-select` will later make `--backend native` a real choice, `graft selftest --probe` runs the device probe ([The device probe](ptrace-device-probe.md)), and `cli-selftest` will later add the full selftest.
+Backlog id: `cli-run`. Locked choices: [docs/decisions/005-cli-run.md](../decisions/005-cli-run.md). [CLI backend selection](cli-backend-select.md) makes `--backend native` a real choice for a foreground run. `graft selftest --probe` runs the device probe ([The device probe](ptrace-device-probe.md)), and `cli-selftest` will later add the full selftest.
 
 ## Where it lives
 
@@ -28,7 +28,7 @@ Backlog id: `cli-run`. Locked choices: [docs/decisions/005-cli-run.md](../decisi
 | Binary | `crates/cli`, package name `graft` |
 | Contract | `crates/runtime-api` |
 | Plan | Decision 5 and Sections 2, 3, and 4 |
-| Status | Implemented with the `proot` backend. `PtraceBackend::exec` runs loader exec with dirfd rewrite, guest cwd, hard-link emulation, virtual uid 0, sidecar `stat` patching, seccomp `SIGSYS` repair, threads, fork, ordinary signals, and pathname Unix sockets; `graft run --backend native` is still rejected. `graft selftest --probe` runs the device probe. |
+| Status | Implemented with the `proot` backend by default. `graft --backend native run` calls `PtraceBackend::exec`. Native `tui` and detach are not available yet. `graft selftest --probe` runs the device probe. |
 | Host tests | Unit tests in `crates/cli/src/` and `crates/cli/tests/run.rs` |
 | Device test | `crates/cli/tests/device_run.rs` |
 | Runs on | **Needs an Android phone** with Termux `proot` for a real guest. The host tests use a fake registry and a fake `proot`. |

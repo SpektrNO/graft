@@ -45,6 +45,9 @@ pub(crate) fn start(request: &RunRequest, context: &RunContext) -> u8 {
 }
 
 fn launch(request: &RunRequest, context: &RunContext) -> Result<String, String> {
+    if request.backend == crate::args::Backend::Native {
+        return Err(crate::args::NATIVE_UNSUPPORTED.into());
+    }
     let setup = Setup::new(request, context)?;
     record::sweep(&setup.store, &to_stderr)?;
     let image = setup.load_image(request, context, &to_stderr)?;
@@ -67,6 +70,7 @@ fn launch(request: &RunRequest, context: &RunContext) -> Result<String, String> 
             image: request.image.clone(),
             pull: false,
             detach: true,
+            backend: crate::args::Backend::Proot,
             options: request.options.clone(),
             binds,
         },

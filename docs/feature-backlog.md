@@ -52,7 +52,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 
 | ID | Feature | Status | Spec |
 |----|---------|--------|------|
-| `cli-backend-select` | `--backend proot\|native` selects the runtime implementation | ⬜ | `README.md` |
+| `cli-backend-select` | `--backend proot\|native` selects the runtime implementation | ✅ | `README.md` |
 | `cli-selftest` | Host and device selftest covering extract, path policy, and probe results | ⬜ | `README.md` |
 | `cli-detach` | Start a container in the background, write its PID and log under the store, and return; commands to list running containers, show their logs, and stop them; remove stale records after a crash or killed Termux session | ✅ | `README.md` |
 
