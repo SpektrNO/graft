@@ -6,13 +6,13 @@ use std::fmt;
 use oci_core::RunOptions;
 
 pub(crate) const USAGE_HINT: &str =
-    "usage: graft [--backend proot] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]";
+    "usage: graft [--backend proot|native] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]";
 
 pub(crate) const HELP: &str = "\
 graft - userspace OCI runner for unrooted Android
 
 Usage:
-  graft [--backend proot] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
+  graft [--backend proot|native] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
   graft ps [-a]
   graft logs [-f] ID
   graft stop ID
@@ -24,7 +24,7 @@ Usage:
 
 Options:
   -h, --help          Show this help
-  -b, --backend NAME  Runtime backend (proot)
+  -b, --backend NAME  Runtime backend (proot|native); default proot
 
 Run options:
   -d, --detach        Run in the background and print the container id
@@ -69,6 +69,17 @@ pub(crate) enum Invocation {
 
 /// The internal command that starts a detached supervisor.
 pub(crate) const SUPERVISE: &str = "__supervise";
+
+/// Native `run -d` and native `tui` are not implemented yet (D2 A).
+pub(crate) const NATIVE_UNSUPPORTED: &str = "the native backend does not support this command yet";
+
+/// Runtime chosen by `--backend`. Missing flag means [`Backend::Proot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Backend {
+    #[default]
+    Proot,
+    Native,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SuperviseRequest {
@@ -123,6 +134,7 @@ pub(crate) struct RunRequest {
     pub(crate) image: String,
     pub(crate) pull: bool,
     pub(crate) detach: bool,
+    pub(crate) backend: Backend,
     pub(crate) options: RunOptions,
     /// Raw `-v` values, parsed during validation.
     pub(crate) binds: Vec<String>,
@@ -160,19 +172,25 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
         return supervise(args).map(Invocation::Supervise);
     }
 
+    let mut backend = Backend::Proot;
     loop {
         let arg = args
             .next()
             .ok_or_else(|| usage("missing command; expected `run` or `tui`"))?;
         match arg.as_str() {
             "-h" | "--help" => return Ok(Invocation::Help),
-            "-b" | "--backend" => match value(&mut args, &arg)?.as_str() {
-                "proot" => {}
-                "native" => return Err(usage("the native backend is not available yet")),
-                other => return Err(usage(format!("unknown backend `{other}`"))),
-            },
+            "-b" | "--backend" => {
+                backend = match value(&mut args, &arg)?.as_str() {
+                    "proot" => Backend::Proot,
+                    "native" => Backend::Native,
+                    other => return Err(usage(format!("unknown backend `{other}`"))),
+                };
+            }
             "run" => break,
             "tui" => {
+                if backend == Backend::Native {
+                    return Err(usage(NATIVE_UNSUPPORTED));
+                }
                 return match args.next().as_deref() {
                     None => Ok(Invocation::Tui),
                     Some("-h" | "--help") => Ok(Invocation::Help),
@@ -185,7 +203,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
                         }
                     }
                     Some(_) => Err(usage("`tui` takes no arguments")),
-                }
+                };
             }
             "ps" => {
                 let (all, _) = manage(&mut args, "ps", Some("-a"), false)?;
@@ -243,10 +261,14 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
     if !command.is_empty() {
         options.command = Some(command);
     }
+    if backend == Backend::Native && detach {
+        return Err(usage(NATIVE_UNSUPPORTED));
+    }
     Ok(Invocation::Run(RunRequest {
         image,
         pull,
         detach,
+        backend,
         options,
         binds,
     }))
@@ -310,6 +332,7 @@ fn supervise(mut args: impl Iterator<Item = String>) -> Result<SuperviseRequest,
             image,
             pull: false,
             detach: true,
+            backend: Backend::Proot,
             options,
             binds,
         },
@@ -377,7 +400,10 @@ mod tests {
             parse_str(&["--backend", "proot", "selftest", "--probe"]),
             Ok(Invocation::SelftestProbe)
         );
-        assert!(error(&["--backend", "native", "selftest", "--probe"]).contains("not available"));
+        assert_eq!(
+            parse_str(&["--backend", "native", "selftest", "--probe"]),
+            Ok(Invocation::SelftestProbe)
+        );
         assert_eq!(
             error(&["selftest"]),
             "selftest needs --probe; the full selftest is not available yet"
@@ -439,11 +465,26 @@ mod tests {
     #[test]
     fn backend_flag() {
         let plain = request(&["run", "alpine"]);
+        assert_eq!(plain.backend, Backend::Proot);
         assert_eq!(request(&["--backend", "proot", "run", "alpine"]), plain);
         assert_eq!(request(&["-b", "proot", "run", "alpine"]), plain);
-        assert!(error(&["--backend", "native", "run", "alpine"]).contains("not available yet"));
+        let native = request(&["--backend", "native", "run", "alpine"]);
+        assert_eq!(native.backend, Backend::Native);
+        assert_eq!(native.image, "alpine");
+        assert_eq!(
+            request(&["-b", "native", "run", "alpine"]).backend,
+            Backend::Native
+        );
         assert!(error(&["--backend", "other", "run", "alpine"]).contains("unknown backend"));
+        assert!(error(&["--backend", "ptrace", "run", "alpine"]).contains("unknown backend"));
         assert!(error(&["run", "--backend", "proot", "alpine"]).contains("unknown flag"));
+        assert_eq!(
+            error(&["--backend", "native", "run", "-d", "alpine"]),
+            NATIVE_UNSUPPORTED
+        );
+        assert_eq!(error(&["--backend", "native", "tui"]), NATIVE_UNSUPPORTED);
+        assert!(HELP.contains("proot|native"));
+        assert!(USAGE_HINT.contains("proot|native"));
     }
 
     #[test]
@@ -502,13 +543,17 @@ mod tests {
             assert_eq!(parse_str(args).as_ref(), Ok(&expected), "{args:?}");
             let with_backend: Vec<&str> =
                 ["--backend", "proot"].iter().chain(args).copied().collect();
-            assert_eq!(parse_str(&with_backend), Ok(expected), "{args:?}");
+            assert_eq!(parse_str(&with_backend).as_ref(), Ok(&expected), "{args:?}");
             let native: Vec<&str> = ["--backend", "native"]
                 .iter()
                 .chain(args)
                 .copied()
                 .collect();
-            assert!(error(&native).contains("not available yet"));
+            if matches!(expected, Invocation::Tui | Invocation::TuiAttach(_)) {
+                assert_eq!(error(&native), NATIVE_UNSUPPORTED, "{args:?}");
+            } else {
+                assert_eq!(parse_str(&native).as_ref(), Ok(&expected), "{args:?}");
+            }
         }
         for command in ["ps", "logs", "stop", "rm"] {
             for help in ["-h", "--help"] {

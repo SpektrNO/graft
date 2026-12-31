@@ -1,9 +1,9 @@
 # Handoff: `--backend proot|native` selects the runtime implementation
 
-**Status:** spec  
+**Status:** implementing  
 **Created:** 2026-12-31  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** in progress
 
 The parent issue currently points Spec at `README.md`. The `cli-backend-select` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "`--backend proot|native` selects the runtime implementation". The implementable contract is this handoff, plus the design sources named below.
 
