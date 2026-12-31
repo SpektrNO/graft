@@ -19,11 +19,11 @@ Open decisions D1–D12 are listed at the end. Implementation waits until those 
 |-------|-------|
 | Feature id | `ptrace-vfs` |
 | Parent issue | #80 — https://github.com/SpektrNO/graft/issues/80 |
-| Open tasks | `spec` (#81, in progress), `oci` (#82), `runtime` (#83), `backend` (#84), `cli` (#85), `verify` (#86), `docs` (#87) |
+| Open tasks | `oci` (#82), `runtime` (#83), `backend` (#84), `cli` (#85), `verify` (#86), `docs` (#87). Spec #81 is done. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
-There is no `audit` task. Spec task #81 is in progress. The parent issue #80 stays open until the implementation lands.
+There is no `audit` task. Spec task #81 is done. The parent issue #80 stays open until the implementation lands.
 
 ## Intent
 
