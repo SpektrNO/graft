@@ -1,9 +1,9 @@
 # Handoff: Unix sockets, `SCM_RIGHTS`, and `openat2` emulation if a guest needs it
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-31  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** complete
 
 The parent issue currently points Spec at `README.md`. The `ptrace-unix-sockets` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Unix sockets, `SCM_RIGHTS`, `openat2` emulation if a guest needs it". The implementable contract is this handoff, plus the design sources named below.
 
@@ -19,7 +19,7 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, and D7 A on 2026-12-31. Th
 |-------|-------|
 | Feature id | `ptrace-unix-sockets` |
 | Parent issue | #104 — https://github.com/SpektrNO/graft/issues/104 |
-| Open tasks | `oci` (#106), `runtime` (#107), `backend` (#108), `cli` (#109), `verify` (#110), `docs` (#111). Spec #105 is done. |
+| Open tasks | none. Spec #105, oci #106, runtime #107, backend #108, cli #109, verify #110, and docs #111 are done. Parent feature: #104 stays open until this implementation lands. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -456,20 +456,24 @@ No open decisions remain.
 
 ### Changes
 
--
+- `backend-ptrace` translates pathname `AF_UNIX` addresses on `bind`, `connect`, `sendto`, and `sendmsg`, and detranslates returned pathnames. Abstract, unnamed, and non-`AF_UNIX` addresses pass through.
+- `accept` is rewritten to `accept4` at entry. `openat2` stays cancelled with `-ENOSYS`. A translated host path that exceeds `sun_path` uses a short alias. A reverse-map miss becomes an unnamed address.
+- `oci-core` and `runtime-api` are unchanged. `--backend native` stays rejected.
+- Added ignored `device_unix_sockets` and `docs/learn/ptrace-unix-sockets.md`.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] How tested: `cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo test --workspace --locked`, `cargo check -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu --locked`, and the same check for `aarch64-linux-android` with the NDK clang. Device tests were ignored on this x86_64 host.
+- [ ] What remains manual: `cargo test -p graft --test device_unix_sockets -- --ignored --nocapture` on an aarch64 Termux phone. Save the output.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None.
 
 ### Follow-ups
 
--
+- Phone run of `device_unix_sockets`.
+- `cli-backend-select` is the next CLI slice. `ptrace-private-net` and `ptrace-sysv-shm` stay after Phase 2.
 
 ---
 

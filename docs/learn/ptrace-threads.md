@@ -186,4 +186,4 @@ The test installs the freestanding guests, binds host `/proc`, sets `fake_root: 
 
 ## Scope
 
-The host examples inspect threads, `fork`, and tests in this repository. They do not start Graft’s tracer. The native backend is a compatibility shim. `ptrace-private-net` and `ptrace-sysv-shm` stay after Phase 2. Unix sockets stay with `ptrace-unix-sockets`.
+The host examples inspect threads, `fork`, and tests in this repository. They do not start Graft’s tracer. The native backend is a compatibility shim. `ptrace-private-net` and `ptrace-sysv-shm` stay after Phase 2. Pathname Unix sockets are [ptrace-unix-sockets](ptrace-unix-sockets.md).

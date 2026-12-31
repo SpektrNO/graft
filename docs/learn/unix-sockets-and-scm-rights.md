@@ -6,7 +6,7 @@ Guests use Unix-domain sockets for local IPC: a pathname under the guest filesys
 
 `SCM_RIGHTS` is a control message that passes an open file descriptor to another process. The receiver gets a new fd without calling `open`. That is why [fd and cwd tracking](fd-and-cwd-tracking.md) treats `/proc/<tid>/fd` as the source of truth.
 
-This is Phase 2 milestone 8. On `main` there is no socket handler; `backend-ptrace` syscall code is a stub. Plan Decision 6 lists the socket calls. Backlog id: `ptrace-unix-sockets`. `openat2` emulation is mentioned in the same backlog row, and only if a guest needs `RESOLVE_IN_ROOT`. Incomplete `openat2` emulation returns `ENOSYS` so libc falls back to `openat`.
+This is Phase 2 milestone 8. On `main`, `PtraceBackend::exec` translates pathname `AF_UNIX` addresses and rewrites `accept` to `accept4`. See [Unix sockets, SCM_RIGHTS, and openat2](ptrace-unix-sockets.md). Plan Decision 6 lists the socket calls. Backlog id: `ptrace-unix-sockets`. `openat2` stays cancelled with `-ENOSYS` so libc falls back to `openat`.
 
 ## Where it lives
 
@@ -14,7 +14,7 @@ This is Phase 2 milestone 8. On `main` there is no socket handler; `backend-ptra
 | --- | --- |
 | Crate | `backend-ptrace` syscall handlers; fd truth in `procfs` |
 | Plan | Decision 6 (AF_UNIX path translation and detranslation); Phase 2 milestone 8 |
-| Status | Stub. Not started. |
+| Status | Pathname rewrite, `accept4` repair, and `SCM_RIGHTS` dirfd follow-up are implemented. `openat2` stays `-ENOSYS`. |
 | Host | Unix sockets and `SCM_RIGHTS` can be practiced on a normal Linux machine. |
 
 ## Concepts

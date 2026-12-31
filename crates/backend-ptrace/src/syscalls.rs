@@ -46,6 +46,17 @@ pub(crate) const NR_STATX: u64 = 291;
 pub(crate) const NR_CLOSE_RANGE: u64 = 436;
 pub(crate) const NR_CLONE3: u64 = 435;
 pub(crate) const NR_OPENAT2: u64 = 437;
+pub(crate) const NR_BIND: u64 = 200;
+pub(crate) const NR_LISTEN: u64 = 201;
+pub(crate) const NR_ACCEPT: u64 = 202;
+pub(crate) const NR_CONNECT: u64 = 203;
+pub(crate) const NR_GETSOCKNAME: u64 = 204;
+pub(crate) const NR_GETPEERNAME: u64 = 205;
+pub(crate) const NR_SENDTO: u64 = 206;
+pub(crate) const NR_RECVFROM: u64 = 207;
+pub(crate) const NR_SENDMSG: u64 = 211;
+pub(crate) const NR_RECVMSG: u64 = 212;
+pub(crate) const NR_ACCEPT4: u64 = 242;
 pub(crate) const AT_FDCWD: i64 = -100;
 
 /// aarch64 `int` arguments are defined only in the low 32 bits.
@@ -165,6 +176,28 @@ pub(crate) fn classify_entry(
         },
         NR_EXECVEAT => EntryAction::Cancel(-ENOSYS),
         _ => EntryAction::Pass,
+    }
+}
+
+/// Calls that carry a pathname `AF_UNIX` address on entry.
+pub(crate) fn unix_translate_in(nr: u64) -> bool {
+    matches!(nr, NR_BIND | NR_CONNECT | NR_SENDTO | NR_SENDMSG)
+}
+
+/// Calls that may return a pathname `AF_UNIX` address on exit.
+pub(crate) fn unix_detranslate_out(nr: u64) -> bool {
+    matches!(
+        nr,
+        NR_GETSOCKNAME | NR_GETPEERNAME | NR_ACCEPT | NR_ACCEPT4 | NR_RECVFROM | NR_RECVMSG
+    )
+}
+
+/// `bind` does not follow the last symlink. Connect-style lookups do.
+pub(crate) fn unix_follow(nr: u64) -> oci_core::Follow {
+    if nr == NR_BIND {
+        oci_core::Follow::NoFollowLast
+    } else {
+        oci_core::Follow::FollowLast
     }
 }
 
@@ -340,6 +373,13 @@ mod tests {
                 follow: Follow::NoFollowLast
             }
         );
+        assert!(unix_translate_in(NR_BIND));
+        assert!(unix_translate_in(NR_SENDMSG));
+        assert!(unix_detranslate_out(NR_ACCEPT));
+        assert!(unix_detranslate_out(NR_ACCEPT4));
+        assert!(!unix_translate_in(NR_LISTEN));
+        assert_eq!(unix_follow(NR_BIND), Follow::NoFollowLast);
+        assert_eq!(unix_follow(NR_CONNECT), Follow::FollowLast);
     }
 
     #[test]

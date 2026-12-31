@@ -29,6 +29,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | 2026-12-31 | `ptrace-vfs` | dirfd + procfs resolver, `chdir` / `getcwd`, `dup3` / `close_range`, hard-link emulation | #80 | Host-verified; phone device_vfs remains manual |
 | 2026-12-31 | `ptrace-fake-root` | Virtual uid 0, sidecar stat patch, `chown` / `mknod` emulation | #88 | Host-verified; phone device_fake_root remains manual |
 | 2026-12-31 | `ptrace-threads` | Threads, clone races, `execve` from a non-leader thread, signals | #96 | Multi-TID tracer, clone races, non-leader execve, and signals. Phone run of device_threads remains manual. |
+| 2026-12-31 | `ptrace-unix-sockets` | Unix sockets, `SCM_RIGHTS`, `openat2` emulation if a guest needs it | #104 | Pathname AF_UNIX rewrite, accept4 repair, SCM_RIGHTS dirfd follow-up. Phone run of device_unix_sockets remains manual. |
 | _—_ | _pipeline completions append here (newest first)_ | | | |
 
 ## A. Phase 1 — OCI on proot
@@ -52,6 +53,7 @@ Shipped features registry. Complements [feature-backlog.md](./feature-backlog.md
 | `ptrace-vfs` | dirfd + procfs resolver, `chdir` / `getcwd`, `dup3` / `close_range`, hard-link emulation | 2026-12-31 | `README.md` | Host-verified; phone device_vfs remains manual |
 | `ptrace-fake-root` | Virtual uid 0, sidecar stat patch, `chown` / `mknod` emulation | 2026-12-31 | `README.md` | Host-verified; phone device_fake_root remains manual |
 | `ptrace-threads` | Threads, clone races, `execve` from a non-leader thread, signals | 2026-12-31 | `README.md` | Multi-TID tracer, clone races, non-leader execve, and signals. Phone run of device_threads remains manual. |
+| `ptrace-unix-sockets` | Unix sockets, `SCM_RIGHTS`, `openat2` emulation if a guest needs it | 2026-12-31 | `README.md` | Pathname AF_UNIX rewrite, accept4 repair, SCM_RIGHTS dirfd follow-up. Phone run of device_unix_sockets remains manual. |
 ## C. CLI
 
 | ID | Feature | Completed | Spec | Notes |

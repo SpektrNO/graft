@@ -6,7 +6,8 @@
 //! emulates hard links, presents virtual uid 0 when `fake_root` is set, patches
 //! `stat` from the sidecar, repairs Android seccomp `SIGSYS`, answers
 //! `/proc/self/exe` with the guest ELF path, follows every new TID, and
-//! delivers ordinary signals.
+//! delivers ordinary signals, rewrites pathname `AF_UNIX` addresses, and
+//! rewrites `accept` to `accept4`.
 //! Unsafe code is confined to [`sys`].
 
 #![deny(unsafe_code)]
@@ -42,6 +43,7 @@ pub mod sys;
 pub mod syscalls;
 pub mod tasks;
 pub mod tracer;
+pub mod unixsock;
 
 use runtime_api::{RuntimeBackend, RuntimeSpec};
 

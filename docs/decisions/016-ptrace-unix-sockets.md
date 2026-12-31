@@ -38,4 +38,5 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, and D7 A on 2026-12-31.
 - `oci-core` stays free of ptrace. `runtime-api` stays unchanged.
 - `--backend native` remains unavailable from the CLI.
 - The phone run of `device_unix_sockets` is manual.
+- Implementation lives in `unixsock.rs` and the tracer. Host tests cover classify, reverse-map, aliases, and the `accept` rewrite. The ignored `device_unix_sockets` test is the phone check.
 - Graft remains a compatibility shim.
