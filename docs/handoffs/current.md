@@ -19,7 +19,7 @@ Decisions that need the user are listed under **Open decisions**. Recommended op
 |-------|-------|
 | Feature id | `ptrace-fake-root` |
 | Parent issue | #88 — https://github.com/SpektrNO/graft/issues/88 |
-| Open tasks | `spec` (#89, in progress), `oci` (#90), `runtime` (#91), `backend` (#92), `cli` (#93), `verify` (#94), `docs` (#95) |
+| Open tasks | `oci` (#90), `runtime` (#91), `backend` (#92), `cli` (#93), `verify` (#94), `docs` (#95). Spec #89 is done. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
