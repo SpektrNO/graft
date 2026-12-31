@@ -90,7 +90,6 @@ pub(crate) trait SliceTracee {
     fn resume_tid(&mut self, _tid: i32, signal: i32) -> Result<(), String> {
         self.resume(signal)
     }
-    fn task_count(&mut self) -> usize;
     fn kill_tree(&mut self);
     fn fd_link(&mut self, fd: i32) -> Result<Vec<u8>, i32>;
     fn geteventmsg(&mut self) -> Result<u64, String> {
@@ -527,6 +526,13 @@ impl<T: SliceTracee> Session<T> {
             PTRACE_EVENT_CLONE, PTRACE_EVENT_EXEC, PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK, SIGSTOP,
             SIGSYS, SYSCALL_STOP,
         };
+        // PTRACE_SETOPTIONS requires a stopped tracee. The clone event can
+        // arrive while the new TID is still running, so options wait for that
+        // TID's first stop.
+        if self.tasks.needs_options(self.current_tid) {
+            self.tracee.follow_tid(self.current_tid)?;
+            self.tasks.mark_options_applied(self.current_tid);
+        }
         if event == PTRACE_EVENT_CLONE || event == PTRACE_EVENT_FORK || event == PTRACE_EVENT_VFORK
         {
             return self.on_new_task(event);
@@ -693,7 +699,6 @@ impl<T: SliceTracee> Session<T> {
             );
         }
         let pending = self.tasks.on_new_task(self.current_tid, child, flags);
-        self.tracee.follow_tid(child)?;
         self.tracee.resume(0)?;
         if let Some(stop) = pending {
             self.queued.push_back((child, stop.status, stop.event));
@@ -1512,7 +1517,7 @@ impl<T: SliceTracee> Session<T> {
             .map(|rec| self.tasks.live_in_mm(rec.mm) as u64)
             .unwrap_or(1);
         let need = crate::scratch::map_len_for_slots(slots);
-        if need <= self.scratch_len {
+        if crate::scratch::slot_count(self.scratch_len) >= slots && need <= self.scratch_len {
             return Ok(false);
         }
         self.inject_mmap_len(need)?;
@@ -2285,9 +2290,6 @@ mod real {
         fn resume_tid(&mut self, tid: i32, signal: i32) -> Result<(), String> {
             sys::resume_syscall(tid, signal).map_err(|err| format!("resume: {err}"))
         }
-        fn task_count(&mut self) -> usize {
-            sys::descendant_count(self.leader)
-        }
         fn kill_tree(&mut self) {
             sys::kill_tree(self.leader);
             self.child.kill();
@@ -2341,7 +2343,6 @@ mod tests {
         regs: UserPtRegs,
         syscallno: i32,
         mem: Vec<(u64, Vec<u8>)>,
-        tasks: usize,
         killed: bool,
         last_resume: i32,
         info: Option<u8>,
@@ -2350,6 +2351,7 @@ mod tests {
         fds: HashMap<i32, Vec<u8>>,
         current: i32,
         eventmsg: u64,
+        followed: Vec<i32>,
     }
 
     impl Script {
@@ -2362,7 +2364,6 @@ mod tests {
                 regs,
                 syscallno: 56,
                 mem: Vec::new(),
-                tasks: 1,
                 killed: false,
                 last_resume: 0,
                 info: None,
@@ -2371,6 +2372,7 @@ mod tests {
                 fds: HashMap::new(),
                 current: 1,
                 eventmsg: 0,
+                followed: Vec::new(),
             }
         }
 
@@ -2393,6 +2395,10 @@ mod tests {
         }
         fn geteventmsg(&mut self) -> Result<u64, String> {
             Ok(self.eventmsg)
+        }
+        fn follow_tid(&mut self, tid: i32) -> Result<(), String> {
+            self.followed.push(tid);
+            Ok(())
         }
         fn wait(&mut self) -> Result<(WaitStatus, i32), String> {
             if self.syscallno == 222 {
@@ -2444,9 +2450,6 @@ mod tests {
         fn resume(&mut self, signal: i32) -> Result<(), String> {
             self.last_resume = signal;
             Ok(())
-        }
-        fn task_count(&mut self) -> usize {
-            self.tasks
         }
         fn kill_tree(&mut self) {
             self.killed = true;
@@ -2618,7 +2621,6 @@ mod tests {
     fn extra_task_is_followed_instead_of_killing_the_tree() {
         let (_root, paths) = rootfs();
         let mut session = started(paths);
-        session.tracee.tasks = 2;
         session.tracee.info = Some(SYSCALL_INFO_ENTRY);
         session.tracee.regs.regs[8] = 64;
         session.on_stop(SYSCALL_STOP, 0).unwrap();
@@ -2658,6 +2660,10 @@ mod tests {
             .unwrap();
         assert!(session.tasks.contains(3));
         assert!(session.tasks.get(3).unwrap().awaiting_first_stop);
+        assert!(session.tracee.followed.is_empty());
+        session.focus(3).unwrap();
+        session.on_stop(SIGSTOP, 0).unwrap();
+        assert_eq!(session.tracee.followed, vec![3]);
         let _ = fs::remove_dir_all(root);
     }
 

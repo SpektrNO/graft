@@ -35,4 +35,5 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-
 - `--backend native` remains unavailable from the CLI.
 - The phone run of `device_threads` is manual.
 - Host tests cover the pending-stop map, slot assignment, clone flag decode, and restart codes. Real multi-TID `exec` runs on aarch64.
+- `PTRACE_SETOPTIONS` is applied on a new TID's first stop. The clone event can arrive while that TID is still running, and `setoptions` then fails with `ESRCH`.
 - Graft remains a compatibility shim.

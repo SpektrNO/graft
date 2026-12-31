@@ -690,10 +690,6 @@ impl GuestChild {
         self.pid
     }
 
-    pub(crate) fn remote(&self) -> io::Result<RemotePid<'_>> {
-        self.remote_tid(self.pid)
-    }
-
     /// Memory access for any traced TID, including a thread or forked child.
     pub(crate) fn remote_tid(&self, tid: i32) -> io::Result<RemotePid<'_>> {
         if !self.alive {
@@ -737,10 +733,6 @@ impl GuestChild {
                 return Err(err);
             }
         }
-    }
-
-    pub(crate) fn mark_dead(&mut self) {
-        self.alive = false;
     }
 
     #[cfg(target_arch = "aarch64")]
