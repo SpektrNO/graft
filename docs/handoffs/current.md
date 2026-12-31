@@ -1,9 +1,9 @@
 # Handoff: Unix sockets, `SCM_RIGHTS`, and `openat2` emulation if a guest needs it
 
-**Status:** spec  
+**Status:** implementing  
 **Created:** 2026-12-31  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** implementing
 
 The parent issue currently points Spec at `README.md`. The `ptrace-unix-sockets` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Unix sockets, `SCM_RIGHTS`, `openat2` emulation if a guest needs it". The implementable contract is this handoff, plus the design sources named below.
 

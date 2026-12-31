@@ -45,8 +45,8 @@ pub fn listed(nr: i32) -> bool {
 pub fn repair(nr: i32) -> Repair {
     match nr {
         // Recorded phone traps and Decision 6 ENOSYS names.
-        99 | 293 | 449 | 425 | 426 | 427 | 264 | 265 | 202 | 435 | 439 | 452 | 280 | 282 | 444
-        | 445 | 446 | 241 | 438 => Repair::Enosys,
+        99 | 293 | 449 | 425 | 426 | 427 | 264 | 265 | 435 | 439 | 452 | 280 | 282 | 444 | 445
+        | 446 | 241 | 438 => Repair::Enosys,
         // Credential setters, mount/namespace, guest ptrace, and seccomp filter.
         146 | 144 | 145 | 143 | 149 | 159 | 151 | 152 | 51 | 40 | 39 | 41 | 97 | 268 | 430
         | 431 | 432 | 433 | 434 | 117 | 277 => Repair::Eperm,
@@ -64,7 +64,6 @@ fn is_named(nr: i32) -> bool {
             | 427
             | 264
             | 265
-            | 202
             | 435
             | 439
             | 452
@@ -122,9 +121,10 @@ mod tests {
     }
 
     #[test]
-    fn accept_is_enosys() {
-        assert_eq!(repair(202).x0(), Some(-ENOSYS));
-        assert!(listed(202));
+    fn accept_is_not_an_enosys_repair() {
+        // D2 A rewrites `accept` to `accept4` at entry. A leftover trap of 202
+        // is no longer a named repair row.
+        assert!(!listed(202));
     }
 
     #[test]

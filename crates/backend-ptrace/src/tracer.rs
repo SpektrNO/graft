@@ -24,14 +24,21 @@ use crate::idstat;
 use crate::procfs::{classify_fd_link, FdLink};
 use crate::sys::uapi::{UserPtRegs, WaitStatus};
 use crate::syscalls::{
-    dirfd_arg, flags_reg, path_args, resolve_guest_at, AT_EMPTY_PATH, AT_FDCWD, EACCES, EBADF,
-    EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, EPERM, ERANGE, NR_CAPGET, NR_CAPSET, NR_CHDIR,
+    dirfd_arg, flags_reg, path_args, resolve_guest_at, unix_detranslate_out, unix_follow,
+    unix_translate_in, AT_EMPTY_PATH, AT_FDCWD, EACCES, EBADF, EFAULT, EINVAL, ENAMETOOLONG,
+    ENOENT, ENOTDIR, EPERM, ERANGE, NR_ACCEPT, NR_ACCEPT4, NR_BIND, NR_CAPGET, NR_CAPSET, NR_CHDIR,
     NR_CLONE, NR_CLONE3, NR_CLOSE, NR_CLOSE_RANGE, NR_DUP, NR_DUP3, NR_EXECVE, NR_EXECVEAT,
     NR_FCHDIR, NR_FCHMODAT, NR_FCHOWN, NR_FCHOWNAT, NR_FSTAT, NR_FSTATFS, NR_GETCWD, NR_GETDENTS64,
-    NR_LINKAT, NR_MKDIRAT, NR_MKNODAT, NR_NEWFSTATAT, NR_OPENAT, NR_OPENAT2, NR_READLINKAT,
-    NR_RENAMEAT, NR_RENAMEAT2, NR_STATX, NR_SYMLINKAT, NR_UNLINKAT, O_CLOEXEC,
+    NR_GETPEERNAME, NR_GETSOCKNAME, NR_LINKAT, NR_MKDIRAT, NR_MKNODAT, NR_NEWFSTATAT, NR_OPENAT,
+    NR_OPENAT2, NR_READLINKAT, NR_RECVFROM, NR_RECVMSG, NR_RENAMEAT, NR_RENAMEAT2, NR_SENDMSG,
+    NR_SENDTO, NR_STATX, NR_SYMLINKAT, NR_UNLINKAT, O_CLOEXEC,
 };
 use crate::tasks::{decode_clone3_flags, decode_clone_flags, is_restart, CloneFlags, TaskTable};
+use crate::unixsock::{
+    classify as classify_unix, encode_pathname, encode_unnamed, msg_name, msg_namelen, needs_alias,
+    read_i32, AliasTable, UnixAddr, MAX_ADDRLEN, MSGHDR_LEN, MSGHDR_NAME, MSGHDR_NAMELEN,
+    SOCKADDR_UN_LEN,
+};
 
 const O_CREAT: u64 = 0o100;
 const RENAME_EXCHANGE: u64 = 2;
@@ -157,6 +164,16 @@ pub(crate) struct Session<T: SliceTracee> {
     proc_save: HashMap<i32, ProcSave>,
     mm_save: HashMap<i32, MmSave>,
     clone_flags: CloneFlags,
+    aliases: AliasTable,
+    pending_unix: Option<UnixPending>,
+}
+
+struct UnixPending {
+    nr: u64,
+    addr: u64,
+    addrlen_ptr: u64,
+    msghdr: u64,
+    bind_alias: Option<Vec<u8>>,
 }
 
 struct PendingExec {
@@ -226,6 +243,7 @@ struct TidSave {
     pending_getdents: Option<PathBuf>,
     pending_meta: Option<MetaOp>,
     clone_flags: CloneFlags,
+    pending_unix: Option<UnixPending>,
 }
 
 #[derive(Clone)]
@@ -292,6 +310,8 @@ impl<T: SliceTracee> Session<T> {
             proc_save: HashMap::new(),
             mm_save: HashMap::new(),
             clone_flags: CloneFlags::default(),
+            aliases: AliasTable::default(),
+            pending_unix: None,
         }
     }
 
@@ -440,6 +460,7 @@ impl<T: SliceTracee> Session<T> {
                 pending_getdents: self.pending_getdents.take(),
                 pending_meta: self.pending_meta.take(),
                 clone_flags: self.clone_flags,
+                pending_unix: self.pending_unix.take(),
             },
         );
     }
@@ -465,6 +486,7 @@ impl<T: SliceTracee> Session<T> {
             self.pending_getdents = saved.pending_getdents;
             self.pending_meta = saved.pending_meta;
             self.clone_flags = saved.clone_flags;
+            self.pending_unix = saved.pending_unix;
         } else {
             self.expecting_exit = false;
             self.pending_chdir = None;
@@ -485,6 +507,7 @@ impl<T: SliceTracee> Session<T> {
             self.pending_getdents = None;
             self.pending_meta = None;
             self.clone_flags = CloneFlags::default();
+            self.pending_unix = None;
         }
     }
 
@@ -588,6 +611,7 @@ impl<T: SliceTracee> Session<T> {
             self.inject_next_entry = true;
             self.expecting_exit = false;
             self.pending_cancel = None;
+            self.pending_unix = None;
             self.pending_execve = false;
             self.pending_exec_image = None;
             if let Some(guest) = self.pending_exe.take() {
@@ -1297,6 +1321,15 @@ impl<T: SliceTracee> Session<T> {
         }
         if nr == NR_OPENAT2 || nr == NR_EXECVEAT {
             return self.cancel(-crate::syscalls::ENOSYS);
+        }
+        if nr == NR_ACCEPT {
+            return self.on_accept_entry();
+        }
+        if unix_translate_in(nr) {
+            return self.on_unix_in(nr);
+        }
+        if unix_detranslate_out(nr) {
+            return self.on_unix_out_entry(nr);
         }
         if nr == NR_EXECVE {
             return self.on_execve();
@@ -2163,6 +2196,9 @@ impl<T: SliceTracee> Session<T> {
         if let Some(op) = self.pending_meta.take() {
             self.finish_meta(op)?;
         }
+        if let Some(pending) = self.pending_unix.take() {
+            self.finish_unix(pending)?;
+        }
         if self.pending_execve {
             self.pending_execve = false;
             let failed_eacces = self
@@ -2406,6 +2442,296 @@ impl<T: SliceTracee> Session<T> {
             return self.paths.to_guest(&backing);
         }
         None
+    }
+
+    fn on_accept_entry(&mut self) -> Result<(), String> {
+        let mut regs = self.tracee.get_regs()?;
+        self.tracee.set_syscallno(NR_ACCEPT4 as i32)?;
+        regs.regs[3] = 0;
+        self.tracee.set_regs(&regs)?;
+        self.last_syscall = NR_ACCEPT;
+        self.record_unix_out(NR_ACCEPT, &regs)?;
+        self.tracee.resume(0)
+    }
+
+    fn on_unix_in(&mut self, nr: u64) -> Result<(), String> {
+        let mut regs = self.tracee.get_regs()?;
+        let (addr, addrlen, msghdr) = match self.unix_in_ptrs(nr, &regs) {
+            Ok(Some(ptrs)) => ptrs,
+            Ok(None) => return self.tracee.resume(0),
+            Err(errno) => return self.cancel(-errno),
+        };
+        let bytes = match self.read_sockaddr(addr, addrlen) {
+            Ok(bytes) => bytes,
+            Err(errno) => return self.cancel(-errno),
+        };
+        match classify_unix(&bytes, addrlen) {
+            Err(errno) => self.cancel(-errno),
+            Ok(UnixAddr::Unnamed | UnixAddr::Abstract | UnixAddr::OtherFamily) => {
+                self.tracee.resume(0)
+            }
+            Ok(UnixAddr::Pathname(path)) => {
+                let follow = unix_follow(nr);
+                let start = if path.first() == Some(&b'/') {
+                    "/".to_string()
+                } else {
+                    self.paths.cwd().to_string()
+                };
+                match resolve_guest_at(&self.paths, &start, &path, follow) {
+                    Err(errno) => self.cancel(errno),
+                    Ok((host, guest)) => {
+                        let host_bytes = host.as_os_str().as_bytes();
+                        let (wire, alias) = if needs_alias(host_bytes) {
+                            match self.aliases.alias_for(&host, &guest) {
+                                Ok(alias) => {
+                                    if nr != NR_BIND {
+                                        self.aliases.prepare_connect_alias(&alias);
+                                    }
+                                    (alias.clone(), Some(alias))
+                                }
+                                Err(errno) => return self.cancel(-errno),
+                            }
+                        } else {
+                            (host_bytes.to_vec(), None)
+                        };
+                        let encoded = encode_pathname(&wire);
+                        if encoded.len() > SOCKADDR_UN_LEN {
+                            return self.cancel(-ENAMETOOLONG);
+                        }
+                        let slot = match self.scratch_slot() {
+                            Some(slot) => slot,
+                            None => return Err("scratch mapping is missing".into()),
+                        };
+                        if self.tracee.write_mem(slot, &encoded).is_err() {
+                            return self.cancel(-EFAULT);
+                        }
+                        if let Err(errno) = self.write_unix_in_ptrs(
+                            nr,
+                            &mut regs,
+                            slot,
+                            encoded.len() as i32,
+                            msghdr,
+                        ) {
+                            return self.cancel(-errno);
+                        }
+                        self.tracee.set_regs(&regs)?;
+                        if nr == NR_BIND {
+                            self.pending_unix = Some(UnixPending {
+                                nr,
+                                addr: slot,
+                                addrlen_ptr: 0,
+                                msghdr: 0,
+                                bind_alias: alias,
+                            });
+                        }
+                        self.tracee.resume(0)
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_unix_out_entry(&mut self, nr: u64) -> Result<(), String> {
+        let regs = self.tracee.get_regs()?;
+        self.record_unix_out(nr, &regs)?;
+        self.tracee.resume(0)
+    }
+
+    fn record_unix_out(&mut self, nr: u64, regs: &UserPtRegs) -> Result<(), String> {
+        let (addr, addrlen_ptr, msghdr) = match nr {
+            NR_GETSOCKNAME | NR_GETPEERNAME | NR_ACCEPT | NR_ACCEPT4 => {
+                (untag(regs.regs[1]), untag(regs.regs[2]), 0)
+            }
+            NR_RECVFROM => (untag(regs.regs[4]), untag(regs.regs[5]), 0),
+            NR_RECVMSG => {
+                let hdr_ptr = untag(regs.regs[1]);
+                if hdr_ptr == 0 {
+                    return Ok(());
+                }
+                let mut hdr = [0u8; MSGHDR_LEN];
+                if self.tracee.read_mem(hdr_ptr, &mut hdr).is_err() {
+                    return Ok(());
+                }
+                let addr = msg_name(&hdr).unwrap_or(0);
+                (untag(addr), hdr_ptr + MSGHDR_NAMELEN as u64, hdr_ptr)
+            }
+            _ => return Ok(()),
+        };
+        if addr == 0 && nr != NR_RECVMSG {
+            return Ok(());
+        }
+        self.pending_unix = Some(UnixPending {
+            nr,
+            addr,
+            addrlen_ptr,
+            msghdr,
+            bind_alias: None,
+        });
+        Ok(())
+    }
+
+    fn unix_in_ptrs(&mut self, nr: u64, regs: &UserPtRegs) -> Result<Option<(u64, i64, u64)>, i64> {
+        match nr {
+            NR_BIND | crate::syscalls::NR_CONNECT => {
+                let addr = untag(regs.regs[1]);
+                if addr == 0 {
+                    return Err(EFAULT);
+                }
+                Ok(Some((addr, dirfd_arg(regs.regs[2]), 0)))
+            }
+            NR_SENDTO => {
+                let addr = untag(regs.regs[4]);
+                if addr == 0 {
+                    return Ok(None);
+                }
+                Ok(Some((addr, dirfd_arg(regs.regs[5]), 0)))
+            }
+            NR_SENDMSG => {
+                let hdr_ptr = untag(regs.regs[1]);
+                if hdr_ptr == 0 {
+                    return Err(EFAULT);
+                }
+                let mut hdr = [0u8; MSGHDR_LEN];
+                if self.tracee.read_mem(hdr_ptr, &mut hdr).is_err() {
+                    return Err(EFAULT);
+                }
+                let addr = untag(msg_name(&hdr).unwrap_or(0));
+                if addr == 0 {
+                    return Ok(None);
+                }
+                let namelen = i64::from(msg_namelen(&hdr).unwrap_or(0));
+                Ok(Some((addr, namelen, hdr_ptr)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn write_unix_in_ptrs(
+        &mut self,
+        nr: u64,
+        regs: &mut UserPtRegs,
+        slot: u64,
+        addrlen: i32,
+        msghdr: u64,
+    ) -> Result<(), i64> {
+        match nr {
+            NR_BIND | crate::syscalls::NR_CONNECT => {
+                regs.regs[1] = slot;
+                regs.regs[2] = addrlen as u64;
+                Ok(())
+            }
+            NR_SENDTO => {
+                regs.regs[4] = slot;
+                regs.regs[5] = addrlen as u64;
+                Ok(())
+            }
+            NR_SENDMSG => {
+                if msghdr == 0 {
+                    return Err(EFAULT);
+                }
+                if self
+                    .tracee
+                    .write_mem(msghdr + MSGHDR_NAME as u64, &slot.to_le_bytes())
+                    .is_err()
+                {
+                    return Err(EFAULT);
+                }
+                if self
+                    .tracee
+                    .write_mem(msghdr + MSGHDR_NAMELEN as u64, &addrlen.to_le_bytes())
+                    .is_err()
+                {
+                    return Err(EFAULT);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn read_sockaddr(&mut self, addr: u64, addrlen: i64) -> Result<Vec<u8>, i64> {
+        if addrlen < 0 || addrlen > MAX_ADDRLEN {
+            return Err(EINVAL);
+        }
+        if addr == 0 {
+            return Err(EFAULT);
+        }
+        let mut buf = vec![0u8; addrlen as usize];
+        let n = self.tracee.read_mem(addr, &mut buf).map_err(|_| EFAULT)?;
+        if n < addrlen as usize {
+            return Err(EFAULT);
+        }
+        Ok(buf)
+    }
+
+    fn finish_unix(&mut self, pending: UnixPending) -> Result<(), String> {
+        let regs = self.tracee.get_regs()?;
+        if pending.nr == NR_BIND {
+            if regs.x0() == 0 {
+                if let Some(alias) = pending.bind_alias {
+                    self.aliases.publish_bind(&alias);
+                }
+            }
+            return Ok(());
+        }
+        if regs.x0() < 0 {
+            return Ok(());
+        }
+        let mut addr = pending.addr;
+        let mut namelen_ptr = pending.addrlen_ptr;
+        if pending.nr == NR_RECVMSG {
+            if pending.msghdr == 0 {
+                return Ok(());
+            }
+            let mut hdr = [0u8; MSGHDR_LEN];
+            if self.tracee.read_mem(pending.msghdr, &mut hdr).is_err() {
+                return Ok(());
+            }
+            addr = untag(msg_name(&hdr).unwrap_or(0));
+            namelen_ptr = pending.msghdr + MSGHDR_NAMELEN as u64;
+        }
+        if addr == 0 || namelen_ptr == 0 {
+            return Ok(());
+        }
+        let mut len_bytes = [0u8; 4];
+        if self.tracee.read_mem(namelen_ptr, &mut len_bytes).is_err() {
+            return Ok(());
+        }
+        let Some(addrlen) = read_i32(&len_bytes) else {
+            return Ok(());
+        };
+        if addrlen < 2 {
+            return Ok(());
+        }
+        let read_len = (addrlen as usize).min(SOCKADDR_UN_LEN);
+        let mut buf = vec![0u8; read_len];
+        if self.tracee.read_mem(addr, &mut buf).is_err() {
+            return Ok(());
+        }
+        let classified = match classify_unix(&buf, i64::from(addrlen.min(read_len as i32))) {
+            Ok(value) => value,
+            Err(_) => return Ok(()),
+        };
+        let UnixAddr::Pathname(path) = classified else {
+            return Ok(());
+        };
+        let guest = if let Some(guest) = self.aliases.guest_of_alias(&path) {
+            Some(guest.to_string())
+        } else {
+            let host = PathBuf::from(std::ffi::OsStr::from_bytes(&path));
+            self.paths.to_guest(&host)
+        };
+        let (out, out_len) = match guest {
+            Some(guest) => {
+                let encoded = encode_pathname(guest.as_bytes());
+                let len = encoded.len() as i32;
+                (encoded, len)
+            }
+            None => (encode_unnamed(), 2),
+        };
+        let _ = self.tracee.write_mem(addr, &out);
+        let _ = self.tracee.write_mem(namelen_ptr, &out_len.to_le_bytes());
+        Ok(())
     }
 
     fn cancel(&mut self, result: i64) -> Result<(), String> {
@@ -3308,11 +3634,229 @@ mod tests {
     }
 
     #[test]
-    fn trapped_accept_is_repaired_as_enosys() {
+    fn accept_is_rewritten_to_accept4_at_entry() {
         let (root, paths) = rootfs();
         let mut session = started(paths);
-        trapped(&mut session, 202, -38);
+        session.tracee.regs.regs[0] = 3;
+        session.tracee.regs.regs[1] = 0;
+        session.tracee.regs.regs[2] = 0;
+        session.tracee.regs.regs[8] = NR_ACCEPT;
+        session.tracee.syscallno = NR_ACCEPT as i32;
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.syscallno, NR_ACCEPT4 as i32);
+        assert_eq!(session.tracee.regs.regs[3], 0);
+        assert_ne!(session.tracee.regs.x0(), -38);
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn unix_addr(path: &[u8]) -> (Vec<u8>, i64) {
+        let bytes = encode_pathname(path);
+        let len = bytes.len() as i64;
+        (bytes, len)
+    }
+
+    fn rewritten_unix_path(session: &mut Session<Script>) -> Vec<u8> {
+        let addr = session.tracee.regs.regs[1];
+        let mut buf = vec![0u8; 110];
+        session.tracee.read_mem(addr, &mut buf).unwrap();
+        match classify_unix(&buf, session.tracee.regs.regs[2] as i64).unwrap() {
+            UnixAddr::Pathname(path) => path,
+            other => panic!("expected pathname, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bind_rewrites_absolute_pathname_under_rootfs() {
+        let (root, paths) = rootfs();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let mut session = started(paths);
+        let (addr, len) = unix_addr(b"/tmp/graft.sock");
+        session.tracee.write_mem(0x3000, &addr).unwrap();
+        session.tracee.regs.regs[0] = 3;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = len as u64;
+        session.tracee.regs.regs[8] = crate::syscalls::NR_BIND;
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.regs.regs[1], 0x5000);
+        let rewritten = rewritten_unix_path(&mut session);
+        let host = root.join("tmp/graft.sock");
+        if crate::unixsock::needs_alias(host.as_os_str().as_bytes()) {
+            assert_eq!(
+                session.aliases.guest_of_alias(&rewritten),
+                Some("/tmp/graft.sock")
+            );
+        } else {
+            assert_eq!(rewritten, host.as_os_str().as_bytes());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn relative_bind_resolves_against_guest_cwd() {
+        let (root, mut paths) = rootfs();
+        fs::create_dir(root.join("tmp")).unwrap();
+        paths.set_cwd("/tmp".into()).unwrap();
+        let mut session = started(paths);
+        let (addr, len) = unix_addr(b"graft.sock");
+        session.tracee.write_mem(0x3000, &addr).unwrap();
+        session.tracee.regs.regs[0] = 3;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = len as u64;
+        session.tracee.regs.regs[8] = crate::syscalls::NR_BIND;
+        session.on_entry().unwrap();
+        let rewritten = rewritten_unix_path(&mut session);
+        let host = root.join("tmp/graft.sock");
+        if crate::unixsock::needs_alias(host.as_os_str().as_bytes()) {
+            assert_eq!(
+                session.aliases.guest_of_alias(&rewritten),
+                Some("/tmp/graft.sock")
+            );
+        } else {
+            assert_eq!(rewritten, host.as_os_str().as_bytes());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn abstract_and_unnamed_and_inet_are_not_rewritten() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        let mut abs = vec![1u8, 0, 0];
+        abs.extend_from_slice(b"graftabs");
+        session.tracee.write_mem(0x3000, &abs).unwrap();
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = abs.len() as u64;
+        session.tracee.regs.regs[8] = crate::syscalls::NR_CONNECT;
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.regs.regs[1], 0x3000);
+
+        session.tracee.write_mem(0x3000, &[1, 0]).unwrap();
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = 2;
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.regs.regs[1], 0x3000);
+
+        let mut inet = vec![2u8, 0];
+        inet.extend_from_slice(&[0; 14]);
+        session.tracee.write_mem(0x3000, &inet).unwrap();
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = 16;
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.regs.regs[1], 0x3000);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn getsockname_detranslates_and_miss_becomes_unnamed() {
+        let (root, paths) = rootfs();
+        fs::create_dir(root.join("tmp")).unwrap();
+        let mut session = started(paths);
+        session.tracee.write_mem(0x3200, &[0u8; 110]).unwrap();
+        session
+            .tracee
+            .write_mem(0x3300, &110i32.to_le_bytes())
+            .unwrap();
+        session.tracee.regs.regs[0] = 3;
+        session.tracee.regs.regs[1] = 0x3200;
+        session.tracee.regs.regs[2] = 0x3300;
+        session.tracee.regs.regs[8] = NR_GETSOCKNAME;
+        session.on_entry().unwrap();
+        let host = root.join("tmp/graft.sock");
+        let encoded = encode_pathname(host.as_os_str().as_bytes());
+        session.tracee.write_mem(0x3200, &encoded).unwrap();
+        session
+            .tracee
+            .write_mem(0x3300, &(encoded.len() as i32).to_le_bytes())
+            .unwrap();
+        session.tracee.regs.set_x0(0);
+        session.on_exit().unwrap();
+        let mut out = [0u8; 110];
+        session.tracee.read_mem(0x3200, &mut out).unwrap();
+        let mut lenb = [0u8; 4];
+        session.tracee.read_mem(0x3300, &mut lenb).unwrap();
+        let out_len = i32::from_le_bytes(lenb);
+        assert_eq!(
+            classify_unix(&out, i64::from(out_len)).unwrap(),
+            UnixAddr::Pathname(b"/tmp/graft.sock".to_vec())
+        );
+
+        session.tracee.regs.regs[8] = NR_GETSOCKNAME;
+        session.on_entry().unwrap();
+        let miss = encode_pathname(b"/outside/graft.sock");
+        session.tracee.write_mem(0x3200, &miss).unwrap();
+        session
+            .tracee
+            .write_mem(0x3300, &(miss.len() as i32).to_le_bytes())
+            .unwrap();
+        session.tracee.regs.set_x0(0);
+        session.on_exit().unwrap();
+        session.tracee.read_mem(0x3300, &mut lenb).unwrap();
+        assert_eq!(i32::from_le_bytes(lenb), 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn received_directory_fd_still_reverse_maps() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session
+            .tracee
+            .fds
+            .insert(7, root.join("etc").as_os_str().as_bytes().to_vec());
+        session.tracee.regs.regs[0] = 7;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[8] = NR_OPENAT;
+        session.tracee.write_mem(0x3000, b"hostname\0").unwrap();
+        session.on_entry().unwrap();
+        let written = session.tracee.read_slot();
+        assert!(written.starts_with(root.join("etc/hostname").as_os_str().as_bytes()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn long_translated_bind_uses_a_short_alias() {
+        let (root, _paths) = rootfs();
+        let mut deep = root.clone();
+        for i in 0..12 {
+            deep.push(format!("verylongdirname{i:02}"));
+        }
+        fs::create_dir_all(deep.join("tmp")).unwrap();
+        let paths = RuntimePath::new(deep.clone(), Vec::new(), "/".into()).unwrap();
+        let mut session = started(paths);
+        let (addr, len) = unix_addr(b"/tmp/graft.sock");
+        session.tracee.write_mem(0x3000, &addr).unwrap();
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = len as u64;
+        session.tracee.regs.regs[8] = crate::syscalls::NR_BIND;
+        session.on_entry().unwrap();
+        let rewritten = rewritten_unix_path(&mut session);
+        assert!(!crate::unixsock::needs_alias(&rewritten));
+        assert_eq!(
+            session.aliases.guest_of_alias(&rewritten),
+            Some("/tmp/graft.sock")
+        );
+        let encoded = encode_pathname(&rewritten);
+        session.tracee.write_mem(0x3200, &encoded).unwrap();
+        session
+            .tracee
+            .write_mem(0x3300, &(encoded.len() as i32).to_le_bytes())
+            .unwrap();
+        session.tracee.regs.regs[1] = 0x3200;
+        session.tracee.regs.regs[2] = 0x3300;
+        session.tracee.regs.regs[8] = NR_GETSOCKNAME;
+        session.on_entry().unwrap();
+        session.tracee.regs.set_x0(0);
+        session.on_exit().unwrap();
+        let mut out = [0u8; 110];
+        session.tracee.read_mem(0x3200, &mut out).unwrap();
+        let mut lenb = [0u8; 4];
+        session.tracee.read_mem(0x3300, &mut lenb).unwrap();
+        assert_eq!(
+            classify_unix(&out, i64::from(i32::from_le_bytes(lenb))).unwrap(),
+            UnixAddr::Pathname(b"/tmp/graft.sock".to_vec())
+        );
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(deep);
     }
 
     #[test]
