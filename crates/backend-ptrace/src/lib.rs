@@ -3,15 +3,18 @@
 //! [`probe`] measures what a device supports. [`PtraceBackend::exec`] runs a
 //! static or dynamic aarch64 guest, or a shebang whose interpreter resolves to
 //! one of those. It rewrites dirfd and `AT_FDCWD` paths, returns guest `getcwd`,
-//! emulates hard links, repairs Android seccomp `SIGSYS`, and answers
+//! emulates hard links, presents virtual uid 0 when `fake_root` is set, patches
+//! `stat` from the sidecar, repairs Android seccomp `SIGSYS`, and answers
 //! `/proc/self/exe` with the guest ELF path.
 //! Unsafe code is confined to [`sys`].
 
 #![deny(unsafe_code)]
 
+pub mod creds;
 pub mod elf;
 pub mod exec;
 pub mod hardlink;
+pub mod idstat;
 #[cfg(any(
     all(
         target_arch = "aarch64",

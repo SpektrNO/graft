@@ -4,7 +4,7 @@
 
 `openat(dirfd, "hostname")` does not name a file by itself. The kernel joins `"hostname"` to the directory that `dirfd` already opened. Inside a Graft guest that directory is a **host** path under the rootfs. The tracer therefore reads `/proc/<tid>/fd/<n>`, reverse-maps the host path back to a guest directory, and resolves the relative name from there.
 
-The same slice returns the **guest** cwd from `getcwd`, keeps directory fds coherent across `dup3` and `close_range`, and emulates hard links when Android refuses `linkat`. `graft run --backend native` is still rejected. The ignored `device_vfs` test calls `PtraceBackend::exec` directly.
+The same slice returns the **guest** cwd from `getcwd`, keeps directory fds coherent across `dup3` and `close_range`, and emulates hard links when Android refuses `linkat`. Fake root is the next slice: [ptrace-fake-root](ptrace-fake-root.md). `graft run --backend native` is still rejected. The ignored `device_vfs` test calls `PtraceBackend::exec` directly.
 
 [fd and cwd tracking](fd-and-cwd-tracking.md) is the concept note. [Virtual filesystem and path resolution](virtual-filesystem-and-path-resolution.md), [Static path slice](ptrace-path-slice.md), and [Shebang, guest loader, and /proc/self/exe](ptrace-loader-exec.md) are the earlier slices this feature extends. Phase 1 used `proot --link2symlink` for the same Android hard-link refusal; see [proot backend](proot-backend.md).
 

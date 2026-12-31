@@ -38,7 +38,7 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, D8 A, D9 A, D10 A, D
 ## Consequences
 
 - A guest under `PtraceBackend::exec` with `fake_root` set sees virtual uid 0, reads sidecar ownership from `stat`, and can `chown` or `mknod` when the app UID cannot apply those changes.
-- `oci-core` gains a sidecar index and atomic runtime updates. It stays free of ptrace.
+- `oci-core` has `SidecarIndex` for last-record-wins lookup and atomic runtime updates. It stays free of ptrace. Virtual credentials live in `backend-ptrace`.
 - `--backend native` remains unavailable from the CLI.
 - The phone run of `device_fake_root` is manual.
 - Graft remains a compatibility shim. Fake root is presentation only. It is not real root.

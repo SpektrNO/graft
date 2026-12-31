@@ -105,6 +105,13 @@ impl RuntimePath {
         Ok(ResolvedPath { host, guest })
     }
 
+    /// True when reverse-map of `host` used a bind host prefix.
+    pub fn maps_to_bind(&self, host: &Path) -> bool {
+        self.binds
+            .iter()
+            .any(|bind| strip_host_prefix(host, &bind.host).is_some())
+    }
+
     /// Reverse-map a host path to a guest path.
     ///
     /// The longest matching bind host prefix wins. Otherwise a host path under
@@ -587,6 +594,25 @@ mod tests {
             resolver.to_guest(&host_dev.join("null")).as_deref(),
             Some("/dev/null")
         );
+    }
+
+    #[test]
+    fn maps_to_bind_only_for_bind_host_paths() {
+        let fixture = Fixture::new();
+        let bind_host = fixture.0.join("bindhost");
+        fs::create_dir(&bind_host).unwrap();
+        fs::write(bind_host.join("note"), b"bind\n").unwrap();
+        let paths = RuntimePath::new(
+            fixture.0.clone(),
+            vec![BindSpec {
+                host: bind_host.clone(),
+                guest: "/mnt".into(),
+            }],
+            "/".into(),
+        )
+        .unwrap();
+        assert!(paths.maps_to_bind(&bind_host.join("note")));
+        assert!(!paths.maps_to_bind(&fixture.0.join("etc/hostname")));
     }
 
     #[test]

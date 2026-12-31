@@ -9,28 +9,46 @@
 )]
 
 use std::collections::HashSet;
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 
-use oci_core::RuntimePath;
+use oci_core::{sidecar_key, RuntimePath, SidecarIndex, SidecarRecord};
 use runtime_api::RuntimeSpec;
 
+use crate::creds::{is_cap, is_getter, is_setter, VirtualCreds};
 use crate::exec::prepare_exec;
 use crate::hardlink;
+use crate::idstat;
 use crate::procfs::{classify_fd_link, FdLink};
 use crate::sys::uapi::{UserPtRegs, WaitStatus};
 use crate::syscalls::{
     dirfd_arg, flags_reg, path_args, resolve_guest_at, AT_EMPTY_PATH, AT_FDCWD, EACCES, EBADF,
-    EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, EPERM, ERANGE, NR_CHDIR, NR_CLOSE,
-    NR_CLOSE_RANGE, NR_DUP, NR_DUP3, NR_EXECVE, NR_EXECVEAT, NR_FCHDIR, NR_FSTAT, NR_GETCWD,
-    NR_GETDENTS64, NR_LINKAT, NR_NEWFSTATAT, NR_OPENAT, NR_OPENAT2, NR_READLINKAT, NR_RENAMEAT,
-    NR_RENAMEAT2, NR_STATX, NR_UNLINKAT, O_CLOEXEC,
+    EFAULT, EINVAL, ENAMETOOLONG, ENOENT, ENOTDIR, EPERM, ERANGE, NR_CAPGET, NR_CAPSET, NR_CHDIR,
+    NR_CLOSE, NR_CLOSE_RANGE, NR_DUP, NR_DUP3, NR_EXECVE, NR_EXECVEAT, NR_FCHDIR, NR_FCHMODAT,
+    NR_FCHOWN, NR_FCHOWNAT, NR_FSTAT, NR_FSTATFS, NR_GETCWD, NR_GETDENTS64, NR_LINKAT, NR_MKDIRAT,
+    NR_MKNODAT, NR_NEWFSTATAT, NR_OPENAT, NR_OPENAT2, NR_READLINKAT, NR_RENAMEAT, NR_RENAMEAT2,
+    NR_STATX, NR_SYMLINKAT, NR_UNLINKAT, O_CLOEXEC,
 };
+
+const O_CREAT: u64 = 0o100;
+const RENAME_EXCHANGE: u64 = 2;
+const S_IFMT: u32 = 0o170000;
+const S_IFCHR: u32 = 0o020000;
+const S_IFBLK: u32 = 0o060000;
+const S_IFIFO: u32 = 0o010000;
 
 const PATH_MAX: usize = 4096;
 
 /// Run `spec` under the native tracer.
 pub fn exec(spec: &RuntimeSpec) -> Result<i32, String> {
+    if spec.fake_root {
+        if let Some(path) = &spec.meta_db {
+            SidecarIndex::load(path)
+                .map_err(|err| format!("unreadable sidecar {}: {err}", path.display()))?;
+        }
+    }
     #[cfg(all(
         target_arch = "aarch64",
         any(target_os = "linux", target_os = "android")
@@ -94,12 +112,52 @@ pub(crate) struct Session<T: SliceTracee> {
     pending_linkat: Option<(PathBuf, PathBuf)>,
     pending_rename: Option<(PathBuf, PathBuf)>,
     pending_getdents: Option<PathBuf>,
+    fake_root: bool,
+    creds: VirtualCreds,
+    sidecar: SidecarIndex,
+    sidecar_path: Option<PathBuf>,
+    pending_meta: Option<MetaOp>,
 }
 
 struct StatPatch {
     buf: u64,
-    backing: PathBuf,
+    backing: Option<PathBuf>,
+    host: Option<PathBuf>,
+    guest: Option<String>,
     statx: bool,
+}
+
+enum MetaOp {
+    Create {
+        key: String,
+        host: PathBuf,
+    },
+    Unlink {
+        key: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+        exchange: bool,
+    },
+    Chmod {
+        key: String,
+        host: PathBuf,
+    },
+    Chown {
+        key: String,
+        host: PathBuf,
+        uid: u32,
+        gid: u32,
+        bind: bool,
+    },
+    Mknod {
+        key: String,
+        host: PathBuf,
+        mode: u32,
+        dev: u64,
+        bind: bool,
+    },
 }
 
 impl<T: SliceTracee> Session<T> {
@@ -130,7 +188,27 @@ impl<T: SliceTracee> Session<T> {
             pending_linkat: None,
             pending_rename: None,
             pending_getdents: None,
+            fake_root: false,
+            creds: VirtualCreds::root(),
+            sidecar: SidecarIndex::new(),
+            sidecar_path: None,
+            pending_meta: None,
         }
+    }
+
+    pub(crate) fn configure_identity(&mut self, spec: &RuntimeSpec) -> Result<(), String> {
+        self.fake_root = spec.fake_root;
+        self.creds = VirtualCreds::root();
+        self.sidecar = SidecarIndex::new();
+        self.sidecar_path = None;
+        if spec.fake_root {
+            if let Some(path) = &spec.meta_db {
+                self.sidecar = SidecarIndex::load(path)
+                    .map_err(|err| format!("unreadable sidecar {}: {err}", path.display()))?;
+                self.sidecar_path = Some(path.clone());
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn set_exe_guest(&mut self, guest: impl Into<Vec<u8>>) {
@@ -344,8 +422,17 @@ impl<T: SliceTracee> Session<T> {
         if nr == NR_GETCWD {
             return self.on_getcwd();
         }
+        if self.fake_root && (is_getter(nr) || is_setter(nr) || is_cap(nr)) {
+            return self.on_identity(nr);
+        }
         if nr == NR_FCHDIR {
             return self.on_fchdir();
+        }
+        if nr == NR_FCHOWN {
+            return self.on_fchown_entry();
+        }
+        if nr == NR_FSTATFS {
+            return self.tracee.resume(0);
         }
         if nr == NR_READLINKAT {
             return self.on_readlinkat();
@@ -474,20 +561,28 @@ impl<T: SliceTracee> Session<T> {
     fn on_fstat_entry(&mut self) -> Result<(), String> {
         let regs = self.tracee.get_regs()?;
         let fd = dirfd_arg(regs.regs[0]);
-        if let Ok(host) = self.host_path_of_fd(fd) {
-            if let Some(backing) = hardlink::backing_of(&host).or_else(|| {
-                if hardlink::is_backing_name(host.file_name()?.to_str()?) {
-                    Some(host.clone())
+        let mut backing = None;
+        let mut host = None;
+        let mut guest = None;
+        if let Ok(path) = self.host_path_of_fd(fd) {
+            backing = hardlink::backing_of(&path).or_else(|| {
+                if hardlink::is_backing_name(path.file_name()?.to_str()?) {
+                    Some(path.clone())
                 } else {
                     None
                 }
-            }) {
-                self.pending_stat = Some(StatPatch {
-                    buf: untag(regs.regs[1]),
-                    backing,
-                    statx: false,
-                });
-            }
+            });
+            guest = self.guest_for_stat(&path);
+            host = Some(path);
+        }
+        if backing.is_some() || self.fake_root {
+            self.pending_stat = Some(StatPatch {
+                buf: untag(regs.regs[1]),
+                backing,
+                host,
+                guest,
+                statx: false,
+            });
         }
         self.tracee.resume(0)
     }
@@ -514,6 +609,7 @@ impl<T: SliceTracee> Session<T> {
         };
         let mut offset = 0u64;
         let mut resolved_hosts = Vec::new();
+        let mut resolved_guests = Vec::new();
         for arg in args {
             match self.peek_first(regs.regs[arg.path_reg]) {
                 Peek::Fault => return self.cancel(-EFAULT),
@@ -556,6 +652,7 @@ impl<T: SliceTracee> Session<T> {
                                 | crate::syscalls::NR_FCHMODAT
                                 | crate::syscalls::NR_UTIMENSAT
                                 | crate::syscalls::NR_MKDIRAT
+                                | NR_FCHOWNAT
                         ) {
                             host = backing;
                         }
@@ -565,6 +662,12 @@ impl<T: SliceTracee> Session<T> {
                     }
                     if nr == NR_OPENAT {
                         self.pending_open_flags = Some(flags);
+                        if self.fake_root && flags & O_CREAT != 0 && !host.exists() {
+                            self.pending_meta = Some(MetaOp::Create {
+                                key: sidecar_key(&guest),
+                                host: host.clone(),
+                            });
+                        }
                     }
                     if nr == NR_NEWFSTATAT || nr == NR_STATX {
                         // FollowLast walks through the emulated symlink to the
@@ -576,28 +679,44 @@ impl<T: SliceTracee> Session<T> {
                             &path,
                             oci_core::Follow::NoFollowLast,
                         )
-                        .ok()
-                        .map(|(name_host, _)| name_host);
-                        if let Some(backing) = named
+                        .ok();
+                        let backing = named
                             .as_ref()
-                            .and_then(|name_host| hardlink::backing_of(name_host))
-                            .or_else(|| hardlink::backing_of(&host))
-                        {
+                            .and_then(|(name_host, _)| hardlink::backing_of(name_host))
+                            .or_else(|| hardlink::backing_of(&host));
+                        if backing.is_some() || self.fake_root {
                             let buf_reg = if nr == NR_STATX { 4 } else { 2 };
+                            let stat_host = named
+                                .as_ref()
+                                .map(|(name_host, _)| name_host.clone())
+                                .unwrap_or_else(|| host.clone());
+                            let stat_guest = named
+                                .as_ref()
+                                .map(|(_, name_guest)| name_guest.clone())
+                                .unwrap_or_else(|| guest.clone());
                             self.pending_stat = Some(StatPatch {
                                 buf: untag(regs.regs[buf_reg]),
                                 backing,
+                                host: Some(stat_host),
+                                guest: Some(stat_guest),
                                 statx: nr == NR_STATX,
                             });
                         }
                     }
                     if nr == NR_UNLINKAT && hardlink::backing_of(&host).is_some() {
+                        let key = sidecar_key(&guest);
                         return match hardlink::unlink_emulated(self.paths.rootfs(), &host) {
-                            Ok(()) => self.cancel(0),
+                            Ok(()) => {
+                                if self.fake_root {
+                                    self.drop_sidecar(&key);
+                                }
+                                self.cancel(0)
+                            }
                             Err(errno) => self.cancel(-(errno as i64)),
                         };
                     }
                     resolved_hosts.push(host.clone());
+                    resolved_guests.push(guest.clone());
                     let mut bytes = host.as_os_str().as_bytes().to_vec();
                     if bytes.len() >= PATH_MAX {
                         return self.cancel(-ENAMETOOLONG);
@@ -618,6 +737,9 @@ impl<T: SliceTracee> Session<T> {
                 self.pending_rename = Some((resolved_hosts[0].clone(), resolved_hosts[1].clone()));
             }
         }
+        if let (Some(guest), Some(host)) = (resolved_guests.first(), resolved_hosts.first()) {
+            self.remember_meta(nr, flags, guest, host, &resolved_guests, &regs);
+        }
         if nr == NR_READLINKAT && resolved_hosts.len() == 1 {
             if hardlink::backing_of(&resolved_hosts[0]).is_some() {
                 return self.cancel(-EINVAL);
@@ -625,6 +747,262 @@ impl<T: SliceTracee> Session<T> {
         }
         self.tracee.set_regs(&regs)?;
         self.tracee.resume(0)
+    }
+
+    fn remember_meta(
+        &mut self,
+        nr: u64,
+        flags: u64,
+        guest: &str,
+        host: &Path,
+        guests: &[String],
+        regs: &UserPtRegs,
+    ) {
+        if !self.fake_root {
+            return;
+        }
+        let key = sidecar_key(guest);
+        let bind = self.paths.maps_to_bind(host);
+        match nr {
+            NR_MKDIRAT | NR_SYMLINKAT => {
+                self.pending_meta = Some(MetaOp::Create {
+                    key,
+                    host: host.to_path_buf(),
+                });
+            }
+            NR_UNLINKAT => {
+                self.pending_meta = Some(MetaOp::Unlink { key });
+            }
+            NR_RENAMEAT | NR_RENAMEAT2 if guests.len() == 2 => {
+                self.pending_meta = Some(MetaOp::Rename {
+                    from: sidecar_key(&guests[0]),
+                    to: sidecar_key(&guests[1]),
+                    exchange: nr == NR_RENAMEAT2 && flags & RENAME_EXCHANGE != 0,
+                });
+            }
+            NR_FCHMODAT => {
+                self.pending_meta = Some(MetaOp::Chmod {
+                    key,
+                    host: host.to_path_buf(),
+                });
+            }
+            NR_FCHOWNAT => {
+                self.pending_meta = Some(MetaOp::Chown {
+                    key,
+                    host: host.to_path_buf(),
+                    uid: regs.regs[2] as u32,
+                    gid: regs.regs[3] as u32,
+                    bind,
+                });
+            }
+            NR_MKNODAT => {
+                self.pending_meta = Some(MetaOp::Mknod {
+                    key,
+                    host: host.to_path_buf(),
+                    mode: regs.regs[2] as u32,
+                    dev: regs.regs[3],
+                    bind,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn on_fchown_entry(&mut self) -> Result<(), String> {
+        let regs = self.tracee.get_regs()?;
+        let fd = dirfd_arg(regs.regs[0]);
+        if self.fake_root {
+            if let Ok(host) = self.host_path_of_fd(fd) {
+                let guest = self
+                    .guest_for_stat(&host)
+                    .or_else(|| self.paths.to_guest(&host))
+                    .unwrap_or_default();
+                self.pending_meta = Some(MetaOp::Chown {
+                    key: sidecar_key(&guest),
+                    host: host.clone(),
+                    uid: regs.regs[1] as u32,
+                    gid: regs.regs[2] as u32,
+                    bind: self.paths.maps_to_bind(&host),
+                });
+            }
+        }
+        self.tracee.resume(0)
+    }
+
+    fn on_identity(&mut self, nr: u64) -> Result<(), String> {
+        let regs = self.tracee.get_regs()?;
+        if is_getter(nr) {
+            return self.finish_getter(nr, &regs);
+        }
+        if nr == NR_CAPGET {
+            return self.finish_capget(&regs);
+        }
+        if nr == NR_CAPSET {
+            return self.cancel(0);
+        }
+        if nr == 159 {
+            return self.finish_setgroups(&regs);
+        }
+        match self
+            .creds
+            .apply_setter(nr, [regs.regs[0], regs.regs[1], regs.regs[2]])
+        {
+            Ok(result) => self.cancel(result),
+            Err(errno) => self.cancel(-errno),
+        }
+    }
+
+    fn finish_getter(&mut self, nr: u64, regs: &UserPtRegs) -> Result<(), String> {
+        match nr {
+            174 => self.cancel(self.creds.uid as i64),
+            175 => self.cancel(self.creds.euid as i64),
+            176 => self.cancel(self.creds.gid as i64),
+            177 => self.cancel(self.creds.egid as i64),
+            148 => self.write_res_ids(regs, [self.creds.uid, self.creds.euid, self.creds.suid]),
+            150 => self.write_res_ids(regs, [self.creds.gid, self.creds.egid, self.creds.sgid]),
+            158 => self.finish_getgroups(regs),
+            _ => self.cancel(-EINVAL),
+        }
+    }
+
+    fn write_res_ids(&mut self, regs: &UserPtRegs, ids: [u32; 3]) -> Result<(), String> {
+        for (i, id) in ids.iter().enumerate() {
+            let ptr = untag(regs.regs[i]);
+            if ptr == 0 || self.tracee.write_mem(ptr, &id.to_le_bytes()).is_err() {
+                return self.cancel(-EFAULT);
+            }
+        }
+        self.cancel(0)
+    }
+
+    fn finish_getgroups(&mut self, regs: &UserPtRegs) -> Result<(), String> {
+        let size = regs.regs[0] as i32;
+        let count = self.creds.groups.len() as i32;
+        if size == 0 {
+            return self.cancel(count as i64);
+        }
+        if size < count {
+            return self.cancel(-EINVAL);
+        }
+        let ptr = untag(regs.regs[1]);
+        if ptr == 0 {
+            return self.cancel(-EFAULT);
+        }
+        let mut bytes = Vec::with_capacity(self.creds.groups.len() * 4);
+        for gid in &self.creds.groups {
+            bytes.extend_from_slice(&gid.to_le_bytes());
+        }
+        if !bytes.is_empty() && self.tracee.write_mem(ptr, &bytes).is_err() {
+            return self.cancel(-EFAULT);
+        }
+        self.cancel(count as i64)
+    }
+
+    fn finish_setgroups(&mut self, regs: &UserPtRegs) -> Result<(), String> {
+        let size = regs.regs[0] as i32;
+        if size < 0 {
+            return self.cancel(-EINVAL);
+        }
+        if size == 0 {
+            return match self.creds.set_groups(Vec::new()) {
+                Ok(result) => self.cancel(result),
+                Err(errno) => self.cancel(-errno),
+            };
+        }
+        let ptr = untag(regs.regs[1]);
+        if ptr == 0 {
+            return self.cancel(-EFAULT);
+        }
+        let mut bytes = vec![0u8; size as usize * 4];
+        if self.tracee.read_mem(ptr, &mut bytes).is_err() {
+            return self.cancel(-EFAULT);
+        }
+        let mut groups = Vec::new();
+        for chunk in bytes.chunks_exact(4) {
+            groups.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        match self.creds.set_groups(groups) {
+            Ok(result) => self.cancel(result),
+            Err(errno) => self.cancel(-errno),
+        }
+    }
+
+    fn finish_capget(&mut self, regs: &UserPtRegs) -> Result<(), String> {
+        let hdr = untag(regs.regs[0]);
+        let data = untag(regs.regs[1]);
+        if hdr == 0 {
+            return self.cancel(-EFAULT);
+        }
+        let mut header = [0u8; 8];
+        if self.tracee.read_mem(hdr, &mut header).is_err() {
+            return self.cancel(-EFAULT);
+        }
+        let version = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let words = match VirtualCreds::cap_data_len(version) {
+            Ok(n) => n,
+            Err(preferred) => {
+                header[0..4].copy_from_slice(&preferred.to_le_bytes());
+                let _ = self.tracee.write_mem(hdr, &header);
+                return self.cancel(-EINVAL);
+            }
+        };
+        if data == 0 {
+            return self.cancel(0);
+        }
+        let (eff, perm, inh) = self.creds.cap_words();
+        let mut bytes = Vec::new();
+        for _ in 0..words {
+            bytes.extend_from_slice(&eff.to_le_bytes());
+            bytes.extend_from_slice(&perm.to_le_bytes());
+            bytes.extend_from_slice(&inh.to_le_bytes());
+        }
+        if self.tracee.write_mem(data, &bytes).is_err() {
+            return self.cancel(-EFAULT);
+        }
+        self.cancel(0)
+    }
+
+    fn guest_for_stat(&self, host: &Path) -> Option<String> {
+        if let Some(backing) = hardlink::backing_of(host).or_else(|| {
+            let name = host.file_name()?.to_str()?;
+            if hardlink::is_backing_name(name) {
+                Some(host.to_path_buf())
+            } else {
+                None
+            }
+        }) {
+            if let Some(name) = hardlink::guest_names(self.paths.rootfs(), &backing)
+                .into_iter()
+                .next()
+            {
+                return self.paths.to_guest(&name);
+            }
+        }
+        self.paths.to_guest(host)
+    }
+
+    fn persist_sidecar(&mut self) {
+        if let Some(path) = &self.sidecar_path {
+            let _ = self.sidecar.write_atomic(path);
+        }
+    }
+
+    fn drop_sidecar(&mut self, key: &str) {
+        self.sidecar.remove(key);
+        self.persist_sidecar();
+    }
+
+    fn record_inode(&mut self, key: &str, host: &Path) {
+        let mode = fs::symlink_metadata(host)
+            .map(|meta| meta.mode())
+            .unwrap_or(0o644);
+        self.sidecar.replace(SidecarRecord::Inode {
+            path: key.to_string(),
+            uid: self.creds.fsuid,
+            gid: self.creds.fsgid,
+            mode,
+        });
+        self.persist_sidecar();
     }
 
     fn guest_dir_of_fd(&mut self, fd: i64) -> Result<String, i64> {
@@ -763,17 +1141,21 @@ impl<T: SliceTracee> Session<T> {
         if let Some(patch) = self.pending_stat.take() {
             let regs = self.tracee.get_regs()?;
             if regs.x0() == 0 {
-                let nlink = hardlink::link_count(self.paths.rootfs(), &patch.backing);
                 let mut buf = vec![0u8; if patch.statx { 256 } else { 128 }];
                 if self.tracee.read_mem(patch.buf, &mut buf).is_ok() {
-                    let patched = if patch.statx {
-                        hardlink::patch_statx(&mut buf, &patch.backing, nlink)
-                    } else {
-                        hardlink::patch_stat(&mut buf, &patch.backing, nlink)
-                    };
-                    if patched.is_ok() {
-                        let _ = self.tracee.write_mem(patch.buf, &buf);
+                    if let Some(backing) = &patch.backing {
+                        let nlink = hardlink::link_count(self.paths.rootfs(), backing);
+                        let patched = if patch.statx {
+                            hardlink::patch_statx(&mut buf, backing, nlink)
+                        } else {
+                            hardlink::patch_stat(&mut buf, backing, nlink)
+                        };
+                        let _ = patched;
                     }
+                    if self.fake_root {
+                        self.patch_fake_root_stat(&patch, &mut buf);
+                    }
+                    let _ = self.tracee.write_mem(patch.buf, &buf);
                 }
             }
         }
@@ -838,11 +1220,226 @@ impl<T: SliceTracee> Session<T> {
                 }
             }
         }
+        if let Some(op) = self.pending_meta.take() {
+            self.finish_meta(op)?;
+        }
         if self.pending_execve {
             self.pending_execve = false;
             self.pending_exe = None;
         }
         self.tracee.resume(0)
+    }
+
+    fn patch_fake_root_stat(&self, patch: &StatPatch, buf: &mut [u8]) {
+        let Some(host) = patch.host.as_ref() else {
+            return;
+        };
+        if self.paths.maps_to_bind(host) {
+            return;
+        }
+        let guest = patch.guest.clone().or_else(|| self.guest_for_stat(host));
+        let Some(guest) = guest else {
+            return;
+        };
+        let key = sidecar_key(&guest);
+        let (uid, gid, mode, device) = match self.sidecar.lookup(&key) {
+            Some(record) => idstat::fields_from_record(record),
+            None => (0, 0, None, None),
+        };
+        if patch.statx {
+            let _ = idstat::patch_statx(buf, uid, gid, mode, device);
+        } else {
+            let _ = idstat::patch_stat(buf, uid, gid, mode, device);
+        }
+    }
+
+    fn finish_meta(&mut self, op: MetaOp) -> Result<(), String> {
+        let mut regs = self.tracee.get_regs()?;
+        let result = regs.x0();
+        match op {
+            MetaOp::Create { key, host } => {
+                if result >= 0 && !self.paths.maps_to_bind(&host) {
+                    self.record_inode(&key, &host);
+                }
+            }
+            MetaOp::Unlink { key } => {
+                if result == 0 {
+                    self.drop_sidecar(&key);
+                }
+            }
+            MetaOp::Rename { from, to, exchange } => {
+                if result == 0 {
+                    if exchange {
+                        self.sidecar.exchange(&from, &to);
+                    } else {
+                        self.sidecar.rename(&from, &to);
+                    }
+                    self.persist_sidecar();
+                }
+            }
+            MetaOp::Chmod { key, host } => {
+                if result == 0 && !self.paths.maps_to_bind(&host) {
+                    let mode = fs::symlink_metadata(&host)
+                        .map(|meta| meta.mode())
+                        .unwrap_or(0);
+                    match self.sidecar.lookup(&key).cloned() {
+                        Some(SidecarRecord::Inode { uid, gid, .. }) => {
+                            self.sidecar.replace(SidecarRecord::Inode {
+                                path: key,
+                                uid,
+                                gid,
+                                mode,
+                            });
+                        }
+                        Some(SidecarRecord::Device {
+                            uid,
+                            gid,
+                            dev_type,
+                            major,
+                            minor,
+                            ..
+                        }) => {
+                            self.sidecar.replace(SidecarRecord::Device {
+                                path: key,
+                                uid,
+                                gid,
+                                mode,
+                                dev_type,
+                                major,
+                                minor,
+                            });
+                        }
+                        None => {
+                            self.sidecar.replace(SidecarRecord::Inode {
+                                path: key,
+                                uid: 0,
+                                gid: 0,
+                                mode,
+                            });
+                        }
+                    }
+                    self.persist_sidecar();
+                }
+            }
+            MetaOp::Chown {
+                key,
+                host,
+                uid,
+                gid,
+                bind,
+            } => {
+                if bind {
+                    return Ok(());
+                }
+                if result == 0 || result == -EPERM || result == -EACCES {
+                    let (old_uid, old_gid, mode) = self.owner_mode(&key, &host);
+                    let new_uid = if uid == u32::MAX { old_uid } else { uid };
+                    let new_gid = if gid == u32::MAX { old_gid } else { gid };
+                    match self.sidecar.lookup(&key).cloned() {
+                        Some(SidecarRecord::Device {
+                            dev_type,
+                            major,
+                            minor,
+                            mode,
+                            ..
+                        }) => {
+                            self.sidecar.replace(SidecarRecord::Device {
+                                path: key,
+                                uid: new_uid,
+                                gid: new_gid,
+                                mode,
+                                dev_type,
+                                major,
+                                minor,
+                            });
+                        }
+                        _ => {
+                            self.sidecar.replace(SidecarRecord::Inode {
+                                path: key,
+                                uid: new_uid,
+                                gid: new_gid,
+                                mode,
+                            });
+                        }
+                    }
+                    self.persist_sidecar();
+                    if result != 0 {
+                        regs.set_x0(0);
+                        self.tracee.set_regs(&regs)?;
+                    }
+                }
+            }
+            MetaOp::Mknod {
+                key,
+                host,
+                mode,
+                dev,
+                bind,
+            } => {
+                if bind {
+                    return Ok(());
+                }
+                if result == 0 {
+                    self.record_mknod(&key, mode, dev);
+                } else if result == -EPERM || result == -EACCES {
+                    if self.emulate_mknod(&host, mode).is_ok() {
+                        self.record_mknod(&key, mode, dev);
+                        regs.set_x0(0);
+                        self.tracee.set_regs(&regs)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn owner_mode(&self, key: &str, host: &Path) -> (u32, u32, u32) {
+        if let Some(record) = self.sidecar.lookup(key) {
+            return match record {
+                SidecarRecord::Inode { uid, gid, mode, .. }
+                | SidecarRecord::Device { uid, gid, mode, .. } => (*uid, *gid, *mode),
+            };
+        }
+        let mode = fs::symlink_metadata(host)
+            .map(|meta| meta.mode())
+            .unwrap_or(0o644);
+        (0, 0, mode)
+    }
+
+    fn record_mknod(&mut self, key: &str, mode: u32, dev: u64) {
+        let kind = mode & S_IFMT;
+        if kind == S_IFCHR || kind == S_IFBLK {
+            self.sidecar.replace(SidecarRecord::Device {
+                path: key.to_string(),
+                uid: self.creds.fsuid,
+                gid: self.creds.fsgid,
+                mode,
+                dev_type: if kind == S_IFBLK { b'b' } else { b'c' },
+                major: linux_major(dev),
+                minor: linux_minor(dev),
+            });
+        } else {
+            self.sidecar.replace(SidecarRecord::Inode {
+                path: key.to_string(),
+                uid: self.creds.fsuid,
+                gid: self.creds.fsgid,
+                mode,
+            });
+        }
+        self.persist_sidecar();
+    }
+
+    fn emulate_mknod(&self, host: &Path, mode: u32) -> Result<(), i32> {
+        if let Some(parent) = host.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let kind = mode & S_IFMT;
+        if kind == S_IFIFO && (crate::sys::mkfifo(host, mode).is_ok() || host.exists()) {
+            return Ok(());
+        }
+        fs::write(host, []).map_err(|_| 13)?;
+        let _ = fs::set_permissions(host, fs::Permissions::from_mode(mode & 0o777));
+        Ok(())
     }
 
     fn detranslate_readlink(&self, buf: &[u8]) -> Option<String> {
@@ -887,6 +1484,25 @@ impl<T: SliceTracee> Session<T> {
             }
         }
         self.pending_cancel = None;
+        if self.fake_root && is_setter(syscall as u64) {
+            let regs = self.tracee.get_regs()?;
+            let result = if syscall == 159 {
+                match self.finish_setgroups_value(&regs) {
+                    Ok(value) => value,
+                    Err(errno) => -errno,
+                }
+            } else {
+                match self
+                    .creds
+                    .apply_setter(syscall as u64, [regs.regs[0], regs.regs[1], regs.regs[2]])
+                {
+                    Ok(value) => value,
+                    Err(errno) => -errno,
+                }
+            };
+            self.restore_cancel(result)?;
+            return self.tracee.resume(0);
+        }
         let result = repair(syscall)
             .x0()
             .ok_or_else(|| "seccomp repair produced no result".to_string())?;
@@ -895,6 +1511,29 @@ impl<T: SliceTracee> Session<T> {
         }
         self.restore_cancel(result)?;
         self.tracee.resume(0)
+    }
+
+    fn finish_setgroups_value(&mut self, regs: &UserPtRegs) -> Result<i64, i64> {
+        let size = regs.regs[0] as i32;
+        if size < 0 {
+            return Err(EINVAL);
+        }
+        if size == 0 {
+            return self.creds.set_groups(Vec::new());
+        }
+        let ptr = untag(regs.regs[1]);
+        if ptr == 0 {
+            return Err(EFAULT);
+        }
+        let mut bytes = vec![0u8; size as usize * 4];
+        if self.tracee.read_mem(ptr, &mut bytes).is_err() {
+            return Err(EFAULT);
+        }
+        let mut groups = Vec::new();
+        for chunk in bytes.chunks_exact(4) {
+            groups.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        self.creds.set_groups(groups)
     }
 
     fn log_unknown(&mut self, nr: i32) {
@@ -953,6 +1592,14 @@ fn pack_argv(argv: &[Vec<u8>], base: u64) -> Result<Vec<u8>, String> {
         strings_at = out.len();
     }
     Ok(out)
+}
+
+fn linux_major(dev: u64) -> u32 {
+    (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32
+}
+
+fn linux_minor(dev: u64) -> u32 {
+    ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32
 }
 
 fn is_exe_name(path: &[u8], pid: i32) -> bool {
@@ -1065,6 +1712,7 @@ mod real {
         )
         .map_err(|err| format!("setoptions: {err}"))?;
         let mut session = Session::new(Live { child }, paths);
+        session.configure_identity(spec)?;
         session.set_exe_guest(prepared.guest_elf.into_bytes());
         session.tracee.resume(0)?;
         let status = session.run()?;
@@ -1973,5 +2621,285 @@ mod tests {
         let written = session.tracee.read_slot();
         assert!(written.starts_with(root.join("etc/hostname").as_os_str().as_bytes()));
         let _ = fs::remove_dir_all(root);
+    }
+
+    fn arm_fake_root(session: &mut Session<Script>, records: Vec<oci_core::SidecarRecord>) {
+        session.fake_root = true;
+        session.sidecar = oci_core::SidecarIndex::from_records(records);
+        session.creds = crate::creds::VirtualCreds::root();
+    }
+
+    #[test]
+    fn fake_root_getuid_returns_zero_and_passthrough_when_disabled() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.regs.regs[8] = 174;
+        session.on_entry().unwrap();
+        assert_ne!(session.tracee.syscallno, -1);
+
+        arm_fake_root(&mut session, Vec::new());
+        session.tracee.syscallno = 174;
+        session.tracee.regs.regs[8] = 174;
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.syscallno, -1);
+        assert_eq!(session.tracee.regs.x0(), 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn trapped_setuid_updates_virtual_creds_only_when_fake_root() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        trapped(&mut session, 146, -1);
+
+        arm_fake_root(&mut session, Vec::new());
+        session.tracee.regs.regs[0] = 1000;
+        session.tracee.sigsys = (SYS_SECCOMP, 146);
+        session.on_sigsys().unwrap();
+        assert_eq!(session.tracee.regs.x0(), 0);
+        assert_eq!(session.creds.euid, 1000);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn allowed_setresuid_is_cancelled_and_updates_virtual_creds() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        arm_fake_root(&mut session, Vec::new());
+        session.tracee.regs.regs[0] = 0;
+        session.tracee.regs.regs[1] = 0;
+        session.tracee.regs.regs[2] = 0;
+        session.tracee.regs.regs[8] = 147;
+        session.on_entry().unwrap();
+        assert_eq!(session.tracee.syscallno, -1);
+        assert_eq!(session.tracee.regs.x0(), 0);
+        assert_eq!(session.creds.euid, 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn newfstatat_patches_sidecar_owner_and_defaults_missing_to_root() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        arm_fake_root(
+            &mut session,
+            vec![oci_core::SidecarRecord::Inode {
+                path: "etc/hostname".into(),
+                uid: 0,
+                gid: 0,
+                mode: 0o100644,
+            }],
+        );
+        session
+            .tracee
+            .write_mem(0x3000, b"/etc/hostname\0")
+            .unwrap();
+        session.tracee.regs.regs[0] = AT_FDCWD as u64;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = 0x3600;
+        session.tracee.regs.regs[8] = NR_NEWFSTATAT;
+        session.on_entry().unwrap();
+        let mut st = vec![0u8; 128];
+        st[16..20].copy_from_slice(&0o100600u32.to_le_bytes());
+        st[24..28].copy_from_slice(&1000u32.to_le_bytes());
+        st[28..32].copy_from_slice(&1000u32.to_le_bytes());
+        session.tracee.write_mem(0x3600, &st).unwrap();
+        session.tracee.regs.set_x0(0);
+        session.tracee.info = Some(SYSCALL_INFO_EXIT);
+        session.on_exit().unwrap();
+        let mut patched = [0u8; 32];
+        session.tracee.read_mem(0x3600, &mut patched).unwrap();
+        assert_eq!(u32::from_le_bytes(patched[24..28].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(patched[16..20].try_into().unwrap()),
+            0o100644
+        );
+
+        session.sidecar = oci_core::SidecarIndex::new();
+        session.pending_stat = None;
+        session.tracee.syscallno = NR_NEWFSTATAT as i32;
+        session.on_entry().unwrap();
+        session.tracee.write_mem(0x3600, &st).unwrap();
+        session.tracee.regs.set_x0(0);
+        session.on_exit().unwrap();
+        session.tracee.read_mem(0x3600, &mut patched).unwrap();
+        assert_eq!(u32::from_le_bytes(patched[24..28].try_into().unwrap()), 0);
+        assert_eq!(
+            u32::from_le_bytes(patched[16..20].try_into().unwrap()),
+            0o100600
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bind_stat_keeps_the_kernel_owner() {
+        let (root, _) = rootfs();
+        let bind_host = root.join("bind");
+        fs::create_dir(&bind_host).unwrap();
+        fs::write(bind_host.join("note"), b"bind\n").unwrap();
+        let paths = RuntimePath::new(
+            root.clone(),
+            vec![oci_core::BindSpec {
+                host: bind_host.clone(),
+                guest: "/mnt".into(),
+            }],
+            "/".into(),
+        )
+        .unwrap();
+        let mut session = started(paths);
+        arm_fake_root(&mut session, Vec::new());
+        session.tracee.write_mem(0x3000, b"/mnt/note\0").unwrap();
+        session.tracee.regs.regs[0] = AT_FDCWD as u64;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = 0x3600;
+        session.tracee.regs.regs[8] = NR_NEWFSTATAT;
+        session.on_entry().unwrap();
+        let mut st = vec![0u8; 128];
+        st[24..28].copy_from_slice(&1000u32.to_le_bytes());
+        st[28..32].copy_from_slice(&1000u32.to_le_bytes());
+        session.tracee.write_mem(0x3600, &st).unwrap();
+        session.tracee.regs.set_x0(0);
+        session.tracee.info = Some(SYSCALL_INFO_EXIT);
+        session.on_exit().unwrap();
+        let mut patched = [0u8; 32];
+        session.tracee.read_mem(0x3600, &mut patched).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(patched[24..28].try_into().unwrap()),
+            1000
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_fchownat_updates_sidecar_and_returns_zero() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        arm_fake_root(
+            &mut session,
+            vec![oci_core::SidecarRecord::Inode {
+                path: "etc/hostname".into(),
+                uid: 0,
+                gid: 0,
+                mode: 0o644,
+            }],
+        );
+        session
+            .tracee
+            .write_mem(0x3000, b"/etc/hostname\0")
+            .unwrap();
+        session.tracee.regs.regs[0] = AT_FDCWD as u64;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = 0;
+        session.tracee.regs.regs[3] = 0;
+        session.tracee.regs.regs[8] = crate::syscalls::NR_FCHOWNAT;
+        session.on_entry().unwrap();
+        let written = session.tracee.read_slot();
+        assert!(written.starts_with(root.join("etc/hostname").as_os_str().as_bytes()));
+        session.tracee.regs.set_x0(-1);
+        session.tracee.info = Some(SYSCALL_INFO_EXIT);
+        session.on_exit().unwrap();
+        assert_eq!(session.tracee.regs.x0(), 0);
+        match session.sidecar.lookup("etc/hostname") {
+            Some(oci_core::SidecarRecord::Inode { uid, gid, .. }) => {
+                assert_eq!((*uid, *gid), (0, 0));
+            }
+            other => panic!("expected inode, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_mknodat_creates_placeholder_and_sidecar_device() {
+        let (root, paths) = rootfs();
+        fs::create_dir(root.join("dev")).unwrap();
+        let mut session = started(paths);
+        arm_fake_root(&mut session, Vec::new());
+        session.tracee.write_mem(0x3000, b"/dev/null\0").unwrap();
+        session.tracee.regs.regs[0] = AT_FDCWD as u64;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = 0o020666;
+        session.tracee.regs.regs[3] = libc::makedev(1, 3) as u64;
+        session.tracee.regs.regs[8] = crate::syscalls::NR_MKNODAT;
+        session.on_entry().unwrap();
+        session.tracee.regs.set_x0(-1);
+        session.tracee.info = Some(SYSCALL_INFO_EXIT);
+        session.on_exit().unwrap();
+        assert_eq!(session.tracee.regs.x0(), 0);
+        assert!(root.join("dev/null").exists());
+        match session.sidecar.lookup("dev/null") {
+            Some(oci_core::SidecarRecord::Device {
+                dev_type,
+                major,
+                minor,
+                ..
+            }) => {
+                assert_eq!((*dev_type, *major, *minor), (b'c', 1, 3));
+            }
+            other => panic!("expected device, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn statfs_rewrites_the_guest_path_under_rootfs() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.tracee.write_mem(0x3000, b"/\0").unwrap();
+        session.tracee.regs.regs[0] = 0x3000;
+        session.tracee.regs.regs[8] = crate::syscalls::NR_STATFS;
+        session.on_entry().unwrap();
+        let written = session.tracee.read_slot();
+        assert!(written.starts_with(root.as_os_str().as_bytes()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hard_link_stat_keeps_regular_type_then_fake_root_owner() {
+        let (root, paths) = rootfs();
+        crate::hardlink::emulate_link(&root.join("etc/hostname"), &root.join("etc/hostname.link"))
+            .unwrap();
+        let mut session = started(paths);
+        arm_fake_root(&mut session, Vec::new());
+        session
+            .tracee
+            .write_mem(0x3000, b"/etc/hostname\0")
+            .unwrap();
+        session.tracee.regs.regs[0] = AT_FDCWD as u64;
+        session.tracee.regs.regs[1] = 0x3000;
+        session.tracee.regs.regs[2] = 0x3600;
+        session.tracee.regs.regs[8] = NR_NEWFSTATAT;
+        session.on_entry().unwrap();
+        let mut st = vec![0u8; 128];
+        st[16..20].copy_from_slice(&0o120777u32.to_le_bytes());
+        st[20..24].copy_from_slice(&1u32.to_le_bytes());
+        st[24..28].copy_from_slice(&1000u32.to_le_bytes());
+        session.tracee.write_mem(0x3600, &st).unwrap();
+        session.tracee.regs.set_x0(0);
+        session.tracee.info = Some(SYSCALL_INFO_EXIT);
+        session.on_exit().unwrap();
+        let mut patched = [0u8; 32];
+        session.tracee.read_mem(0x3600, &mut patched).unwrap();
+        let mode = u32::from_le_bytes(patched[16..20].try_into().unwrap());
+        let nlink = u32::from_le_bytes(patched[20..24].try_into().unwrap());
+        let uid = u32::from_le_bytes(patched[24..28].try_into().unwrap());
+        assert_eq!(mode & 0o170000, 0o100000);
+        assert_eq!(nlink, 2);
+        assert_eq!(uid, 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unreadable_sidecar_fails_exec_before_start() {
+        let spec = runtime_api::RuntimeSpec {
+            rootfs: std::path::PathBuf::from("/tmp"),
+            entrypoint_argv: vec!["/bin/guest".into()],
+            env: Vec::new(),
+            cwd: "/".into(),
+            binds: Vec::new(),
+            fake_root: true,
+            meta_db: Some(std::path::PathBuf::from("/no/such/graft-sidecar")),
+        };
+        let err = exec(&spec).unwrap_err();
+        assert!(err.contains("unreadable sidecar"), "{err}");
     }
 }

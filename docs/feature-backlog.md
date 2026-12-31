@@ -42,7 +42,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | `ptrace-sigsys` | Android seccomp `SIGSYS` repair so blocked calls return `-ENOSYS` or a virtual result, and swallow `SIGSYS` from a `-1` cancel | ✅ | `README.md` |
 | `ptrace-loader-exec` | Shebang, `PT_INTERP` rewrite to the guest loader with `--argv0`, `/proc/self/exe` | ✅ | `docs/decisions/012-ptrace-loader-exec.md` |
 | `ptrace-vfs` | dirfd + procfs resolver, `chdir` / `getcwd`, `dup3` / `close_range`, hard-link emulation | ✅ | `README.md` |
-| `ptrace-fake-root` | Virtual uid 0, sidecar stat patch, `chown` / `mknod` emulation | ⬜ | `README.md` |
+| `ptrace-fake-root` | Virtual uid 0, sidecar stat patch, `chown` / `mknod` emulation | ✅ | `README.md` |
 | `ptrace-threads` | Threads, clone races, `execve` from a non-leader thread, signals | ⬜ | `README.md` |
 | `ptrace-unix-sockets` | Unix sockets, `SCM_RIGHTS`, `openat2` emulation if a guest needs it | ⬜ | `README.md` |
 
@@ -87,7 +87,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | **CLI** | `cli-detach` after P1 | Background containers on the existing `cli-run` path |
 | **Ops** | `ops-android-build` with P1; `ops-device-matrix` with `ptrace-device-probe` | Phone builds and recorded probe output |
 
-**Next to implement:** `ptrace-vfs`.
+**Next to implement:** `ptrace-threads`.
 
 ---
 

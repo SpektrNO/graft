@@ -1,4 +1,4 @@
-//! Syscall entry and exit handlers for the path, cwd, and hard-link slice.
+//! Syscall entry and exit handlers for the path, cwd, hard-link, and identity slice.
 
 #![cfg_attr(
     not(all(
@@ -11,6 +11,13 @@
 use oci_core::{Follow, RuntimePath};
 
 pub(crate) const NR_GETCWD: u64 = 17;
+pub(crate) const NR_MKNODAT: u64 = 33;
+pub(crate) const NR_STATFS: u64 = 43;
+pub(crate) const NR_FSTATFS: u64 = 44;
+pub(crate) const NR_FCHOWNAT: u64 = 54;
+pub(crate) const NR_FCHOWN: u64 = 55;
+pub(crate) const NR_CAPGET: u64 = 90;
+pub(crate) const NR_CAPSET: u64 = 91;
 pub(crate) const NR_DUP: u64 = 23;
 pub(crate) const NR_DUP3: u64 = 24;
 pub(crate) const NR_FCNTL: u64 = 25;
@@ -131,9 +138,24 @@ pub(crate) fn classify_entry(
             follow: Follow::FollowLast,
         },
         NR_READLINKAT | NR_MKDIRAT | NR_UNLINKAT | NR_RENAMEAT | NR_RENAMEAT2 | NR_LINKAT
-        | NR_FCHMODAT | NR_UTIMENSAT => EntryAction::Rewrite {
+        | NR_FCHMODAT | NR_UTIMENSAT | NR_MKNODAT => EntryAction::Rewrite {
             path_reg: 1,
             follow: Follow::NoFollowLast,
+        },
+        NR_FCHOWNAT => {
+            let follow = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                Follow::NoFollowLast
+            } else {
+                Follow::FollowLast
+            };
+            EntryAction::Rewrite {
+                path_reg: 1,
+                follow,
+            }
+        }
+        NR_STATFS => EntryAction::Rewrite {
+            path_reg: 0,
+            follow: Follow::FollowLast,
         },
         NR_SYMLINKAT => EntryAction::Rewrite {
             path_reg: 2,
@@ -183,10 +205,24 @@ pub(crate) fn path_args(nr: u64, flags: u64) -> Vec<PathArg> {
             path_reg: 1,
             follow: Follow::FollowLast,
         }],
-        NR_READLINKAT | NR_MKDIRAT | NR_UNLINKAT | NR_FCHMODAT => vec![PathArg {
+        NR_READLINKAT | NR_MKDIRAT | NR_UNLINKAT | NR_FCHMODAT | NR_MKNODAT => vec![PathArg {
             dirfd_reg: Some(0),
             path_reg: 1,
             follow: Follow::NoFollowLast,
+        }],
+        NR_FCHOWNAT => vec![PathArg {
+            dirfd_reg: Some(0),
+            path_reg: 1,
+            follow: if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                Follow::NoFollowLast
+            } else {
+                Follow::FollowLast
+            },
+        }],
+        NR_STATFS => vec![PathArg {
+            dirfd_reg: None,
+            path_reg: 0,
+            follow: Follow::FollowLast,
         }],
         NR_UTIMENSAT => vec![PathArg {
             dirfd_reg: Some(0),
@@ -222,7 +258,7 @@ pub(crate) fn flags_reg(nr: u64) -> Option<usize> {
     match nr {
         NR_OPENAT | NR_STATX | NR_UNLINKAT => Some(2),
         NR_NEWFSTATAT | NR_UTIMENSAT => Some(3),
-        NR_LINKAT => Some(4),
+        NR_LINKAT | NR_FCHOWNAT | NR_RENAMEAT2 => Some(4),
         _ => None,
     }
 }
