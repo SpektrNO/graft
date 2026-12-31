@@ -57,9 +57,13 @@ Threads in one group share guest cwd, virtual creds, sidecar, the `O_CLOEXEC` si
 
 The guest handshake calls `setsid`, so the child leaves the terminal process group. A terminal Ctrl-C does not reach that child by process group. D4 A keeps delivering a ptrace signal-delivery stop by resuming with that signal, except `SIGSYS` repair and the pre-start `SIGSTOP`. The tracer also catches `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` and injects each caught signal into the current thread-group leader (D5 A). Thread-directed signals the guest sends itself stay kernel-delivered.
 
+### Why a caught `SIGUSR1` must be injected as `SIGUSR1`
+
+The tracer records a caught signal in bit `signal` of a pending mask. Delivery must test that same bit and inject that same signal number. Starting at signal 1 and shifting the mask injects signal N+1. `SIGUSR1` is 10, so the guest received `SIGSEGV` (11) while it was waiting in `sched_yield`. The dump then shows `si_code=0`, because that `SIGSEGV` was sent by the tracer, and the PC is still the yield site.
+
 ### Why the signal restorer address must not come from the GOT
 
-The device guest is built `-nostdlib -static-pie`. It has no C runtime relocator. A kernel `execve` maps a static PIE and does not apply `R_AARCH64_RELATIVE`. qemu-user on the host leaves those slots unchanged as well. Graft’s userspace mapper does apply them, but the guest must still run after a successful kernel `execve`. Taking an `extern` function address in C loads the GOT. The restorer slot then still holds the link-time address `0x2b8`. After the handler returns, the guest jumps there and dies with `SIGSEGV`. `signal_restorer_addr` uses `ADR`, which is PC-relative and needs no relocation.
+The device guest is built `-nostdlib -static-pie`. It has no C runtime relocator. A kernel `execve` maps a static PIE and does not apply `R_AARCH64_RELATIVE`. Taking an `extern` function address in C loads the GOT. `signal_restorer_addr` uses `ADR`, which is PC-relative and needs no relocation.
 
 ### Why a syscall restart code must not be overwritten
 
