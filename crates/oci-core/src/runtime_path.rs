@@ -55,6 +55,10 @@ impl RuntimePath {
         &self.cwd
     }
 
+    pub fn rootfs(&self) -> &Path {
+        &self.rootfs
+    }
+
     pub fn set_cwd(&mut self, guest: String) -> Result<(), i32> {
         if !guest.starts_with('/') {
             return Err(libc_errno::EINVAL);
@@ -65,6 +69,19 @@ impl RuntimePath {
 
     /// Resolve `path` against this rootfs, bind list, and cwd.
     pub fn resolve(&self, path: &[u8], follow: Follow) -> Result<ResolvedPath, i32> {
+        self.resolve_at(&self.cwd, path, follow)
+    }
+
+    /// Resolve `path` from an absolute guest start directory.
+    ///
+    /// An absolute `path` ignores `start` and walks from guest `/`. A relative
+    /// `path` walks from `start`. `start` must be an absolute guest path.
+    pub fn resolve_at(
+        &self,
+        start: &str,
+        path: &[u8],
+        follow: Follow,
+    ) -> Result<ResolvedPath, i32> {
         if path.is_empty() {
             return Err(libc_errno::ENOENT);
         }
@@ -78,11 +95,38 @@ impl RuntimePath {
         let start = if path.starts_with('/') {
             "/".to_string()
         } else {
-            self.cwd.clone()
+            if !start.starts_with('/') {
+                return Err(libc_errno::EINVAL);
+            }
+            normalize_guest(start)?
         };
         let guest = self.walk(&start, path, follow)?;
         let host = self.to_host(&guest)?;
         Ok(ResolvedPath { host, guest })
+    }
+
+    /// Reverse-map a host path to a guest path.
+    ///
+    /// The longest matching bind host prefix wins. Otherwise a host path under
+    /// `rootfs` becomes the guest path with that prefix removed. A host path
+    /// outside the rootfs and every bind host is a miss.
+    pub fn to_guest(&self, host: &Path) -> Option<String> {
+        let mut best: Option<(&BindSpec, PathBuf)> = None;
+        for bind in &self.binds {
+            if let Some(rest) = strip_host_prefix(host, &bind.host) {
+                let better = best.as_ref().is_none_or(|(prev, _)| {
+                    bind.host.as_os_str().len() > prev.host.as_os_str().len()
+                });
+                if better {
+                    best = Some((bind, rest));
+                }
+            }
+        }
+        if let Some((bind, rest)) = best {
+            return join_host_guest(&bind.guest, &rest);
+        }
+        let rest = strip_host_prefix(host, &self.rootfs)?;
+        join_host_guest("/", &rest)
     }
 
     fn walk(&self, start: &str, path: &str, follow: Follow) -> Result<String, i32> {
@@ -210,6 +254,35 @@ fn guest_matches(path: &str, prefix: &str) -> bool {
 
 fn host_stays_under(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
+}
+
+fn strip_host_prefix(host: &Path, root: &Path) -> Option<PathBuf> {
+    if host == root {
+        return Some(PathBuf::new());
+    }
+    host.strip_prefix(root).ok().map(Path::to_path_buf)
+}
+
+fn join_host_guest(guest_root: &str, rest: &Path) -> Option<String> {
+    let mut guest = if guest_root == "/" {
+        String::from("/")
+    } else {
+        guest_root.to_string()
+    };
+    for part in rest.iter() {
+        let part = part.to_str()?;
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return None;
+        }
+        if guest != "/" {
+            guest.push('/');
+        }
+        guest.push_str(part);
+    }
+    Some(guest)
 }
 
 fn split_guest(path: &str) -> Vec<String> {
@@ -471,5 +544,108 @@ mod tests {
             .unwrap();
         assert_eq!(linked.guest, "/mnt/etc/hostname");
         assert_eq!(linked.host, bind_host.join("etc/hostname"));
+    }
+
+    #[test]
+    fn reverse_map_strips_the_rootfs_prefix() {
+        let fixture = Fixture::new();
+        let resolver = fixture.resolver("/");
+        assert_eq!(
+            resolver
+                .to_guest(&fixture.0.join("etc/hostname"))
+                .as_deref(),
+            Some("/etc/hostname")
+        );
+        assert_eq!(resolver.to_guest(&fixture.0).as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn reverse_map_longest_bind_host_prefix_wins() {
+        let fixture = Fixture::new();
+        let host_dev = fixture.0.join("host-dev");
+        fs::create_dir(&host_dev).unwrap();
+        fs::write(host_dev.join("null"), b"short").unwrap();
+        let host_null = fixture.0.join("host-null");
+        fs::write(&host_null, b"long").unwrap();
+        let resolver = RuntimePath::new(
+            fixture.0.clone(),
+            vec![
+                BindSpec {
+                    host: host_dev.clone(),
+                    guest: "/dev".into(),
+                },
+                BindSpec {
+                    host: host_null.clone(),
+                    guest: "/dev/null".into(),
+                },
+            ],
+            "/".into(),
+        )
+        .unwrap();
+        assert_eq!(resolver.to_guest(&host_null).as_deref(), Some("/dev/null"));
+        assert_eq!(
+            resolver.to_guest(&host_dev.join("null")).as_deref(),
+            Some("/dev/null")
+        );
+    }
+
+    #[test]
+    fn reverse_map_misses_a_host_path_outside_rootfs_and_binds() {
+        let fixture = Fixture::new();
+        let resolver = fixture.resolver("/");
+        assert_eq!(resolver.to_guest(Path::new("/etc/hostname")), None);
+        assert_eq!(resolver.to_guest(Path::new("/system/bin/sh")), None);
+    }
+
+    #[test]
+    fn resolve_at_etc_matches_absolute_hostname() {
+        let fixture = Fixture::new();
+        let resolver = fixture.resolver("/");
+        let from_dir = resolver
+            .resolve_at("/etc", b"hostname", Follow::FollowLast)
+            .unwrap();
+        let absolute = resolver
+            .resolve(b"/etc/hostname", Follow::FollowLast)
+            .unwrap();
+        assert_eq!(from_dir.host, absolute.host);
+        assert_eq!(from_dir.guest, "/etc/hostname");
+    }
+
+    #[test]
+    fn resolve_at_dotdot_cannot_climb_above_guest_root_or_bind() {
+        let fixture = Fixture::new();
+        let resolver = fixture.resolver("/");
+        let root = resolver
+            .resolve_at("/etc", b"../../etc/hostname", Follow::FollowLast)
+            .unwrap();
+        assert_eq!(root.guest, "/etc/hostname");
+        let bind_host = fixture.0.join("bindhost");
+        fs::create_dir(&bind_host).unwrap();
+        fs::write(bind_host.join("note"), b"bind\n").unwrap();
+        let resolver = RuntimePath::new(
+            fixture.0.clone(),
+            vec![BindSpec {
+                host: bind_host.clone(),
+                guest: "/mnt".into(),
+            }],
+            "/".into(),
+        )
+        .unwrap();
+        let walked = resolver
+            .resolve_at("/mnt", b"../etc/hostname", Follow::FollowLast)
+            .unwrap();
+        assert_eq!(walked.guest, "/mnt/etc/hostname");
+        assert_eq!(walked.host, bind_host.join("etc/hostname"));
+    }
+
+    #[test]
+    fn absolute_path_ignores_resolve_at_start() {
+        let fixture = Fixture::new();
+        let resolver = fixture.resolver("/");
+        let resolved = resolver
+            .resolve_at("/bin", b"/etc/hostname", Follow::FollowLast)
+            .unwrap();
+        assert_eq!(resolved.guest, "/etc/hostname");
+        assert_eq!(resolved.host, fixture.0.join("etc/hostname"));
     }
 }

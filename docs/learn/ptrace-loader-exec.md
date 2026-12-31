@@ -2,7 +2,7 @@
 
 ## What this feature is
 
-A Linux `execve` replaces the current program. If the file is a script that starts with `#!`, the kernel runs the interpreter named on that line. If the file is a **dynamic** ELF, the kernel runs the loader named in `PT_INTERP` and lets that loader map the program. Inside a Graft guest those paths are guest paths. The native backend therefore classifies the file, starts the guest loader from the rootfs, keeps the original `argv[0]` with `--argv0`, and answers `readlinkat` of `/proc/self/exe` with the guest program path.
+A Linux `execve` replaces the current program. If the file is a script that starts with `#!`, the kernel runs the interpreter named on that line. If the file is a **dynamic** ELF, the kernel runs the loader named in `PT_INTERP` and lets that loader map the program. Inside a Graft guest those paths are guest paths. The native backend therefore classifies the file, starts the guest loader from the rootfs, keeps the original `argv[0]` with `--argv0`, and answers `readlinkat` of `/proc/self/exe` with the guest program path. Ordinary `readlinkat` paths are rewritten by [Dirfds, guest cwd, and hard links](ptrace-vfs.md); the exe-name answers stay.
 
 `graft run --backend native` is still rejected. The ignored `device_loader_exec` test calls `PtraceBackend::exec` directly.
 

@@ -14,7 +14,7 @@ That temporary buffer is **scratch memory**. The plan’s choice: inject one ano
 | --- | --- |
 | Crate | `backend-ptrace`, modules `scratch` and `mem` |
 | Plan | Decision 2, Scratch memory; Phase 2 milestone 2 |
-| Status | `scratch` sizes the slot. The tracer injects one mapping after `PTRACE_EVENT_EXEC` and grows it when a rewritten `execve` does not fit. |
+| Status | `scratch` sizes the slot. The tracer injects one mapping after `PTRACE_EVENT_EXEC` and grows it when a rewritten `execve` or a pair of rewritten paths does not fit. |
 | Device | Remote `mmap` injection ran on aarch64 Linux under qemu. The phone run is the ignored `device_path_slice` test. |
 
 ## Concepts

@@ -6,7 +6,7 @@ The guest believes its root is `/` and that `/etc/hostname` is a file in the ima
 
 That translation is the virtual filesystem policy. It canonicalizes the path in guest space: `.`, `..`, and symlinks, with a limit so a symlink loop fails with `ELOOP`. Bind mounts match by longest guest prefix. The result is a host path, written into the tracee’s scratch slot.
 
-`crates/oci-core/src/vfs_policy.rs` implements extract-time containment. `crates/oci-core/src/runtime_path.rs` resolves runtime guest paths, including binds and symlink follow. Dirfd resolution stays a later feature. Both modules stay free of ptrace. See [Static path slice](ptrace-path-slice.md). The fuller resolver, including dirfds, is `ptrace-vfs` and depends on [fd and cwd tracking](fd-and-cwd-tracking.md).
+`crates/oci-core/src/vfs_policy.rs` implements extract-time containment. `crates/oci-core/src/runtime_path.rs` resolves runtime guest paths, including binds, symlink follow, reverse-map, and resolve-from-directory. Both modules stay free of ptrace. See [Static path slice](ptrace-path-slice.md) and [Dirfds, guest cwd, and hard links](ptrace-vfs.md).
 
 ## Where it lives
 
@@ -14,7 +14,7 @@ That translation is the virtual filesystem policy. It canonicalizes the path in 
 | --- | --- |
 | Crate | `oci-core`, module `vfs_policy` |
 | Plan | Section 5.2 Path policy; Phase 2 milestones 2 and 5 |
-| Status | Extract-time containment and runtime bind matching are implemented. Dirfd resolution remains a later feature. |
+| Status | Extract-time containment, runtime bind matching, reverse-map, and resolve-from-directory are implemented. |
 | Tests | Host unit tests. The tracer only consumes the host path the policy returns. |
 
 ## Concepts

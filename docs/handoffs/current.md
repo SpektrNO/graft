@@ -1,9 +1,9 @@
 # Handoff: dirfd resolver, guest cwd, fd bookkeeping, and hard-link emulation
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-31  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** implementation complete
 
 The parent issue currently points Spec at `README.md`. The `ptrace-vfs` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "dirfd + procfs resolver, `chdir` / `getcwd`, `dup3` / `close_range`, hard-link emulation". The implementable contract is this handoff, plus the design sources named below.
 
@@ -19,7 +19,7 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, D8 A, D9 A, D10 A, D
 |-------|-------|
 | Feature id | `ptrace-vfs` |
 | Parent issue | #80 — https://github.com/SpektrNO/graft/issues/80 |
-| Open tasks | `oci` (#82), `runtime` (#83), `backend` (#84), `cli` (#85), `verify` (#86), `docs` (#87). Spec #81 is done. |
+| Open tasks | none. Spec #81 was already closed. Closed in this run: `oci` (#82), `runtime` (#83, no-op), `backend` (#84), `cli` (#85), `verify` (#86). `docs` (#87) closes with this completion. Parent #80 stays open. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -512,24 +512,28 @@ No open decisions remain.
 
 ## Implementation result
 
-*(Developer agent fills this section.)*
-
 ### Changes
 
--
+- `oci` (#82): `RuntimePath::to_guest` reverse-maps host paths, and `resolve_at` resolves a relative name from a guest start directory.
+- `runtime` (#83): no-op. `runtime-api` is unchanged.
+- `backend` (#84): the tracer reverse-maps `/proc/<tid>/fd`, rewrites the D1 A path syscalls, emulates `getcwd`, updates cwd on `fchdir`, lets `dup3` / `close_range` run, detranslates ordinary `readlinkat` results, and emulates hard links with `.graft-hl.` backing files when `linkat` returns `EACCES` or `EPERM`.
+- `cli` (#85): added ignored `crates/cli/tests/device_vfs.rs` and the freestanding `vfs_guest` fixture. `--backend native` stays rejected.
+- `docs` (#87): lesson `docs/learn/ptrace-vfs.md`, README device-test command, ADR 013 backing-file name, and status lines in the lessons named by the spec.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] How tested: `cargo fmt --all -- --check`; `cargo build --workspace --locked`; `cargo test --workspace --locked` (364 passed, 8 ignored device tests); `cargo test --locked -p backend-ptrace --lib` (91 passed); `cargo test --locked -p oci-core --lib runtime_path` (16 passed); `cargo check --locked -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu`. Acceptance host tests for reverse-map, dirfd rewrite, bad dirfds, `getcwd` / `fchdir`, `dup3`, hard-link bookkeeping, containment rewrite, prior slices, `--backend native` rejection, and crate boundaries passed. `device_vfs` is ignored on this x86_64 host.
+- [x] What remains manual: phone run of `cargo test -p graft --test device_vfs -- --ignored --nocapture`. `device_path_slice`, `device_sigsys`, and `device_loader_exec` remain regressions. The `aarch64-linux-android` check was not run: the NDK is not installed on this host.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None.
 
 ### Follow-ups
 
--
+- Phone `device_vfs`, and the earlier `device_path_slice` / `device_sigsys` / `device_loader_exec` runs.
+- Alpine `sh` and Debian `python3` remain later gates.
+- Fake root, threads, and Unix sockets stay later features.
 
 ---
 

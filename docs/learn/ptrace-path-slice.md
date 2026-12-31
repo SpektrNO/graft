@@ -67,7 +67,7 @@ At a rewritten syscall the tracer reads up to 4096 bytes from the path pointer, 
 
 ### Cancelling calls this slice does not handle
 
-`openat2` and a relative path whose dirfd is not `AT_FDCWD` are cancelled with `-ENOSYS`. Cancel writes `-1` through `NT_ARM_SYSTEM_CALL` and the intended `x0`. On the recorded phone a `-1` cancel raises `SIGSYS`; the tracer swallows that signal and writes `x0` again. A guest `SIGSYS` from a trapped syscall is repaired by [Android SIGSYS repair](ptrace-sigsys.md).
+`openat2` is cancelled with `-ENOSYS`. A relative path whose dirfd is not `AT_FDCWD` is resolved by [Dirfds, guest cwd, and hard links](ptrace-vfs.md). Cancel writes `-1` through `NT_ARM_SYSTEM_CALL` and the intended `x0`. On the recorded phone a `-1` cancel raises `SIGSYS`; the tracer swallows that signal and writes `x0` again. A guest `SIGSYS` from a trapped syscall is repaired by [Android SIGSYS repair](ptrace-sigsys.md).
 
 ### Static ELF
 
