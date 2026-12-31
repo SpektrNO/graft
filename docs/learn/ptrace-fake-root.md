@@ -6,7 +6,7 @@ Many Linux programs ask `getuid`, see 0, `stat` a file, and expect owner `0:0`. 
 
 **Fake root** is presentation. When `RuntimeSpec.fake_root` is true, the tracer answers credential getters with a virtual identity that starts at uid 0. The real process credentials stay the app user. **Sidecar metadata** is the version-1 file extract already writes. Runtime `stat` of a rootfs path reads uid, gid, and mode from that file. A refused `chown` or `mknod` updates the sidecar and returns 0 to the guest.
 
-`graft run --backend native` is still rejected. The ignored `device_fake_root` test calls `PtraceBackend::exec` directly.
+`graft run --backend native` is still rejected. The ignored `device_fake_root` test calls `PtraceBackend::exec` directly. Threads in one group share those virtual credentials; see [ptrace-threads](ptrace-threads.md).
 
 [Fake root and sidecar metadata](fake-root-and-sidecar-metadata.md) is the concept note. [Layer extract and whiteouts](layer-extract-and-whiteouts.md) is the prerequisite for sidecar v1. [Dirfds, guest cwd, and hard links](ptrace-vfs.md) is the prerequisite for reverse-map `stat` lookup. [Android SIGSYS repair](ptrace-sigsys.md) is the prerequisite for a trapped `setuid`. Phase 1 used `proot -0`; see [proot backend](proot-backend.md).
 

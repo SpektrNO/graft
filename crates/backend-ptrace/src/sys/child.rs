@@ -691,21 +691,32 @@ impl GuestChild {
     }
 
     pub(crate) fn remote(&self) -> io::Result<RemotePid<'_>> {
+        self.remote_tid(self.pid)
+    }
+
+    /// Memory access for any traced TID, including a thread or forked child.
+    pub(crate) fn remote_tid(&self, tid: i32) -> io::Result<RemotePid<'_>> {
         if !self.alive {
             return Err(io::Error::from_raw_os_error(libc::ESRCH));
         }
-        // SAFETY: the child is unreaped, and the handle borrows `self`.
-        Ok(unsafe { RemotePid::new(self.pid) })
+        // SAFETY: `tid` is a traced descendant of this process. The handle
+        // borrows `self` so the original child stays unreaped while it lives.
+        Ok(unsafe { RemotePid::new(tid) })
     }
 
     pub(crate) fn wait(&mut self) -> io::Result<(WaitStatus, i32)> {
+        self.wait_any().map(|(_, status, event)| (status, event))
+    }
+
+    /// Wait for any traced TID. Returns the stopped or dead TID.
+    pub(crate) fn wait_any(&mut self) -> io::Result<(i32, WaitStatus, i32)> {
         loop {
             let mut raw = 0;
             // SAFETY: `raw` is a valid out pointer.
-            let result = unsafe { libc::waitpid(self.pid, &mut raw, libc::__WALL) };
-            if result == self.pid {
+            let result = unsafe { libc::waitpid(-1, &mut raw, libc::__WALL) };
+            if result > 0 {
                 let status = WaitStatus::decode(raw);
-                if !matches!(status, WaitStatus::Stopped(_)) {
+                if result == self.pid && !matches!(status, WaitStatus::Stopped(_)) {
                     self.alive = false;
                 }
                 let event = if raw & 0x7f == 0x7f {
@@ -713,7 +724,7 @@ impl GuestChild {
                 } else {
                     0
                 };
-                return Ok((status, event));
+                return Ok((result, status, event));
             }
             if result < 0 {
                 let err = io::Error::last_os_error();
@@ -726,6 +737,10 @@ impl GuestChild {
                 return Err(err);
             }
         }
+    }
+
+    pub(crate) fn mark_dead(&mut self) {
+        self.alive = false;
     }
 
     #[cfg(target_arch = "aarch64")]

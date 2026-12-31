@@ -1,9 +1,9 @@
 # Handoff: Threads, clone races, execve from a non-leader thread, and signals
 
-**Status:** spec  
+**Status:** done  
 **Created:** 2026-12-31  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** complete
 
 The parent issue currently points Spec at `README.md`. The `ptrace-threads` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Threads, clone races, `execve` from a non-leader thread, signals". The implementable contract is this handoff, plus the design sources named below.
 
@@ -19,7 +19,7 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-
 |-------|-------|
 | Feature id | `ptrace-threads` |
 | Parent issue | #96 — https://github.com/SpektrNO/graft/issues/96 |
-| Open tasks | `oci` (#98), `runtime` (#99), `backend` (#100), `cli` (#101), `verify` (#102), `docs` (#103). Spec #97 is done. |
+| Open tasks | none. Spec #97, oci #98, runtime #99, backend #100, cli #101, verify #102, and docs #103 are done. Parent feature: #96 stays open until this implementation lands. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -449,20 +449,25 @@ No open decisions remain.
 
 ### Changes
 
--
+- `backend-ptrace` waits with `waitpid(-1, __WALL)`, enables `TRACECLONE` / `TRACEFORK` / `TRACEVFORK`, holds a pending-stop map, and keeps per-TID syscall state plus private scratch slots.
+- `CLONE_VM` threads share one mapping. A new address space gets a new mapping. `execve` drops the mapping and allocates again. The mapping grows when live TIDs need more 8 KiB slots.
+- A non-leader `execve` drops sibling TID state. Ordinary signals, including the D4 A forwarded set, reach the guest. Restart codes are left alone.
+- `oci-core` and `runtime-api` are unchanged. `--backend native` stays rejected.
+- Added ignored `device_threads` and `docs/learn/ptrace-threads.md`.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] How tested: `cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo test --workspace --locked`, `cargo check -p backend-ptrace --all-targets --target aarch64-unknown-linux-gnu --locked`, and the same check for `aarch64-linux-android` with the NDK clang. Device tests were ignored on this x86_64 host.
+- [ ] What remains manual: `cargo test -p graft --test device_threads -- --ignored --nocapture` on an aarch64 Termux phone. Save the output.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None.
 
 ### Follow-ups
 
--
+- Phone run of `device_threads`.
+- `ptrace-unix-sockets` is the next Phase 2 slice.
 
 ---
 

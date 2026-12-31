@@ -6,7 +6,7 @@ A guest is rarely one single-threaded process that never receives a signal. Shel
 
 This lesson covers thread groups, `clone`, the race between a child stop and the clone event, `execve` from a thread that is not the leader, and signal stops. It builds on [aarch64 ptrace tracer](aarch64-ptrace-tracer.md) and [scratch memory](scratch-memory.md).
 
-On `main`, `crates/backend-ptrace/src/tracer.rs` is a stub. Plan Section 5.1 and Phase 2 milestone 7 are the spec. Backlog id: `ptrace-threads`. The plan’s selftest includes threaded opens and `SIGINT` / `SIGTERM`. Unix sockets and `SCM_RIGHTS` are the following milestone, `ptrace-unix-sockets`; fd passing is introduced in [fd and cwd tracking](fd-and-cwd-tracking.md).
+On `main`, `PtraceBackend::exec` follows every TID. See [Threads, clone races, non-leader execve, and signals](ptrace-threads.md). Unix sockets and `SCM_RIGHTS` are the following milestone, `ptrace-unix-sockets`; fd passing is introduced in [fd and cwd tracking](fd-and-cwd-tracking.md).
 
 ## Where it lives
 
@@ -14,7 +14,7 @@ On `main`, `crates/backend-ptrace/src/tracer.rs` is a stub. Plan Section 5.1 and
 | --- | --- |
 | Crate | `backend-ptrace`, module `tracer` |
 | Plan | Section 5.1; Phase 2 milestone 7; risk “waitpid race on clone/vfork” |
-| Status | Stub |
+| Status | Concept note. The tracer implementation is in [ptrace-threads](ptrace-threads.md). |
 | Host | Threads, `fork`, and signals can be practiced on a normal Linux machine. Graft’s tracer options are exercised on the phone. |
 
 ## Concepts
@@ -183,4 +183,4 @@ Which backlog feature covers threads, clone races, exec from a non-leader thread
 
 ## Phone note
 
-Host exercises show threads and signals. **Needs an Android phone** to run the native tracer against a threaded `linux/arm64` guest and to record whether `TRACECLONE` and child stops behave on that kernel. The scaffold does not trace anything yet. Phase 2 starts only after Phase 1 exit passes on a device.
+Host exercises show threads and signals. **Needs an Android phone** to run the ignored `device_threads` test. That run records whether `TRACECLONE` and child stops behave on that kernel.
