@@ -696,7 +696,8 @@ impl GuestChild {
             return Err(io::Error::from_raw_os_error(libc::ESRCH));
         }
         // SAFETY: `tid` is a traced descendant of this process. The handle
-        // borrows `self` so the original child stays unreaped while it lives.
+        // borrows `self` so traced tasks stay unreaped while the handle lives.
+        // The leader thread may already have exited while another thread runs.
         Ok(unsafe { RemotePid::new(tid) })
     }
 
@@ -712,9 +713,9 @@ impl GuestChild {
             let result = unsafe { libc::waitpid(-1, &mut raw, libc::__WALL) };
             if result > 0 {
                 let status = WaitStatus::decode(raw);
-                if result == self.pid && !matches!(status, WaitStatus::Stopped(_)) {
-                    self.alive = false;
-                }
+                // The leader thread can die while another thread in the group
+                // is still traced. `alive` stays set until `waitpid` returns
+                // `ECHILD`, so memory access to the surviving thread still works.
                 let event = if raw & 0x7f == 0x7f {
                     (raw >> 16) & 0xff
                 } else {
