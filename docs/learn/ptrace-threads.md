@@ -4,7 +4,7 @@
 
 A guest is rarely one single-threaded process. Alpine `sh` forks. glibc starts threads. `make -j` races clone stops. Ctrl-C sends `SIGINT`. After this feature, `PtraceBackend::exec` follows every new TID, keeps per-TID syscall and scratch state, lets a non-leader thread `execve`, and delivers ordinary signals.
 
-One TID is no longer the rule. An extra accepted task does not end `exec` with `unexpected extra process or thread`. `graft run --backend native` is still rejected. The ignored `device_threads` test calls `PtraceBackend::exec` directly.
+One TID is no longer the rule. An extra accepted task does not end `exec` with `unexpected extra process or thread`. The ignored `device_threads` test calls `PtraceBackend::exec` directly. A phone can also start a foreground guest with `graft --backend native run`; see [CLI backend selection](cli-backend-select.md).
 
 [Signals and threads](signals-and-threads.md) is the concept note. [Scratch memory](scratch-memory.md) is the prerequisite for per-TID slots. [aarch64 ptrace tracer](aarch64-ptrace-tracer.md) is the prerequisite for `waitpid`, ptrace options, and per-TID state. [Virtual uid 0](ptrace-fake-root.md) is the prerequisite for credentials that threads in one group share. [Android SIGSYS repair](ptrace-sigsys.md) is the prerequisite for `rseq` and `set_robust_list` at thread start.
 

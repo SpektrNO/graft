@@ -4,7 +4,7 @@
 
 A Linux program opens files by path. Inside a Graft container those paths are **guest** paths: `/etc/hostname` means the file in the image, not the phone's `/etc/hostname`. The native backend has to turn each guest path into a **host** path under the rootfs before the kernel runs the syscall.
 
-This slice is the first time `PtraceBackend::exec` does that. It runs one statically linked aarch64 guest, rewrites `openat`, `newfstatat`, and `chdir`, and keeps a missing guest path from opening the host file of the same name. `graft run --backend native` is still rejected; the device test calls the backend directly.
+This slice is the first time `PtraceBackend::exec` does that. It runs one statically linked aarch64 guest, rewrites `openat`, `newfstatat`, and `chdir`, and keeps a missing guest path from opening the host file of the same name. The ignored device test still calls `PtraceBackend::exec` directly. A phone can also start a foreground guest with `graft --backend native run`; see [CLI backend selection](cli-backend-select.md).
 
 [Scratch memory](scratch-memory.md) explains why the rewritten string must live in the tracee. [Virtual filesystem and path resolution](virtual-filesystem-and-path-resolution.md) explains guest versus host paths. This lesson shows how Graft's slice is built.
 

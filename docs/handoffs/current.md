@@ -1,9 +1,9 @@
 # Handoff: `--backend proot|native` selects the runtime implementation
 
-**Status:** implementing  
+**Status:** done  
 **Created:** 2026-12-31  
 **Design agent:** spec complete  
-**Developer agent:** in progress
+**Developer agent:** complete
 
 The parent issue currently points Spec at `README.md`. The `cli-backend-select` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "`--backend proot|native` selects the runtime implementation". The implementable contract is this handoff, plus the design sources named below.
 
@@ -19,7 +19,7 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, and D6 A on 2026-12-31. Those ch
 |-------|-------|
 | Feature id | `cli-backend-select` |
 | Parent issue | #112 — https://github.com/SpektrNO/graft/issues/112 |
-| Open tasks | `runtime` (#114), `cli` (#115), `verify` (#116), `docs` (#117). Spec #113 is done. |
+| Open tasks | none. Spec #113, runtime #114, cli #115, verify #116, and docs #117 are done. Parent feature: #112 stays open until this implementation lands. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
@@ -395,20 +395,25 @@ No open decisions remain.
 
 ### Changes
 
--
+- `--backend native` is a parsed name. Default stays `proot`. Foreground `graft run` calls `PtraceBackend::exec`.
+- Native `run -d` and native `tui` exit 125 with `the native backend does not support this command yet`. Management commands ignore the backend flag. `--backend native selftest --probe` stays accepted.
+- `PtraceBackend::check_host` refuses a non-aarch64 host, or a failed probe, before the store opens.
+- `runtime-api` is unchanged. There is no `backend-native` crate. `oci-core` stays free of ptrace.
+- Added `docs/learn/cli-backend-select.md` and refreshed stale `--backend native` rejected lines.
 
 ### Verification
 
-- [ ] How tested
-- [ ] What remains manual (including device checks)
+- [x] How tested: `cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo test --workspace --locked` (422 passed, 11 ignored), `cargo check -p graft --all-targets --target aarch64-unknown-linux-gnu --locked`, and the same check for `aarch64-linux-android` with the NDK clang. Device tests were ignored on this x86_64 host. Lesson host examples ran.
+- [ ] What remains manual: on a phone, `./target/debug/graft --backend native run alpine:latest sh -c 'id -u; cat /etc/os-release'`, the `-v` bind round-trip, and default `graft run`. Save the output.
 
 ### Deviations from spec
 
-- None / list with rationale
+- None.
 
 ### Follow-ups
 
--
+- Phone run of the D5 A Alpine commands.
+- Native `tui` and detach stay later work. `ptrace-private-net` and `ptrace-sysv-shm` stay after Phase 2.
 
 ---
 

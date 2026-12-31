@@ -15,12 +15,12 @@ cargo build -p graft
 ./target/debug/graft run alpine:latest sh
 ```
 
-The default backend is Termux `proot`. `--backend native` is rejected. Host notes: [docs/learn/android-host-and-device-probe.md](docs/learn/android-host-and-device-probe.md).
+The default backend is Termux `proot`. `--backend native` runs a foreground `graft run` with the ptrace tracer. Host notes: [docs/learn/android-host-and-device-probe.md](docs/learn/android-host-and-device-probe.md).
 
 ## Run an image
 
 ```text
-graft [--backend proot] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
+graft [--backend proot|native] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
 ```
 
 - Flags come before `IMAGE`. Everything after `IMAGE` is the guest command. Omit the command to use the image default.
@@ -28,12 +28,12 @@ graft [--backend proot] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v 
 - `-e KEY=VALUE` sets a guest variable, `-w DIR` sets the guest working directory, and `-v HOST:GUEST` binds an existing host path into the guest.
 - The container is always removed when the run ends. `--rm` is accepted and changes nothing. Keep files through a `-v` bind.
 - A foreground run inherits stdin, stdout, and stderr and exits with the guest’s status. Graft’s own failures exit 125.
-- `--backend proot` is the default. `--backend native` is not available yet.
+- `--backend proot` is the default. `--backend native` starts a foreground run with the ptrace tracer. Native `graft run -d` and native `graft tui` are not available yet.
 - The default store is `~/.local/share/graft`, or `$GRAFT_STORE` when set.
 
 Graft is a compatibility shim. Containers share Android’s network.
 
-See [docs/decisions/005-cli-run.md](docs/decisions/005-cli-run.md).
+See [docs/decisions/005-cli-run.md](docs/decisions/005-cli-run.md) and [docs/decisions/017-cli-backend-select.md](docs/decisions/017-cli-backend-select.md).
 
 ### Private images
 
@@ -103,7 +103,15 @@ cargo test -p graft --test device_run -- --ignored --nocapture
 cargo test -p graft --test device_detach -- --ignored --nocapture
 ```
 
-The native backend’s ignored device tests call `PtraceBackend::exec` directly. They need an aarch64 phone and do not use `proot`:
+On an aarch64 phone, a foreground native run uses the same prepared image as `proot`:
+
+```bash
+./target/debug/graft --backend native run alpine:latest sh -c 'id -u; cat /etc/os-release'
+mkdir -p ~/graft-data
+./target/debug/graft --backend native run -v ~/graft-data:/data alpine:latest sh -c 'echo native > /data/from-guest.txt; cat /data/from-guest.txt'
+```
+
+The native backend’s ignored device tests still call `PtraceBackend::exec` directly. They need an aarch64 phone and do not use `proot`:
 
 ```bash
 cargo test -p graft --test device_path_slice -- --ignored --nocapture
