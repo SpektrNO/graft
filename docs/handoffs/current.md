@@ -11,7 +11,7 @@ The parent issue currently points Spec at `README.md`. The `ptrace-unix-sockets`
 
 The skill’s canonical branch is `feature/ptrace-unix-sockets`. This spec PR uses `cursor/ptrace-unix-sockets-spec`.
 
-Decisions that need the user are listed under **Open decisions**. Recommended options are named. None of those choices is locked in this spec. Implementation waits until the user accepts them.
+The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, and D7 A on 2026-12-31. Those choices are locked below. No open decisions remain. The decision record is [docs/decisions/016-ptrace-unix-sockets.md](../decisions/016-ptrace-unix-sockets.md).
 
 ## GitHub tracking
 
@@ -27,7 +27,7 @@ There is no `audit` task. Parent feature: #104. The parent issue stays open unti
 
 ## Intent
 
-After this feature, a guest under `PtraceBackend::exec` can bind, connect, and exchange pathname Unix sockets inside the guest tree, pass a directory fd with `SCM_RIGHTS` and then `openat` relative to that fd, and handle `accept` according to the locked D2 choice. `openat2` follows the locked D3 choice.
+After this feature, a guest under `PtraceBackend::exec` can bind, connect, and exchange pathname Unix sockets inside the guest tree, pass a directory fd with `SCM_RIGHTS` and then `openat` relative to that fd, and survive `accept` on Android because the tracer rewrites that call to `accept4`. `openat2` stays cancelled with `-ENOSYS`.
 
 ## Goal
 
@@ -37,12 +37,15 @@ Prove pathname Unix sockets and fd passing on a phone after threads. Alpine `sh`
 
 In scope for this feature:
 
-- Translate a pathname `AF_UNIX` address on `bind`, `connect`, `sendto`, and `sendmsg`. Detranslate a pathname address on `getsockname`, `getpeername`, `accept4`, `recvfrom`, and `recvmsg`. Cover `sendmmsg` and `recvmmsg` only if the locked D1 choice includes them.
+- Translate a pathname `AF_UNIX` address on `bind`, `connect`, `sendto`, and `sendmsg`. Detranslate a pathname address on `getsockname`, `getpeername`, `accept4`, `recvfrom`, and `recvmsg`. Leave `sendmmsg` and `recvmmsg` on the kernel path unless a named guest test fails (D1 A).
 - Leave an abstract address (leading NUL) and an unnamed address (`addrlen` 2) unchanged.
 - Leave `AF_INET`, `AF_INET6`, and other non-`AF_UNIX` families unchanged. Containers still share Android’s network.
-- Repair trapped `accept` according to the locked D2 choice, and detranslate the peer address `accept` or `accept4` writes.
+- At the `accept` entry stop, rewrite the call to `accept4` with flags 0, then detranslate the peer address (D2 A).
 - Keep `/proc/<tid>/fd` as the source of truth after `SCM_RIGHTS`. A relative `openat` on a received directory fd must reverse-map.
-- Keep `openat2` on the locked D3 choice. Incomplete emulation returns `-ENOSYS`.
+- Keep cancelling `openat2` with `-ENOSYS` (D3 A). Incomplete emulation returns `-ENOSYS`.
+- When a translated host path does not fit `sun_path`, bind or connect through a short alias and detranslate that alias back to the guest path (D4 A).
+- On a reverse-map miss, replace the returned address with an unnamed `AF_UNIX` address (D5 A).
+- Leave `SO_PEERCRED` and `SCM_CREDENTIALS` as kernel values (D6 A).
 - Host tests, an ignored device test that calls the backend directly, an ADR, and a lesson.
 
 Design sources:
@@ -105,7 +108,7 @@ These are given and are not open:
 15. `--backend native` stays rejected until `cli-backend-select`.
 16. `ptrace-private-net` and `ptrace-sysv-shm` start after Phase 2 exit and `cli-backend-select`. They are out of this spec.
 17. Seccomp acceleration stays off until native exit tests pass.
-18. Repair Decision 6 stubs only on `SIGSYS`, except a later locked `accept` rewrite. An allowed call keeps the kernel result, except the fake-root intercepts ADR 014 already locked.
+18. Repair Decision 6 stubs only on `SIGSYS`, except the D2 A `accept` rewrite at entry. An allowed call keeps the kernel result, except the fake-root intercepts ADR 014 already locked.
 19. Path-slice rewrite, `SIGSYS` repair, loader exec, VFS, fake root, and threads stay.
 20. `execveat` stays cancelled with `-ENOSYS`.
 21. Until `ptrace-private-net`, containers share Android’s network. This slice does not rewrite `AF_INET` or `AF_INET6` addresses.
@@ -143,7 +146,7 @@ Exact internal names may vary. The public entry points below must exist.
 
 ### `oci-core`
 
-No change unless a later locked choice names a new helper. Path resolution and reverse-map already exist. Task #106 is a no-op in that case.
+No change. Path resolution and reverse-map already exist. Task #106 is a no-op.
 
 ### `runtime-api`
 
@@ -155,17 +158,17 @@ No change. Task #107 is a no-op.
 |-------------|------|--------|-------|
 | `PtraceBackend::exec` | `RuntimeBackend` | tests, later CLI | Threads slice plus this socket slice. |
 | `syscalls` | module | tracer | Classify pathname `AF_UNIX` calls. Decode `sockaddr_un`. Abstract and unnamed addresses stay untranslated. Path rewrite still uses the stopped TID’s cwd. |
-| `seccomp` | module | `SIGSYS` | Trapped `accept` follows the locked D2 choice. Other named repairs stay. |
-| `tracer` | module | `exec` | Read guest `sockaddr` and `msghdr`, write rewritten addresses into that TID’s scratch slot, detranslate returned addresses, and keep `SCM_RIGHTS` on the kernel path. |
+| `seccomp` | module | `SIGSYS` | D2 A rewrites `accept` at entry, so this slice does not keep the ADR 011 `-ENOSYS` repair for that call. Other named repairs stay. |
+| `tracer` | module | `exec` | Read guest `sockaddr` and `msghdr`, write rewritten addresses into that TID’s scratch slot, keep a D4 A alias table, detranslate returned addresses, and keep `SCM_RIGHTS` on the kernel path. |
 | `scratch` | module | tracer | Existing per-TID slots. A rewritten `sockaddr_un` and a rewritten host path must fit. Grow the mapping when they do not, as ADR 012 and ADR 015 already do. |
 | `procfs` | module | dirfd lookup | Unchanged source of truth after `SCM_RIGHTS`. |
-| `sys` | module | registers, memory, syscall number | `NT_ARM_SYSTEM_CALL` when D2 rewrites `accept` to `accept4`. |
+| `sys` | module | registers, memory, syscall number | `NT_ARM_SYSTEM_CALL` rewrites `accept` to `accept4` (D2 A). |
 
 `unsafe` remains denied outside `sys/`. `elf.rs` stays free of ptrace.
 
 ### `graft` (cli)
 
-No parser change. Add `crates/cli/tests/device_unix_sockets.rs` when the locked D7 choice names that file. `--backend native` stays rejected.
+No parser change. Add `crates/cli/tests/device_unix_sockets.rs`. `--backend native` stays rejected.
 
 ### Other crates
 
@@ -184,11 +187,11 @@ On every host, in `backend-ptrace`, with scripted or pure helpers:
 - An abstract address (leading NUL) is left unchanged.
 - An unnamed address (`addrlen` 2) is left unchanged.
 - An `AF_INET` address is left unchanged.
-- A returned pathname that reverse-maps becomes the guest path. A reverse-map miss follows the locked D5 choice.
-- A translated host path that does not fit `sun_path` follows the locked D4 choice.
-- `openat2` follows the locked D3 choice. Until that choice is locked, tests keep today’s `-ENOSYS` cancel.
+- A returned pathname that reverse-maps becomes the guest path. A reverse-map miss becomes an unnamed `AF_UNIX` address (D5 A).
+- A translated host path that does not fit `sun_path` uses a short alias (D4 A).
+- `openat2` is still cancelled with `-ENOSYS` (D3 A).
 - `execveat` is still cancelled with `-ENOSYS`.
-- Trapped `accept` follows the locked D2 choice. Until that choice is locked, tests keep today’s `-ENOSYS` repair.
+- `accept` is rewritten to `accept4` at entry (D2 A). The existing host tests that expect trapped `accept` to return `-ENOSYS` are updated.
 - A trapped `rseq` is still repaired.
 - Fake-root `getuid` still returns 0 when `fake_root` is true.
 - `/proc/self/exe` still returns the remembered guest path of the stopped process.
@@ -197,8 +200,8 @@ On every host, in `backend-ptrace`, with scripted or pure helpers:
 On aarch64 hosts only, a real `exec` of a small guest:
 
 - The path-slice containment check still holds.
-- A guest can bind a pathname socket under `/tmp`, connect to it, and read a guest `getsockname` (D1 and D5).
-- A trapped `accept` no longer returns `-ENOSYS` if D2 A or D2 C is locked.
+- A guest can bind a pathname socket under `/tmp`, connect to it, and read a guest `getsockname`.
+- `accept` is rewritten to `accept4` and no longer returns `-ENOSYS` (D2 A).
 - A child can pass a directory fd with `SCM_RIGHTS`; the parent `openat`s a file relative to that received fd.
 - An abstract socket still connects.
 
@@ -214,22 +217,22 @@ The Android check of `backend-ptrace` needs the NDK C compiler because the crate
 
 ## Device test
 
-File: `crates/cli/tests/device_unix_sockets.rs`. One test named `device_unix_sockets`, marked `#[test]` and `#[ignore = "needs an aarch64 Termux device"]`. The locked D7 choice sets how far the guest goes.
+File: `crates/cli/tests/device_unix_sockets.rs`. One test named `device_unix_sockets`, marked `#[test]` and `#[ignore = "needs an aarch64 Termux device"]`. D7 A sets the guest depth.
 
 ```bash
 cargo test -p graft --test device_unix_sockets -- --ignored --nocapture
 ```
 
-Steps inside the test (D7 A recommended):
+Steps inside the test (D7 A):
 
 1. Fail immediately unless `cfg!(target_arch = "aarch64")`.
 2. Create a temporary rootfs with `/etc/hostname`, `/tmp`, and the checked-in freestanding static guest. Bind host `/proc` at guest `/proc`. Set `fake_root: true`. Do not use `proot` or `--backend native`.
 3. Call `PtraceBackend::exec`. The guest binds `/tmp/graft.sock`, listens, and a forked child connects. The socket node exists under the rootfs `/tmp`, not as a host path outside the guest tree.
 4. `getsockname` of the listening fd returns a guest path. The guest must not observe the host rootfs prefix.
-5. The parent `accept`s or `accept4`s according to the locked D2 choice and exchanges one payload byte.
+5. The parent calls `accept`. The tracer rewrites that call to `accept4` (D2 A). The peers exchange one payload byte.
 6. The child opens `/etc` and sends that directory fd with `SCM_RIGHTS`. The parent receives the fd, `openat`s `hostname` relative to it, and reads the file. The parent never called `open` on that directory.
 7. The guest connects an abstract `AF_UNIX` socket and exchanges one payload byte.
-8. `openat2` of `/etc/hostname` follows the locked D3 choice. Until that choice is locked, the guest observes `-ENOSYS`.
+8. `openat2` of `/etc/hostname` still returns `-ENOSYS` (D3 A).
 9. A second `exec` runs the existing path-slice containment check: opening `/system/bin/sh` must observe `ENOENT` when that path is absent from the rootfs. Binding `/system/bin/graft.sock` must also fail when that guest path does not exist in the rootfs.
 10. Print `device.page_size`. Assert the results. Print enough to save.
 
@@ -237,19 +240,19 @@ The test needs neither network access nor a pulled image. Keep `device_path_slic
 
 ## Acceptance criteria
 
-Host tests must cover at least the following. Items that name a D-number follow the user’s locked choice.
+Host tests must cover at least the following.
 
 1. **Pathname translate:** `bind`, `connect`, `sendto`, and `sendmsg` rewrite a pathname `AF_UNIX` address to the host path. The socket node is created under the rootfs or a bind.
-2. **Pathname detranslate:** `getsockname`, `getpeername`, `accept4`, `recvfrom`, and `recvmsg` rewrite a returned pathname address to the guest path. `accept` does the same after the locked D2 repair.
+2. **Pathname detranslate:** `getsockname`, `getpeername`, `accept4`, `recvfrom`, and `recvmsg` rewrite a returned pathname address to the guest path. After the D2 A rewrite, `accept` does the same.
 3. **Abstract and unnamed:** a leading-NUL address and an `addrlen` 2 address are not rewritten.
 4. **Other families:** an `AF_INET` or `AF_INET6` address is not rewritten.
 5. **Relative pathname:** a relative `sun_path` resolves against the stopped process guest cwd.
 6. **`SCM_RIGHTS`:** after `recvmsg`, `/proc/<tid>/fd/<n>` of the received directory fd reverse-maps, and a relative `openat` on that fd succeeds.
-7. **`accept`:** trapped `accept` follows D2. Returning `-ENOSYS` is no longer the rule if D2 A or D2 C is locked. The existing host test that expects `-ENOSYS` is updated to match.
-8. **`openat2`:** follows D3. Incomplete emulation returns `-ENOSYS`.
-9. **`sun_path` length:** a translated host path that does not fit follows D4.
-10. **Reverse-map miss:** a returned pathname that does not reverse-map follows D5.
-11. **Call set extras:** `sendmmsg` and `recvmmsg` follow D1.
+7. **`accept`:** at entry, rewrite `accept` to `accept4` with flags 0 (D2 A). Returning `-ENOSYS` is no longer the rule. The existing host tests that expect `-ENOSYS` are updated to match.
+8. **`openat2`:** still cancelled with `-ENOSYS` (D3 A).
+9. **`sun_path` length:** a translated host path that does not fit uses a short alias, and detranslation returns the guest path (D4 A).
+10. **Reverse-map miss:** a returned pathname that does not reverse-map becomes an unnamed `AF_UNIX` address (D5 A).
+11. **Call set extras:** `sendmmsg` and `recvmmsg` stay on the kernel path unless a named guest test fails (D1 A). `SO_PEERCRED` and `SCM_CREDENTIALS` stay kernel values (D6 A).
 12. **Containment:** a missing guest `/system/bin/sh` does not open. A bind of a missing guest socket path does not create a host node outside the guest tree.
 13. **Prior slices:** dirfd rewrite, `getcwd`, hard links, fake root, threads, `/proc/self/exe`, loader rewrite, and trapped-call repair still hold.
 14. **CLI:** `--backend native` is still rejected; `graft run` still uses `proot`.
@@ -268,12 +271,12 @@ Alpine `sh` and Debian `python3` are later gates. They need this slice. D7 A sto
 
 | Task | Issue | This feature |
 |------|-------|----------------|
-| `oci` | #106 | **No-op** unless a locked choice names a new `oci-core` helper. Path policy and reverse-map already exist. |
+| `oci` | #106 | **No-op.** Path policy and reverse-map already exist. |
 | `runtime` | #107 | **No-op.** `RuntimeSpec` needs no new field. |
-| `backend` | #108 | **Implement** pathname `AF_UNIX` rewrite, `accept` repair, `SCM_RIGHTS` dirfd follow-up, and the locked `openat2` choice in `backend-ptrace`. |
+| `backend` | #108 | **Implement** pathname `AF_UNIX` rewrite, the `accept` to `accept4` rewrite, `SCM_RIGHTS` dirfd follow-up, the D4 A alias table, and the D3 A `openat2` cancel in `backend-ptrace`. |
 | `cli` | #109 | **Add** `device_unix_sockets`. Leave `--backend native` rejected. |
 | `verify` | #110 | **Run** workspace format, build, and test, the aarch64 type-checks, and the acceptance list. Record the phone run as manual. |
-| `docs` | #111 | **Update** README and `docs/learn/ptrace-unix-sockets.md`, refresh stale status lines in existing lessons, and write `docs/decisions/016-ptrace-unix-sockets.md` from the locked choices. Do not describe Graft as a sandbox. |
+| `docs` | #111 | **Update** README and `docs/learn/ptrace-unix-sockets.md`, refresh stale status lines in existing lessons, and keep `docs/decisions/016-ptrace-unix-sockets.md` aligned with the implementation. Do not describe Graft as a sandbox. |
 
 ## Teaching (spec-level)
 
@@ -303,7 +306,7 @@ Include host examples that run with `sh`, `python3`, or `rustc`, and one phone e
 
 The `docs` task also:
 
-- Writes `docs/decisions/016-ptrace-unix-sockets.md` from the locked choices.
+- Keeps `docs/decisions/016-ptrace-unix-sockets.md` aligned with the implementation.
 - Adds the lesson to `docs/learn/README.md` and updates its `backend-ptrace` status row.
 - Updates stale status lines in `docs/learn/unix-sockets-and-scm-rights.md`, `docs/learn/fd-and-cwd-tracking.md`, `docs/learn/ptrace-vfs.md`, `docs/learn/ptrace-sigsys.md`, `docs/learn/graft-cli-and-runtime-backend.md`, and `docs/learn/README.md`. The concept lesson still says `backend-ptrace` syscall code is a stub; that line is stale.
 
@@ -328,7 +331,7 @@ Current state (do not pretend stubs work):
 
 - The x86_64 development machine type-checks aarch64 tracer code and runs the scripted tests. Real socket `exec` needs an aarch64 host or the phone.
 - The probe did not measure pathname sockets, `accept4`, `sun_path` overflow, or `SCM_RIGHTS`. The device test is the first record of those on the phone.
-- A Termux rootfs path plus a guest `/tmp` name often exceeds 108 bytes. Without the locked D4 alias, `bind` fails with `ENAMETOOLONG` or the kernel truncates.
+- A Termux rootfs path plus a guest `/tmp` name often exceeds 108 bytes. D4 A uses a short alias so ordinary `/tmp` sockets can bind on a phone.
 - An untranslated `bind` creates a socket node on the host filesystem. That is a containment leak for this compatibility shim.
 - `sendmsg` and `recvmsg` carry both a destination address and ancillary data. Rewriting the address must leave `SCM_RIGHTS` fds intact.
 - `msg_namelen` is in-out. Detranslation must write the guest length back.
@@ -391,7 +394,7 @@ A relative pathname resolves against the stopped process guest cwd with the same
 
 ### Translate in
 
-On entry of `bind`, `connect`, `sendto`, and `sendmsg`, if the address is a pathname `AF_UNIX` address, rewrite it. `sendto` and `sendmsg` with a null address pointer pass through. `sendmsg` also follows D1 when the locked choice includes `sendmmsg`.
+On entry of `bind`, `connect`, `sendto`, and `sendmsg`, if the address is a pathname `AF_UNIX` address, rewrite it. `sendto` and `sendmsg` with a null address pointer pass through. `sendmmsg` and `recvmmsg` stay on the kernel path (D1 A). If the translated host path does not fit `sun_path`, use a short alias (D4 A).
 
 `listen`, `shutdown`, `setsockopt`, `socket`, and `socketpair` pass through.
 
@@ -399,13 +402,13 @@ A `bind` of a guest path that does not exist as a parent directory returns the r
 
 ### Detranslate out
 
-On successful exit of `getsockname`, `getpeername`, `accept`, `accept4`, `recvfrom`, and `recvmsg`, if the kernel wrote a pathname `AF_UNIX` address, reverse-map the host path and write the guest path back. Update the guest `addrlen`. A reverse-map miss follows D5. An abstract or unnamed result stays unchanged.
+On successful exit of `getsockname`, `getpeername`, `accept`, `accept4`, `recvfrom`, and `recvmsg`, if the kernel wrote a pathname `AF_UNIX` address, reverse-map the host path, including a D4 A alias, and write the guest path back. Update the guest `addrlen`. A reverse-map miss becomes an unnamed `AF_UNIX` address (D5 A). An abstract or unnamed result stays unchanged.
 
 `recvmsg` with `MSG_CMSG_CLOEXEC` keeps that flag. The kernel already applies it to received fds.
 
 ### accept
 
-The recorded phone traps `accept`. ADR 011 currently returns `-ENOSYS`. This slice replaces that repair with the locked D2 choice. An allowed `accept` on a later device still detranslates the peer address. `accept4` keeps the kernel result after detranslation. `accept4` flags pass through.
+The recorded phone traps `accept`. ADR 011 currently returns `-ENOSYS`. D2 A rewrites `accept` to `accept4` at the entry stop. An allowed `accept` on a later device still takes that rewrite and detranslates the peer address. `accept4` keeps the kernel result after detranslation. `accept4` flags pass through.
 
 Changing `accept` into `accept4` writes `NT_ARM_SYSTEM_CALL` with 242 and sets the flags argument to 0 unless the guest already called `accept4`. Do not poke `x8` alone.
 
@@ -417,7 +420,7 @@ Changing `accept` into `accept4` writes `NT_ARM_SYSTEM_CALL` with 242 and sets t
 
 ### openat2
 
-`openat2` follows the locked D3 choice. `open_how` is read from guest memory. A fault is `EFAULT`. `RESOLVE_IN_ROOT` and `RESOLVE_BENEATH` must not be flattened into a plain `openat` if that changes lookup rules. Incomplete emulation returns `-ENOSYS`.
+`openat2` stays cancelled with `-ENOSYS` (D3 A). This slice does not emulate `RESOLVE_IN_ROOT` or `RESOLVE_BENEATH`.
 
 ### Exit status of `exec`
 
@@ -431,40 +434,19 @@ Unchanged from threads: return when the original guest process exits or is kille
 
 `graft run` is unchanged, so CLI exit 125 rules do not apply to this slice yet.
 
-## Open decisions
+## Locked decisions
 
-The user needs to choose these. Recommended options are marked. This spec does not lock them.
+The user accepted these on 2026-12-31. Implement them as written. See [docs/decisions/016-ptrace-unix-sockets.md](../decisions/016-ptrace-unix-sockets.md).
 
-- **D1. Which socket calls this slice rewrites, besides the Decision 6 names.**
-  - **A (recommended).** Rewrite the Decision 6 names, and also `accept4`. Leave `sendmmsg` and `recvmmsg` on the kernel path unless a named guest test fails. Plan Decision 6 does not list those two. A later leak can add them.
-  - **B.** Rewrite only `bind`, `connect`, `getsockname`, and `accept` / `accept4`. Leave `sendto`, `sendmsg`, `getpeername`, `recvfrom`, and `recvmsg` addresses untranslated.
-  - **C.** Also translate and detranslate `sendmmsg` and `recvmmsg`, matching a fuller proot set.
-- **D2. How trapped `accept` is repaired.**
-  - **A (recommended).** At the `accept` entry stop, rewrite the call to `accept4` with flags 0 by writing `NT_ARM_SYSTEM_CALL`, then detranslate the peer address on exit. ADR 011 left this here. glibc calls `accept`. Returning `-ENOSYS` would break a glibc server of any socket family.
-  - **B.** Keep ADR 011: trapped `accept` returns `-ENOSYS`. Only `accept4` detranslates. A static guest that calls `accept4` works; glibc `accept` fails.
-  - **C.** Let `accept` trap, then on `SIGSYS` inject `accept4` and write the result. Same guest-visible result as A, with a later repair path.
-- **D3. Whether this slice emulates `openat2`.**
-  - **A (recommended).** Keep cancelling `openat2` with `-ENOSYS`. The backlog says emulate only if a guest needs it. No named guest in this slice needs `RESOLVE_IN_ROOT`. Incomplete emulation already returns `ENOSYS` so libc uses `openat`.
-  - **B.** If `resolve` is 0, translate the path and re-issue as `openat` with the `openat` flags. If any `resolve` bit is set, return `-ENOSYS`.
-  - **C.** Emulate `RESOLVE_IN_ROOT` and `RESOLVE_BENEATH` in the resolver, and return `-ENOSYS` for any other `resolve` bit.
-- **D4. What happens when the translated host path does not fit `sun_path` (108 bytes).**
-  - **A (recommended).** Bind or connect through a short alias path that fits `sun_path`, remember the guest path, and detranslate the alias back to that guest path. Termux store paths plus a guest socket name often exceed 108 bytes. Returning `ENAMETOOLONG` would make ordinary `/tmp` sockets fail on a phone.
-  - **B.** Return `-ENAMETOOLONG` when the host path does not fit. No alias table.
-  - **C.** Truncate the host path to 107 bytes. Two long paths could then collide, and detranslation would be ambiguous.
-- **D5. What a returned pathname does when reverse-map misses.**
-  - **A (recommended).** Replace the address with an unnamed `AF_UNIX` address (`addrlen` 2) so the guest does not observe a host path. ADR 013 D5 A already refuses to show a host path on a dirfd miss.
-  - **B.** Leave the host path in the guest buffer.
-  - **C.** Fail the syscall with `-ENOENT` after the kernel succeeded.
-- **D6. `SO_PEERCRED` and `SCM_CREDENTIALS` while `fake_root` is set.**
-  - **A (recommended).** Leave the kernel credentials. Plan Decision 6 does not name these calls. Patch them only if a named guest test fails. Fake root stays presentation of getters, setters, and `stat`.
-  - **B.** Rewrite peer uid and gid to the virtual ids when `fake_root` is true.
-  - **C.** Rewrite peer uid and gid to 0 whenever `fake_root` is true, ignoring a later virtual drop.
-- **D7. How far the device test goes.**
-  - **A (recommended).** Freestanding static guest: pathname `bind` plus `connect` under guest `/tmp`, guest `getsockname`, `accept` or `accept4` payload, `SCM_RIGHTS` then relative `openat`, one abstract-socket exchange, `openat2` according to D3, and containment of a missing `/system/bin/sh` plus a bind of a missing guest socket path.
-  - **B.** Pathname `bind` and `connect` only. No `SCM_RIGHTS` and no `accept` check on the phone.
-  - **C.** Also run a pulled Alpine or Python guest that opens a Unix socket.
+- **D1. Which socket calls this slice rewrites, besides the Decision 6 names (option A).** Rewrite the Decision 6 names, and also `accept4`. Leave `sendmmsg` and `recvmmsg` on the kernel path unless a named guest test fails.
+- **D2. How trapped `accept` is repaired (option A).** At the `accept` entry stop, rewrite the call to `accept4` with flags 0 by writing `NT_ARM_SYSTEM_CALL`, then detranslate the peer address on exit.
+- **D3. Whether this slice emulates `openat2` (option A).** Keep cancelling `openat2` with `-ENOSYS`.
+- **D4. What happens when the translated host path does not fit `sun_path` (option A).** Bind or connect through a short alias path that fits `sun_path`, remember the guest path, and detranslate the alias back to that guest path.
+- **D5. What a returned pathname does when reverse-map misses (option A).** Replace the address with an unnamed `AF_UNIX` address (`addrlen` 2).
+- **D6. `SO_PEERCRED` and `SCM_CREDENTIALS` while `fake_root` is set (option A).** Leave the kernel credentials. Patch them only if a named guest test fails.
+- **D7. How far the device test goes (option A).** Freestanding static guest: pathname `bind` plus `connect` under guest `/tmp`, guest `getsockname`, rewritten `accept`, `SCM_RIGHTS` then relative `openat`, one abstract-socket exchange, `openat2` `-ENOSYS`, and containment of a missing `/system/bin/sh` plus a bind of a missing guest socket path.
 
-No open decision is locked. Implementation starts after the user accepts a choice for each item.
+No open decisions remain.
 
 ---
 
@@ -494,7 +476,7 @@ No open decision is locked. Implementation starts after the user accepts a choic
 ## Handoff summary
 
 - Translate pathname `AF_UNIX` addresses into the guest tree, detranslate returned names, pass abstract sockets through, and keep `SCM_RIGHTS` on procfs dirfd lookup.
-- Trapped `accept` is no longer left as `-ENOSYS` unless the user picks D2 B. `openat2` stays `-ENOSYS` if the user picks D3 A.
-- `oci-core` and `runtime-api` stay unchanged unless a locked choice names a helper. `--backend native` stays rejected.
-- D1–D7 are open, each with a recommended option. Implementation waits for the user to lock them.
+- Rewrite `accept` to `accept4` at entry. Keep `openat2` cancelled with `-ENOSYS`. Use a short alias when the host path exceeds `sun_path`.
+- `oci-core` and `runtime-api` stay unchanged. `--backend native` stays rejected.
+- D1–D7 are locked as option A. No open decisions remain.
 - The docs task writes `docs/learn/ptrace-unix-sockets.md`. Phone proof is ignored `device_unix_sockets`. `ptrace-private-net` and `ptrace-sysv-shm` stay out of this spec.
