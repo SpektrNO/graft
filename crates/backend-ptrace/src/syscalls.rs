@@ -47,7 +47,6 @@ pub(crate) const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 pub(crate) const AT_EMPTY_PATH: u64 = 0x1000;
 pub(crate) const O_NOFOLLOW: u64 = 0o400000;
 pub(crate) const O_CLOEXEC: u64 = 0o2000000;
-pub(crate) const O_DIRECTORY: u64 = 0o40000;
 
 #[cfg_attr(
     not(all(
@@ -66,7 +65,6 @@ pub(crate) const EBADF: i64 = 9;
     allow(dead_code)
 )]
 pub(crate) const EFAULT: i64 = 14;
-pub(crate) const EEXIST: i64 = 17;
 pub(crate) const ENOTDIR: i64 = 20;
 pub(crate) const EINVAL: i64 = 22;
 pub(crate) const ERANGE: i64 = 34;
@@ -76,6 +74,7 @@ pub(crate) const EPERM: i64 = 1;
 pub(crate) const EACCES: i64 = 13;
 
 /// What the tracer should do at a syscall entry.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum EntryAction {
     Pass,
@@ -91,6 +90,7 @@ pub(crate) struct PathArg {
     pub follow: Follow,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn classify_entry(
     nr: u64,
     dirfd: i64,
@@ -227,13 +227,7 @@ pub(crate) fn flags_reg(nr: u64) -> Option<usize> {
     }
 }
 
-#[cfg_attr(
-    not(all(
-        target_arch = "aarch64",
-        any(target_os = "linux", target_os = "android")
-    )),
-    allow(dead_code)
-)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_guest(
     paths: &RuntimePath,
     path: &[u8],

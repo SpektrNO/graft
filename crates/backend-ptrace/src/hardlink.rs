@@ -236,6 +236,17 @@ mod tests {
     }
 
     #[test]
+    fn follow_last_hides_the_emulated_guest_name() {
+        let root = fixture();
+        emulate_link(&root.join("a"), &root.join("b")).unwrap();
+        let followed = fs::canonicalize(root.join("a")).unwrap();
+        assert!(backing_of(&root.join("a")).is_some());
+        assert!(backing_of(&followed).is_none());
+        assert_eq!(fs::metadata(&followed).unwrap().nlink(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn two_names_share_content_and_stat_fields() {
         let root = fixture();
         emulate_link(&root.join("a"), &root.join("b")).unwrap();
