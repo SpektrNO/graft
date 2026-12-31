@@ -34,4 +34,5 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-
 - `oci-core` stays free of ptrace. `runtime-api` stays unchanged.
 - `--backend native` remains unavailable from the CLI.
 - The phone run of `device_threads` is manual.
+- Host tests cover the pending-stop map, slot assignment, clone flag decode, and restart codes. Real multi-TID `exec` runs on aarch64.
 - Graft remains a compatibility shim.

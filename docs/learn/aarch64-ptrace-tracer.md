@@ -21,7 +21,7 @@ Plan Section 5.1 is the spec. The first Phase 2 slice, `ptrace-device-probe`, ch
 | --- | --- |
 | Crate | `backend-ptrace`, modules `tracer` and `sys` |
 | Plan | Section 5.1 Tracer core; Phase 2 milestone 1 |
-| Status | The probe’s `sys` wrappers exist. `tracer` and `PtraceBackend::exec` run path rewrite, dirfd resolution, guest `getcwd`, hard-link emulation, virtual uid 0, sidecar `stat` patching, seccomp `SIGSYS` repair, shebang, guest-loader exec, and `/proc/self/exe`. |
+| Status | The probe’s `sys` wrappers exist. `tracer` and `PtraceBackend::exec` run path rewrite, dirfd resolution, guest `getcwd`, hard-link emulation, virtual uid 0, sidecar `stat` patching, seccomp `SIGSYS` repair, shebang, guest-loader exec, `/proc/self/exe`, threads, fork, non-leader `execve`, and ordinary signals. |
 | Device | Syscall rewriting for Graft is **aarch64 Android**. A host exercise can trace a child on a normal Linux machine to learn the stop/continue loop. |
 
 ## Concepts
