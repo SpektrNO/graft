@@ -11,7 +11,7 @@ The parent issue currently points Spec at `README.md`. The `ptrace-fake-root` ro
 
 The skill’s canonical branch is `feature/ptrace-fake-root`. This spec PR uses `cursor/ptrace-fake-root-spec`.
 
-Decisions that need the user are listed under **Open decisions**. Recommended options are named. None of those choices is locked in this spec. Implementation waits until the user accepts them.
+The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, D8 A, D9 A, D10 A, D11 A, D12 A, and D13 A on 2026-12-31. Those choices are locked below. No open decisions remain. The decision record is [docs/decisions/014-ptrace-fake-root.md](../decisions/014-ptrace-fake-root.md).
 
 ## GitHub tracking
 
@@ -109,7 +109,7 @@ These are given and are not open:
 19. `ptrace-private-net` and `ptrace-sysv-shm` start after Phase 2 exit and `cli-backend-select`. They are out of this spec.
 20. Seccomp acceleration stays off until native exit tests pass.
 21. One TID. An unexpected extra process or thread still ends `exec` with an error until `ptrace-threads`.
-22. Repair Decision 6 stubs only on `SIGSYS`. An allowed call keeps the kernel result, except where this feature’s locked D2 choice intercepts an allowed credential setter.
+22. Repair Decision 6 stubs only on `SIGSYS`. An allowed call keeps the kernel result, except D2 A intercepts an allowed credential setter when `fake_root` is set.
 23. Hard-link emulation, dirfd resolution, and guest `getcwd` stay as ADR 013 implemented them. Fake-root `stat` patching runs after the hard-link `stat` patch.
 
 ## Established behavior
@@ -156,7 +156,7 @@ Exact internal names may vary. The public entry points below must exist.
 
 ### `runtime-api`
 
-`RuntimeSpec.fake_root` and `RuntimeSpec.meta_db` already exist. D5 A leaves `BindMount` unchanged. If the user accepts D5 B, add `BindMount.fake_root: bool` and update `to_runtime_spec` plus `ProotBackend` only as needed to keep the field unused by `proot`.
+No change. `RuntimeSpec.fake_root` and `RuntimeSpec.meta_db` already exist. D5 A leaves `BindMount` unchanged. Task #91 is a no-op.
 
 ### `backend-ptrace`
 
@@ -178,7 +178,7 @@ No parser change. Add `crates/cli/tests/device_fake_root.rs`. `--backend native`
 
 | Crate | This feature |
 |-------|----------------|
-| `backend-proot` | No change unless D5 B adds a bind field that must still compile. |
+| `backend-proot` | No change. |
 
 ## Host tests
 
@@ -198,11 +198,11 @@ On every host, in `backend-ptrace`, with a scripted tracee:
 - With `fake_root` true, `getuid` returns 0 and does not run the real call.
 - With `fake_root` false, `getuid` passes through.
 - A trapped `setuid` updates virtual creds and returns 0 when `fake_root` is true. It stays `-EPERM` when `fake_root` is false.
-- An allowed `setresuid` follows D2.
-- `newfstatat` of a sidecar path patches uid and gid. A missing record defaults to `0:0`.
-- A bind path keeps the kernel owner under D5 A.
+- An allowed `setresuid` is cancelled, virtual creds update, and real credentials stay the app user (D2 A).
+- `newfstatat` of a sidecar path patches uid, gid, and mode (D3 A). A missing record defaults to `0:0` (D4 A).
+- A bind path keeps the kernel owner (D5 A).
 - Failed `fchownat` with `EPERM` updates the sidecar and returns 0 to the guest.
-- Failed `mknodat` follows D6.
+- Failed `mknodat` writes a sidecar record and creates a placeholder file (D6 A).
 - `statfs` of an absolute guest path is no longer a pass-through of the host path.
 - `openat2` is still cancelled with `-ENOSYS`.
 - `execveat` is still cancelled with `-ENOSYS`.
@@ -233,7 +233,7 @@ File: `crates/cli/tests/device_fake_root.rs`. One test named `device_fake_root`,
 cargo test -p graft --test device_fake_root -- --ignored --nocapture
 ```
 
-Steps inside the test follow D12. The recommended D12 A steps are:
+Steps inside the test (D12 A):
 
 1. Fail immediately unless `cfg!(target_arch = "aarch64")`.
 2. Create a temporary rootfs with `/etc/hostname` and the checked-in freestanding static guest. Write a v1 sidecar that records `etc/hostname` as uid 0, gid 0, mode `0o644`. Bind host `/proc` at guest `/proc`. Set `fake_root: true` and `meta_db` to that sidecar. Do not use `proot` or `--backend native`.
@@ -245,20 +245,20 @@ The test needs neither network access nor a pulled image. Keep `device_path_slic
 
 ## Acceptance criteria
 
-Host tests must cover at least the following, after the open decisions are locked.
+Host tests must cover at least the following.
 
 1. **Virtual ids:** with `fake_root` true, getters return the virtual ids, initially 0. With `fake_root` false, getters return the kernel ids.
-2. **Setters:** a trapped setter with `fake_root` true updates virtual creds and returns 0. Real process credentials stay the app user. Allowed setters follow D2.
-3. **Capabilities:** `capget` and `capset` follow D13.
-4. **Stat patch:** `newfstatat`, `fstat`, and `statx` show sidecar uid/gid, the D3 fields, the D4 default, and the D5 bind rule. Hard-link type and link count still hold.
+2. **Setters:** a trapped setter with `fake_root` true updates virtual creds and returns 0. Real process credentials stay the app user. Allowed setters are cancelled and take the same virtual update (D2 A). Kernel-like permission checks apply against virtual creds (D8 A).
+3. **Capabilities:** while virtual euid is 0, `capget` reports a full set. After a virtual drop from 0, it reports an empty set. `capset` returns 0 and does not change real capabilities (D13 A).
+4. **Stat patch:** `newfstatat`, `fstat`, and `statx` show sidecar uid/gid/mode (D3 A), default `0:0` when no record exists (D4 A), and leave bind stats unpatched (D5 A). Hard-link type and link count still hold.
 5. **chown:** paths are translated. A refused rootfs `chown` updates the sidecar and returns 0. A later `stat` shows the new owner.
-6. **mknod:** paths are translated. A refused rootfs `mknod` follows D6. A later `stat` shows the recorded type.
-7. **statfs:** `statfs` and `fstatfs` follow D7. An untranslated guest path cannot name a host filesystem.
-8. **Sidecar keys:** create, unlink, rename, chmod, chown, and mknod follow D11.
+6. **mknod:** paths are translated. A refused rootfs `mknod` writes a sidecar record and a placeholder file (D6 A). A later `stat` shows the recorded type.
+7. **statfs:** `statfs` is translated and `fstatfs` uses the fd. Kernel filesystem stats stay (D7 A). An untranslated guest path cannot name a host filesystem.
+8. **Sidecar keys:** create, unlink, rename, chmod, chown, and mknod update the sidecar (D11 A).
 9. **Containment:** a missing guest `/system/bin/sh` does not open, stat, chown, or statfs the host binary or filesystem.
 10. **Prior slices:** dirfd rewrite, `getcwd`, hard links, `openat2` cancel, `/proc/self/exe`, loader rewrite, and trapped-call repair still hold.
 11. **CLI:** `--backend native` is still rejected; `graft run` still uses `proot`.
-12. **Boundaries:** `oci-core` stays free of ptrace. `unsafe` in `backend-ptrace` appears only in `src/sys/`. `runtime-api` changes only if D5 B is accepted.
+12. **Boundaries:** `oci-core` stays free of ptrace. `unsafe` in `backend-ptrace` appears only in `src/sys/`. `runtime-api` is unchanged.
 13. **Workspace:** `cargo fmt --all -- --check`, `cargo build --workspace`, and `cargo test --workspace` succeed, and the two aarch64 `cargo check` commands succeed. Device tests are reported as ignored.
 
 Manual device acceptance: on a phone, `cargo test -p graft --test device_fake_root -- --ignored --nocapture` reports `1 passed`, and its output is saved.
@@ -274,11 +274,11 @@ Alpine `sh` and Debian `python3` are later gates. They need this slice. They may
 | Task | Issue | This feature |
 |------|-------|----------------|
 | `oci` | #90 | **Implement** sidecar index, lookup, and atomic runtime updates in `oci-core`, with host tests. |
-| `runtime` | #91 | **No-op** under D5 A. If D5 B is accepted, add the bind marker. |
+| `runtime` | #91 | **No-op.** `RuntimeSpec` already has `fake_root` and `meta_db`. D5 A leaves `BindMount` unchanged. |
 | `backend` | #92 | **Implement** virtual creds, sidecar `stat` patch, leftover path translation, `chown` / `mknod` emulation, and `statfs` in `backend-ptrace`. |
 | `cli` | #93 | **Add** `device_fake_root`. Leave `--backend native` rejected. |
 | `verify` | #94 | **Run** workspace format, build, and test, the aarch64 type-checks, and the acceptance list. Record the phone run as manual. |
-| `docs` | #95 | **Update** README and `docs/learn/ptrace-fake-root.md`, refresh stale status lines in existing lessons, and write `docs/decisions/014-ptrace-fake-root.md` from the locked choices. Do not describe Graft as a sandbox. |
+| `docs` | #95 | **Update** README and `docs/learn/ptrace-fake-root.md`, refresh stale status lines in existing lessons, and keep `docs/decisions/014-ptrace-fake-root.md` aligned with the implementation. Do not describe Graft as a sandbox. |
 
 ## Teaching (spec-level)
 
@@ -307,7 +307,7 @@ Include host examples that run with `sh`, `python3`, or `rustc`, and one phone e
 
 The `docs` task also:
 
-- Writes `docs/decisions/014-ptrace-fake-root.md` from the locked choices.
+- Keeps `docs/decisions/014-ptrace-fake-root.md` aligned with the implementation.
 - Adds the lesson to `docs/learn/README.md` and updates its `backend-ptrace` and `oci-core` status rows.
 - Updates stale status lines in `docs/learn/fake-root-and-sidecar-metadata.md`, `docs/learn/ptrace-vfs.md`, `docs/learn/ptrace-sigsys.md`, `docs/learn/graft-cli-and-runtime-backend.md`, and `docs/learn/README.md`.
 
@@ -332,8 +332,8 @@ Current state (do not pretend stubs work):
 
 - The x86_64 development machine type-checks aarch64 tracer code and runs the scripted tests. Real fake-root exec needs an aarch64 host or the phone.
 - The probe did not measure `chown`, `mknod`, `getuid`, or child `stat` during `exec`. The device test is the first record of those on the phone.
-- An allowed `setresuid` that is left to the kernel can change the real credentials of the tracee. D2 is the lock that prevents that if the user accepts A.
-- Extract left kind-2 device paths absent from disk. `stat` of those paths needs D6’s placeholder or a synthesized missing-node result.
+- An allowed `setresuid` that is left to the kernel can change the real credentials of the tracee. D2 A cancels that call and updates virtual creds only.
+- Extract left kind-2 device paths absent from disk. D6 A creates a placeholder so `stat` can succeed.
 - `fstat` of an emulated hard link may name the `.graft-hl.` backing file. Sidecar lookup must use a guest name, or the patch misses.
 - A sidecar rewrite that is not atomic can leave `meta_db` unreadable for the next start.
 - Alpine `sh` may still fail after this slice if it needs threads or Unix sockets.
@@ -354,7 +354,6 @@ Current state (do not pretend stubs work):
 - Changing sidecar v1 bytes
 - Restitching extract-time hard-link copies into shared inodes
 - Marking `ptrace-fake-root` implemented or ✅ in the backlog during spec
-- Locking the open decisions below
 
 ## Behavior spec
 
@@ -374,11 +373,11 @@ Current state (do not pretend stubs work):
 
 ### Spec checks before tracing
 
-Unchanged from VFS, plus D10: an unreadable `meta_db` path fails `exec` when that choice requires a sidecar. Missing rootfs, empty argv, non-absolute cwd, a missing bind host, or an unclassifiable entrypoint still make `exec` return an error and start no guest.
+Unchanged from VFS, plus D10 A: a present but unreadable `meta_db` fails `exec`. `meta_db: None` with `fake_root` true still starts the guest. Missing rootfs, empty argv, non-absolute cwd, a missing bind host, or an unclassifiable entrypoint still make `exec` return an error and start no guest.
 
 ### Process start and prior slices
 
-Fork, handshake, scratch inject, path rewrite, tracked cwd, hard links, `SIGSYS` repair, shebang, `PT_INTERP` rewrite, and `/proc/self/exe` stay. Load the sidecar index when D10 says to load it. Initialize virtual creds to 0 when `fake_root` is true.
+Fork, handshake, scratch inject, path rewrite, tracked cwd, hard links, `SIGSYS` repair, shebang, `PT_INTERP` rewrite, and `/proc/self/exe` stay. When `meta_db` is `Some`, load the sidecar index (D10 A). Initialize virtual creds to 0 when `fake_root` is true. When `meta_db` is `None` and `fake_root` is true, keep sidecar updates in memory only.
 
 ### Credential getters
 
@@ -396,14 +395,14 @@ When `fake_root` is false, keep ADR 011: a trap returns `-EPERM`, and an allowed
 
 When `fake_root` is true:
 
-- A trapped setter is completed in the `SIGSYS` handler: apply D8, update virtual creds, return 0 or the D8 errno.
-- An allowed setter follows D2. Recommended D2 A cancels it and uses the same virtual update, so real credentials stay the app user.
+- A trapped setter is completed in the `SIGSYS` handler: apply D8 A, update virtual creds, return 0 or the D8 A errno.
+- An allowed setter is cancelled, takes the same virtual update, and returns 0 or the D8 A errno (D2 A). Real credentials stay the app user.
 - `setfsuid` and `setfsgid` return the previous virtual fs id, matching Linux.
 - `-1` in a `setreuid` / `setresuid` argument leaves that id unchanged, matching Linux.
 
 ### Capabilities
 
-aarch64 numbers: `capget` 90, `capset` 91. Follow D13. Recommended D13 A: while virtual euid is 0, `capget` reports a full permitted, effective, and inheritable set for the header version the guest asked for. After a virtual drop from 0, report an empty set. `capset` returns 0 and does not change real capabilities.
+aarch64 numbers: `capget` 90, `capset` 91. D13 A: while virtual euid is 0, `capget` reports a full permitted, effective, and inheritable set for the header version the guest asked for. After a virtual drop from 0, report an empty set. `capset` returns 0 and does not change real capabilities.
 
 ### Stat patch
 
@@ -414,9 +413,9 @@ Lookup:
 1. Reverse-map the host path to a guest path. For `fstat`, reverse-map `/proc/<tid>/fd/<n>`.
 2. If that host path is a `.graft-hl.` backing file or an emulated guest name, look up a guest name that points at the shared content.
 3. Strip the leading slash to form the sidecar key.
-4. If the reverse map lands on a bind, follow D5. Recommended D5 A leaves kernel uid, gid, and mode.
-5. If a sidecar record exists, patch the D3 fields. Recommended D3 A patches uid, gid, and mode. A kind-2 record also patches file type and `st_rdev` from major and minor.
-6. If no record exists, follow D4. Recommended D4 A sets uid 0 and gid 0 and keeps kernel mode and type.
+4. If the reverse map lands on a bind, leave kernel uid, gid, and mode (D5 A).
+5. If a sidecar record exists, patch uid, gid, and mode (D3 A). A kind-2 record also patches file type and `st_rdev` from major and minor.
+6. If no record exists, set uid 0 and gid 0 and keep kernel mode and type (D4 A).
 
 `fstat` of a pipe, socket, or other fd with no path keeps the kernel result.
 
@@ -430,13 +429,13 @@ Translate `fchownat` with `NoFollowLast`, or follow when `AT_SYMLINK_NOFOLLOW` i
 
 When `fake_root` is true and the path is in the rootfs:
 
-- Success: update the sidecar uid/gid if D11 records runtime metadata, and return 0.
+- Success: update the sidecar uid/gid (D11 A) and return 0.
 - `EPERM` or `EACCES`: update the sidecar and return 0. Keep the existing mode, or the kernel mode if no record existed.
 - Other errors stay the kernel errors.
 
 A bind path keeps the kernel result after translation. Do not fake a successful `chown` of a host bind.
 
-When `fake_root` is false, follow D9. Recommended D9 A still translates the path and returns the kernel result.
+When `fake_root` is false, D9 A still translates the path and returns the kernel result. Identity and `stat` pass through. The sidecar is not written.
 
 `-1` for uid or gid means leave that id unchanged.
 
@@ -444,24 +443,24 @@ When `fake_root` is false, follow D9. Recommended D9 A still translates the path
 
 aarch64 number: `mknodat` 33. Translate the path with `NoFollowLast`. Try the real call.
 
-When `fake_root` is true and the path is in the rootfs, a `EPERM` or `EACCES` follows D6. Recommended D6 A writes a sidecar record and creates a placeholder regular file so the guest path exists. Character and block devices are kind 2. FIFOs are inode records; create the FIFO with `mkfifo` when the host allows it, matching extract. A later `stat` of a kind-2 placeholder reports the recorded type and `st_rdev`. `unlinkat` removes the placeholder and the sidecar record.
+When `fake_root` is true and the path is in the rootfs, a `EPERM` or `EACCES` follows D6 A: write a sidecar record and create a placeholder regular file so the guest path exists. Character and block devices are kind 2. FIFOs are inode records; create the FIFO with `mkfifo` when the host allows it, matching extract. A later `stat` of a kind-2 placeholder reports the recorded type and `st_rdev`. `unlinkat` removes the placeholder and the sidecar record.
 
-When the real `mknodat` succeeds, still record the sidecar node under D11 so a later `stat` can show the guest owner.
+When the real `mknodat` succeeds, still record the sidecar node (D11 A) so a later `stat` can show the guest owner.
 
 A bind path keeps the kernel result after translation.
 
 ### statfs
 
-aarch64 numbers: `statfs` 43, `fstatfs` 44. Follow D7. Recommended D7 A translates the `statfs` path, lets `fstatfs` use the fd, and keeps the kernel filesystem stats. Do not fake `f_type` unless a later named test fails.
+aarch64 numbers: `statfs` 43, `fstatfs` 44. D7 A translates the `statfs` path, lets `fstatfs` use the fd, and keeps the kernel filesystem stats. Do not fake `f_type` unless a later named test fails.
 
 ### Sidecar bookkeeping
 
-Follow D11. Recommended D11 A:
+D11 A:
 
 - Successful `mkdirat`, `openat` create, `symlinkat`, and successful `mknodat` append an inode or device record using the current virtual uid/gid and the resulting mode.
 - `unlinkat` removes the record for that guest path. Removing one hard-link name leaves the other names’ records.
 - `renameat` and `renameat2` move the record to the new guest path. `RENAME_EXCHANGE` swaps the two records.
-- `fchmodat` and a successful kernel `chmod` update the sidecar mode when D3 patches mode.
+- `fchmodat` and a successful kernel `chmod` update the sidecar mode (D3 A).
 - Writes are atomic: temp file, then rename, same as extract.
 
 Sidecar keys use the guest path after resolution, not the host path.
@@ -476,64 +475,25 @@ Sidecar keys use the guest path after resolution, not the host path.
 
 `graft run` is unchanged, so CLI exit 125 rules do not apply to this slice yet.
 
-## Open decisions
+## Locked decisions
 
-The user needs to choose these. Recommended options are marked. This spec does not lock them.
+The user accepted these on 2026-12-31. Implement them as written. See [docs/decisions/014-ptrace-fake-root.md](../decisions/014-ptrace-fake-root.md).
 
-- **D1. Which calls this slice handles.**
-  - **A (recommended).** Handle identity getters and setters, `capget` / `capset`, sidecar `stat` patch on `newfstatat` / `fstat` / `statx`, translate and emulate `fchownat` / `fchown` / `mknodat`, and translate `statfs` / `fstatfs`. Keep sidecar keys consistent under D11. Leave `inotify_add_watch` and `fchmod` unless a named test fails. Leave `faccessat2` and `fchmodat2` on the ADR 011 `SIGSYS` path.
-  - **B.** Also translate `inotify_add_watch` and handle `fchmod` now.
-  - **C.** Only the backlog title: getters, `stat` patch, `chown`, and `mknod`. Leave `statfs` untranslated.
-- **D2. Allowed credential setters, including `setresuid`.**
-  - **A (recommended).** Never let a setter change real credentials. Cancel an allowed setter, update virtual creds, and return 0. Use the same virtual update on the `SIGSYS` path.
-  - **B.** Let an allowed setter run on the kernel and also update virtual creds from the arguments.
-  - **C.** Let an allowed setter run. Getters still report virtual ids, which can then disagree with the kernel.
-- **D3. Which `stat` fields the sidecar patches.**
-  - **A (recommended).** Patch uid, gid, and mode. A kind-2 record also patches file type and `st_rdev`. Keep inode, size, and times from the kernel after the hard-link patch.
-  - **B.** Patch only uid and gid. Keep kernel mode.
-  - **C.** Patch uid, gid, mode, and also invent size or times.
-- **D4. `stat` of a rootfs path with no sidecar record.**
-  - **A (recommended).** Default uid 0 and gid 0. Keep kernel mode and type. This is plan Section 5.4.
-  - **B.** Leave kernel uid and gid when no record exists.
-  - **C.** Default `0:0` and also force mode `0644` or `0755` by type.
-- **D5. Host bind mounts.**
-  - **A (recommended).** Do not patch `stat` of a path that reverse-maps to a bind. Rootfs paths are patched. Leave `BindMount` unchanged. `chown` and `mknod` of a bind keep the kernel result after translation.
-  - **B.** Add `BindMount.fake_root` and patch only marked binds.
-  - **C.** Patch every successful `stat` when `fake_root` is set, including binds.
-- **D6. `mknod` when the real call fails.**
-  - **A (recommended).** Write the sidecar record and create a placeholder regular file so the guest path exists. `stat` reports the recorded type. `unlink` removes both.
-  - **B.** Record the sidecar only and return 0. The tracer synthesizes `stat` of that missing path even when the kernel returns `ENOENT`.
-  - **C.** Return the kernel error and do not emulate.
-- **D7. `statfs` and `fstatfs`.**
-  - **A (recommended).** Translate the `statfs` path. `fstatfs` uses the fd. Keep kernel filesystem stats. Do not fake `f_type`.
-  - **B.** Translate and rewrite `f_type` to a generic value.
-  - **C.** Leave both untranslated.
-- **D8. Permission checks on virtual setters.**
-  - **A (recommended).** Use kernel-like checks against virtual creds: a non-root virtual euid can set only ids it already holds. Virtual root can set any id.
-  - **B.** Any setter returns 0 and applies the requested ids.
-  - **C.** Getters always return 0. Setters return 0 and do not change virtual ids.
-- **D9. `fake_root` false.**
-  - **A (recommended).** Pass through identity and `stat`. Still translate leftover path syscalls so a guest cannot name a host path. Do not write the sidecar.
-  - **B.** Still turn a failed `chown` into 0 without persisting a record.
-  - **C.** Ignore `fake_root` and always emulate.
-- **D10. `meta_db` when `fake_root` is true.**
-  - **A (recommended).** A present but unreadable sidecar fails `exec`. `meta_db: None` still presents virtual uid 0 and default `stat` `0:0`, and keeps sidecar updates in memory only.
-  - **B.** Require a readable `meta_db` whenever `fake_root` is true.
-  - **C.** Ignore a bad sidecar and continue with default `0:0`.
-- **D11. Runtime sidecar updates for create, unlink, rename, and chmod.**
-  - **A (recommended).** Record new nodes with the current virtual uid/gid and mode. Move or drop records on rename and unlink. Update mode on chmod when D3 patches mode.
-  - **B.** Record only failed `chown` and `mknod`. New files use the D4 default.
-  - **C.** Record only image files. Runtime creates always show `0:0`.
-- **D12. How far the device test goes.**
-  - **A (recommended).** Freestanding static guest: `getuid` 0, sidecar `stat` owner, `chown` then `stat`, `mknod` of a character device then `stat`, and containment of `statfs` / `chown` of a missing `/system/bin/sh`.
-  - **B.** Also run Alpine `id` from a pulled image.
-  - **C.** Host tests only. No phone test.
-- **D13. Capabilities.**
-  - **A (recommended).** While virtual euid is 0, `capget` reports a full set. After a virtual drop from 0, report an empty set. `capset` returns 0 and does not change real capabilities.
-  - **B.** Always report a full set while `fake_root` is true, even after `setuid`.
-  - **C.** Leave `capget` and `capset` passing through.
+- **D1. Which calls this slice handles (option A).** Handle identity getters and setters, `capget` / `capset`, sidecar `stat` patch on `newfstatat` / `fstat` / `statx`, translate and emulate `fchownat` / `fchown` / `mknodat`, and translate `statfs` / `fstatfs`. Keep sidecar keys consistent under D11 A. Leave `inotify_add_watch` and `fchmod` unless a named test fails. Leave `faccessat2` and `fchmodat2` on the ADR 011 `SIGSYS` path.
+- **D2. Allowed credential setters, including `setresuid` (option A).** Never let a setter change real credentials. Cancel an allowed setter, update virtual creds, and return 0. Use the same virtual update on the `SIGSYS` path.
+- **D3. Which `stat` fields the sidecar patches (option A).** Patch uid, gid, and mode. A kind-2 record also patches file type and `st_rdev`. Keep inode, size, and times from the kernel after the hard-link patch.
+- **D4. `stat` of a rootfs path with no sidecar record (option A).** Default uid 0 and gid 0. Keep kernel mode and type.
+- **D5. Host bind mounts (option A).** Do not patch `stat` of a path that reverse-maps to a bind. Rootfs paths are patched. Leave `BindMount` unchanged. `chown` and `mknod` of a bind keep the kernel result after translation.
+- **D6. `mknod` when the real call fails (option A).** Write the sidecar record and create a placeholder regular file so the guest path exists. `stat` reports the recorded type. `unlink` removes both.
+- **D7. `statfs` and `fstatfs` (option A).** Translate the `statfs` path. `fstatfs` uses the fd. Keep kernel filesystem stats. Do not fake `f_type`.
+- **D8. Permission checks on virtual setters (option A).** Use kernel-like checks against virtual creds: a non-root virtual euid can set only ids it already holds. Virtual root can set any id.
+- **D9. `fake_root` false (option A).** Pass through identity and `stat`. Still translate leftover path syscalls so a guest cannot name a host path. Do not write the sidecar.
+- **D10. `meta_db` when `fake_root` is true (option A).** A present but unreadable sidecar fails `exec`. `meta_db: None` still presents virtual uid 0 and default `stat` `0:0`, and keeps sidecar updates in memory only.
+- **D11. Runtime sidecar updates for create, unlink, rename, and chmod (option A).** Record new nodes with the current virtual uid/gid and mode. Move or drop records on rename and unlink. Update mode on chmod.
+- **D12. How far the device test goes (option A).** Freestanding static guest: `getuid` 0, sidecar `stat` owner, `chown` then `stat`, `mknod` of a character device then `stat`, and containment of `statfs` / `chown` of a missing `/system/bin/sh`.
+- **D13. Capabilities (option A).** While virtual euid is 0, `capget` reports a full set. After a virtual drop from 0, report an empty set. `capset` returns 0 and does not change real capabilities.
 
-No open decision is locked. Implementation starts after the user accepts a choice for each item.
+No open decisions remain.
 
 ---
 
@@ -564,6 +524,6 @@ No open decision is locked. Implementation starts after the user accepts a choic
 
 - Present virtual uid 0 when `fake_root` is set, patch `stat` from sidecar v1, and emulate `chown` / `mknod` when the app UID cannot apply them.
 - Translate the ADR 013 leftovers `fchownat`, `fchown`, `mknodat`, `statfs`, and `fstatfs`, so those calls cannot name a host path.
-- `oci-core` gains a sidecar index and atomic runtime updates. `runtime-api` stays unchanged unless D5 B is accepted. `--backend native` stays rejected.
-- D1–D13 are open, each with a recommended option. Implementation waits for the user to lock them.
+- `oci-core` gains a sidecar index and atomic runtime updates. `runtime-api` stays unchanged. `--backend native` stays rejected.
+- D1–D13 are locked as option A. No open decisions remain.
 - The docs task writes `docs/learn/ptrace-fake-root.md`. Phone proof is ignored `device_fake_root`. `ptrace-private-net` and `ptrace-sysv-shm` stay out of this spec.
