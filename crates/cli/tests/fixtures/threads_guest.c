@@ -108,7 +108,7 @@ static void mode_contain(void) {
 static void worker_exec(void) {
     char *argv[] = {"/bin/next", 0};
     sys(221, (long)"/bin/next", (long)argv, 0);
-    sys(93, 11, 0, 0);
+    sys(94, 11, 0, 0);
 }
 
 void guest_main(long *sp) {

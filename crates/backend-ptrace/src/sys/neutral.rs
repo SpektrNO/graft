@@ -211,6 +211,16 @@ fn stat_ppid(stat: &str) -> Option<i32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Send `SIGKILL` to one traced TID.
+pub(crate) fn kill_tid(pid: i32) -> io::Result<()> {
+    // SAFETY: plain signal delivery to a child this process owns.
+    if unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Send `SIGKILL` to `pid` and reap it, waiting at most [`REAP_LIMIT`].
 pub(crate) fn kill_and_reap(pid: i32) -> io::Result<()> {
     // SAFETY: plain signal delivery to a child this process owns.

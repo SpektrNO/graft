@@ -42,6 +42,12 @@ const S_IFIFO: u32 = 0o010000;
 
 const PATH_MAX: usize = 4096;
 
+fn page_size_bytes() -> u64 {
+    crate::sys::page_size()
+        .map(|size| size as u64)
+        .unwrap_or(4096)
+}
+
 /// Run `spec` under the native tracer.
 pub fn exec(spec: &RuntimeSpec) -> Result<i32, String> {
     if spec.fake_root {
@@ -107,6 +113,9 @@ pub(crate) trait SliceTracee {
     fn inject_leader(&mut self, _signal: i32) -> Result<(), String> {
         Ok(())
     }
+    fn kill_tid(&mut self, _tid: i32) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub(crate) struct Session<T: SliceTracee> {
@@ -124,6 +133,7 @@ pub(crate) struct Session<T: SliceTracee> {
     exe_guest: Vec<u8>,
     pending_exe: Option<Vec<u8>>,
     pending_execve: bool,
+    pending_exec_image: Option<PendingExec>,
     last_syscall: u64,
     syscall_stops: u32,
     cloexec: HashSet<i32>,
@@ -150,6 +160,12 @@ pub(crate) struct Session<T: SliceTracee> {
     proc_save: HashMap<i32, ProcSave>,
     mm_save: HashMap<i32, MmSave>,
     clone_flags: CloneFlags,
+}
+
+struct PendingExec {
+    host: PathBuf,
+    argv: Vec<Vec<u8>>,
+    guest_elf: String,
 }
 
 struct StatPatch {
@@ -201,6 +217,7 @@ struct TidSave {
     inject_next_entry: bool,
     pending_exe: Option<Vec<u8>>,
     pending_execve: bool,
+    pending_exec_image: Option<PendingExec>,
     last_syscall: u64,
     syscall_stops: u32,
     pending_fchdir: Option<String>,
@@ -247,6 +264,7 @@ impl<T: SliceTracee> Session<T> {
             exe_guest: Vec::new(),
             pending_exe: None,
             pending_execve: false,
+            pending_exec_image: None,
             last_syscall: 0,
             syscall_stops: 0,
             cloexec: HashSet::new(),
@@ -413,6 +431,7 @@ impl<T: SliceTracee> Session<T> {
                 inject_next_entry: self.inject_next_entry,
                 pending_exe: self.pending_exe.take(),
                 pending_execve: self.pending_execve,
+                pending_exec_image: self.pending_exec_image.take(),
                 last_syscall: self.last_syscall,
                 syscall_stops: self.syscall_stops,
                 pending_fchdir: self.pending_fchdir.take(),
@@ -437,6 +456,7 @@ impl<T: SliceTracee> Session<T> {
             self.inject_next_entry = saved.inject_next_entry;
             self.pending_exe = saved.pending_exe;
             self.pending_execve = saved.pending_execve;
+            self.pending_exec_image = saved.pending_exec_image;
             self.last_syscall = saved.last_syscall;
             self.syscall_stops = saved.syscall_stops;
             self.pending_fchdir = saved.pending_fchdir;
@@ -456,6 +476,7 @@ impl<T: SliceTracee> Session<T> {
             self.inject_next_entry = self.scratch.is_none();
             self.pending_exe = None;
             self.pending_execve = false;
+            self.pending_exec_image = None;
             self.last_syscall = 0;
             self.syscall_stops = 0;
             self.pending_fchdir = None;
@@ -535,12 +556,23 @@ impl<T: SliceTracee> Session<T> {
             return self.on_new_task(event);
         }
         if event == PTRACE_EVENT_EXEC {
+            // A non-leader exec reports the stop under the TGID. The former
+            // TID is in GETEVENTMSG, and that TID still holds the rewritten
+            // guest path.
+            let former = self.tracee.geteventmsg().unwrap_or(0) as i32;
+            let exec_tid = if former > 0 { former } else { self.current_tid };
+            if self.pending_exe.is_none() {
+                if let Some(saved) = self.tid_save.get_mut(&exec_tid) {
+                    self.pending_exe = saved.pending_exe.take();
+                }
+            }
             let tgid = self
                 .tasks
-                .get(self.current_tid)
+                .get(exec_tid)
+                .or_else(|| self.tasks.get(self.current_tid))
                 .map(|rec| rec.tgid)
                 .unwrap_or(self.current_tid);
-            self.tasks.on_exec(self.current_tid, tgid);
+            self.tasks.on_exec(exec_tid, tgid);
             self.current_tgid = tgid;
             self.current_mm = tgid;
             if self.current_tid != tgid {
@@ -554,6 +586,7 @@ impl<T: SliceTracee> Session<T> {
             self.expecting_exit = false;
             self.pending_cancel = None;
             self.pending_execve = false;
+            self.pending_exec_image = None;
             if let Some(guest) = self.pending_exe.take() {
                 self.exe_guest = guest;
             }
@@ -802,6 +835,349 @@ impl<T: SliceTracee> Session<T> {
         self.tracee.resume(0)
     }
 
+    /// Run one syscall in the stopped tracee and return its result.
+    /// The tracee must be stopped after an `svc`.
+    fn inject_call(&mut self, nr: u64, args: [u64; 6]) -> Result<i64, String> {
+        use crate::sys::uapi::{SIGSYS, SYSCALL_STOP};
+        let mut regs = self.tracee.get_regs()?;
+        regs.pc = regs.pc.wrapping_sub(4);
+        for (index, value) in args.iter().enumerate() {
+            regs.regs[index] = *value;
+        }
+        regs.regs[8] = nr;
+        self.tracee.set_regs(&regs)?;
+        self.tracee.set_syscallno(nr as i32)?;
+        let inject_tid = self.current_tid;
+        self.tracee.resume(0)?;
+        let result;
+        loop {
+            match self.tracee.wait_any()? {
+                (tid, WaitStatus::Stopped(sig), event) if tid != inject_tid => {
+                    if self.tasks.contains(tid) {
+                        self.queued
+                            .push_back((tid, WaitStatus::Stopped(sig), event));
+                    } else {
+                        self.tasks
+                            .note_unknown_stop(tid, WaitStatus::Stopped(sig), event);
+                    }
+                }
+                (_, WaitStatus::Stopped(sig), _) if sig == SYSCALL_STOP => {
+                    if self.is_entry()? {
+                        self.tracee.resume(0)?;
+                        continue;
+                    }
+                    result = self.tracee.get_regs()?.x0();
+                    break;
+                }
+                (_, WaitStatus::Stopped(sig), _) if sig == SIGSYS => {
+                    return Err("userspace exec raised SIGSYS".into());
+                }
+                (_, WaitStatus::Exited(code), _) => {
+                    return Err(format!("guest exited during userspace exec: {code}"));
+                }
+                (_, WaitStatus::Killed(sig), _) => {
+                    return Err(format!("guest killed during userspace exec: {sig}"));
+                }
+                (tid, WaitStatus::Stopped(sig), _) => {
+                    self.tracee.resume_tid(tid, sig)?;
+                }
+            }
+        }
+        self.expecting_exit = false;
+        Ok(result)
+    }
+
+    fn reap_siblings(&mut self) -> Result<(), String> {
+        let tgid = self.current_tgid;
+        let survivor = self.current_tid;
+        let siblings: Vec<i32> = self
+            .tasks
+            .tids_in_group(tgid)
+            .into_iter()
+            .filter(|tid| *tid != survivor)
+            .collect();
+        for tid in &siblings {
+            self.tracee.kill_tid(*tid)?;
+            let _ = self.tracee.resume_tid(*tid, 0);
+        }
+        while siblings.iter().any(|tid| self.tasks.contains(*tid)) {
+            match self.tracee.wait_any()? {
+                (tid, WaitStatus::Exited(_) | WaitStatus::Killed(_), _) => {
+                    if tid != survivor {
+                        self.drop_dead(tid);
+                    }
+                }
+                (tid, WaitStatus::Stopped(sig), _) if tid != survivor => {
+                    self.tracee.resume_tid(tid, sig)?;
+                }
+                (_, WaitStatus::Stopped(_), _) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Start a static image when the kernel refuses `execve` with `EACCES`.
+    /// The recorded phone denies `execve` of app-data files, including a later
+    /// guest `execve`. The initial start already maps that case; a later call
+    /// must do the same or the surviving thread exits and the leader spins.
+    fn userspace_exec(&mut self, image: &PendingExec) -> Result<bool, String> {
+        let bytes = match std::fs::read(&image.host) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(false),
+        };
+        if !crate::elf::userspace_startable(&bytes) {
+            return Ok(false);
+        }
+        self.reap_siblings()?;
+        let (entry, sp) = self.load_static_image(&image.host, &bytes, &image.argv)?;
+        let mut regs = self.tracee.get_regs()?;
+        regs.pc = entry;
+        regs.sp = sp;
+        regs.regs[0] = sp;
+        self.tracee.set_regs(&regs)?;
+        let tgid = self.current_tgid;
+        self.tasks.on_exec(self.current_tid, tgid);
+        self.leader = self.current_tid;
+        self.scratch = None;
+        self.scratch_len = 0;
+        self.guest_started = true;
+        self.inject_next_entry = true;
+        self.expecting_exit = false;
+        self.exe_guest = image.guest_elf.clone().into_bytes();
+        for fd in self.cloexec.drain() {
+            self.directories.remove(&fd);
+        }
+        self.tracee.resume(0)?;
+        Ok(true)
+    }
+
+    fn load_static_image(
+        &mut self,
+        host: &Path,
+        bytes: &[u8],
+        argv: &[Vec<u8>],
+    ) -> Result<(u64, u64), String> {
+        let page = page_size_bytes();
+        if bytes.len() < 64 {
+            return Err("userspace exec: short ELF".into());
+        }
+        let entry = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+        let phentsize = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as u64;
+        let phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+        let etype = u16::from_le_bytes(bytes[16..18].try_into().unwrap());
+        if phentsize != 56 || phnum == 0 || phnum > 64 {
+            return Err("userspace exec: bad program headers".into());
+        }
+        let mut loads = Vec::new();
+        let mut min_vaddr = u64::MAX;
+        let mut max_vaddr = 0u64;
+        for index in 0..phnum {
+            let off = (phoff + index as u64 * phentsize) as usize;
+            if off + 56 > bytes.len() {
+                return Err("userspace exec: truncated program header".into());
+            }
+            let p_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            if p_type != 1 {
+                continue;
+            }
+            let flags = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+            let offset = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+            let vaddr = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+            let filesz = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap());
+            let memsz = u64::from_le_bytes(bytes[off + 40..off + 48].try_into().unwrap());
+            min_vaddr = min_vaddr.min(vaddr & !(page - 1));
+            max_vaddr = max_vaddr.max((vaddr + memsz + page - 1) & !(page - 1));
+            loads.push((flags, offset, vaddr, filesz, memsz));
+        }
+        if loads.is_empty() || min_vaddr >= max_vaddr {
+            return Err("userspace exec: no load segments".into());
+        }
+        let slot = self
+            .scratch_slot()
+            .ok_or_else(|| "userspace exec: scratch mapping is missing".to_string())?;
+        let mut path_bytes = host.as_os_str().as_bytes().to_vec();
+        path_bytes.push(0);
+        if path_bytes.len() as u64 > crate::scratch::SLOT_SIZE {
+            return Err("userspace exec: host path does not fit".into());
+        }
+        self.tracee.write_mem(slot, &path_bytes)?;
+        let fd = self.inject_call(56, [(-100i64) as u64, slot, 0, 0, 0, 0])?;
+        if fd < 0 {
+            return Err(format!("userspace exec open failed: {fd}"));
+        }
+        let bias = if etype == 3 {
+            let span = max_vaddr - min_vaddr;
+            let base = self.inject_call(222, [0, span, 0, 0x22, u64::MAX, 0])?;
+            if base < 0 {
+                return Err(format!("userspace exec mmap reserve failed: {base}"));
+            }
+            (base as u64).wrapping_sub(min_vaddr)
+        } else {
+            0
+        };
+        for (flags, offset, vaddr, filesz, memsz) in loads {
+            let dest = vaddr.wrapping_add(bias);
+            let map_start = dest & !(page - 1);
+            let file_off = offset & !(page - 1);
+            let file_map_len = ((dest + filesz + page - 1) & !(page - 1)).saturating_sub(map_start);
+            if file_map_len > 0 {
+                let mapped =
+                    self.inject_call(222, [map_start, file_map_len, 3, 0x12, fd as u64, file_off])?;
+                if mapped < 0 {
+                    return Err(format!("userspace exec segment mmap failed: {mapped}"));
+                }
+            }
+            if filesz < memsz {
+                let bss_start = dest + filesz;
+                let page_end = (bss_start + page - 1) & !(page - 1);
+                if bss_start < page_end {
+                    let zeros = vec![0u8; (page_end - bss_start) as usize];
+                    self.tracee.write_mem(bss_start, &zeros)?;
+                }
+                let mem_end = (dest + memsz + page - 1) & !(page - 1);
+                if mem_end > page_end {
+                    let mapped = self
+                        .inject_call(222, [page_end, mem_end - page_end, 3, 0x32, u64::MAX, 0])?;
+                    if mapped < 0 {
+                        return Err(format!("userspace exec bss mmap failed: {mapped}"));
+                    }
+                }
+            }
+            let mut prot = 0u64;
+            if flags & 4 != 0 {
+                prot |= 1;
+            }
+            if flags & 2 != 0 {
+                prot |= 2;
+            }
+            if flags & 1 != 0 {
+                prot |= 4;
+            }
+            let prot_start = (vaddr.wrapping_add(bias)) & !(page - 1);
+            let prot_end = (vaddr.wrapping_add(bias) + memsz + page - 1) & !(page - 1);
+            let rc = self.inject_call(226, [prot_start, prot_end - prot_start, prot, 0, 0, 0])?;
+            if rc < 0 {
+                return Err(format!("userspace exec mprotect failed: {rc}"));
+            }
+        }
+        let _ = self.inject_call(57, [fd as u64, 0, 0, 0, 0, 0])?;
+        self.apply_relative_relocs(bytes, bias)?;
+        let sp = self.build_guest_stack(argv, page, entry.wrapping_add(bias))?;
+        Ok((entry.wrapping_add(bias), sp))
+    }
+
+    fn apply_relative_relocs(&mut self, bytes: &[u8], bias: u64) -> Result<(), String> {
+        let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+        let phentsize = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as usize;
+        let phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+        let mut dyn_off = None;
+        let mut dyn_size = 0usize;
+        for index in 0..phnum {
+            let off = phoff + index * phentsize;
+            let p_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            if p_type == 2 {
+                dyn_off =
+                    Some(u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap()) as usize);
+                dyn_size =
+                    u64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap()) as usize;
+            }
+        }
+        let Some(dyn_off) = dyn_off else {
+            return Ok(());
+        };
+        let mut rela = 0u64;
+        let mut relasz = 0u64;
+        let mut cursor = 0usize;
+        while cursor + 16 <= dyn_size && dyn_off + cursor + 16 <= bytes.len() {
+            let tag = u64::from_le_bytes(
+                bytes[dyn_off + cursor..dyn_off + cursor + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let val = u64::from_le_bytes(
+                bytes[dyn_off + cursor + 8..dyn_off + cursor + 16]
+                    .try_into()
+                    .unwrap(),
+            );
+            if tag == 0 {
+                break;
+            }
+            if tag == 7 {
+                rela = val;
+            } else if tag == 8 {
+                relasz = val;
+            }
+            cursor += 16;
+        }
+        let mut at = 0u64;
+        while at + 24 <= relasz {
+            let file_at = rela as usize + at as usize;
+            if file_at + 24 > bytes.len() {
+                return Err("userspace exec: truncated relocation".into());
+            }
+            let r_offset = u64::from_le_bytes(bytes[file_at..file_at + 8].try_into().unwrap());
+            let r_info = u64::from_le_bytes(bytes[file_at + 8..file_at + 16].try_into().unwrap());
+            let r_addend =
+                u64::from_le_bytes(bytes[file_at + 16..file_at + 24].try_into().unwrap());
+            if r_info & 0xffff_ffff == 1027 {
+                let value = bias.wrapping_add(r_addend);
+                self.tracee
+                    .write_mem(r_offset.wrapping_add(bias), &value.to_le_bytes())?;
+            }
+            at += 24;
+        }
+        Ok(())
+    }
+
+    fn build_guest_stack(
+        &mut self,
+        argv: &[Vec<u8>],
+        page: u64,
+        entry: u64,
+    ) -> Result<u64, String> {
+        let stack_len = 256 * 1024u64;
+        let stack = self.inject_call(222, [0, stack_len, 3, 0x22, u64::MAX, 0])?;
+        if stack < 0 {
+            return Err(format!("userspace exec stack mmap failed: {stack}"));
+        }
+        let stack = stack as u64;
+        let mut cursor = stack + stack_len;
+        let mut argv_addrs = Vec::new();
+        for arg in argv.iter().rev() {
+            let mut bytes = arg.clone();
+            bytes.push(0);
+            cursor -= bytes.len() as u64;
+            self.tracee.write_mem(cursor, &bytes)?;
+            argv_addrs.push(cursor);
+        }
+        argv_addrs.reverse();
+        cursor &= !0xf;
+        let words = 1 + argv_addrs.len() as u64 + 1 + 1 + 8;
+        cursor -= words * 8;
+        cursor &= !0xf;
+        let sp = cursor;
+        let mut slot = cursor;
+        self.tracee
+            .write_mem(slot, &(argv_addrs.len() as u64).to_le_bytes())?;
+        slot += 8;
+        for addr in argv_addrs {
+            self.tracee.write_mem(slot, &addr.to_le_bytes())?;
+            slot += 8;
+        }
+        self.tracee.write_mem(slot, &0u64.to_le_bytes())?;
+        slot += 8;
+        self.tracee.write_mem(slot, &0u64.to_le_bytes())?;
+        slot += 8;
+        for (tag, val) in [(6u64, page), (9, entry), (0, 0)] {
+            self.tracee.write_mem(slot, &tag.to_le_bytes())?;
+            self.tracee.write_mem(slot + 8, &val.to_le_bytes())?;
+            slot += 16;
+        }
+        let _ = slot;
+        Ok(sp)
+    }
+
     fn on_entry(&mut self) -> Result<(), String> {
         let regs = self.tracee.get_regs()?;
         let nr = regs.x8();
@@ -909,7 +1285,12 @@ impl<T: SliceTracee> Session<T> {
                 regs.regs[0] = slot;
                 regs.regs[1] = argv_at;
                 self.tracee.set_regs(&regs)?;
-                self.pending_exe = Some(prepared.guest_elf.into_bytes());
+                self.pending_exe = Some(prepared.guest_elf.clone().into_bytes());
+                self.pending_exec_image = Some(PendingExec {
+                    host: prepared.host_prog,
+                    argv: prepared.argv,
+                    guest_elf: prepared.guest_elf,
+                });
                 self.pending_execve = true;
                 self.tracee.resume(0)
             }
@@ -1696,7 +2077,21 @@ impl<T: SliceTracee> Session<T> {
         }
         if self.pending_execve {
             self.pending_execve = false;
+            let failed_eacces = self
+                .tracee
+                .get_regs()
+                .map(|regs| regs.x0() == -EACCES)
+                .unwrap_or(false);
+            if failed_eacces {
+                if let Some(image) = self.pending_exec_image.take() {
+                    self.pending_exe = None;
+                    if self.userspace_exec(&image)? {
+                        return Ok(());
+                    }
+                }
+            }
             self.pending_exe = None;
+            self.pending_exec_image = None;
         }
         self.tasks.leave_syscall(self.current_tid);
         self.tracee.resume(0)
@@ -2322,6 +2717,9 @@ mod real {
         }
         fn inject_leader(&mut self, signal: i32) -> Result<(), String> {
             sys::forward::inject(self.leader, signal).map_err(|err| format!("inject: {err}"))
+        }
+        fn kill_tid(&mut self, tid: i32) -> Result<(), String> {
+            sys::kill_tid(tid).map_err(|err| format!("kill tid: {err}"))
         }
     }
 }
