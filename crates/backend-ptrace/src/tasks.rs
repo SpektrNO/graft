@@ -195,6 +195,21 @@ impl TaskTable {
         self.pending.remove(&tid);
     }
 
+    /// Drop sibling TIDs in the group and keep the survivor's real TID.
+    /// A userspace exec does not get the kernel leader swap, so the surviving
+    /// worker must stay stored under the TID `waitpid` still reports.
+    pub(crate) fn drop_siblings(&mut self, survivor: i32, tgid: i32) {
+        let siblings = self.tids_in_group(tgid);
+        for tid in siblings {
+            if tid != survivor {
+                self.drop_tid(tid);
+            }
+        }
+        if let Some(rec) = self.tids.get_mut(&survivor) {
+            rec.leader = true;
+        }
+    }
+
     /// Successful `execve` drops sibling TIDs in the group. The survivor keeps
     /// the process id as its TID after the kernel's leader swap.
     pub(crate) fn on_exec(&mut self, survivor: i32, tgid: i32) {
@@ -358,6 +373,18 @@ mod tests {
         assert!(!table.contains(42));
         assert!(table.contains(41));
         assert_eq!(table.get(40).unwrap().tgid, 40);
+    }
+
+    #[test]
+    fn userspace_exec_keeps_the_surviving_worker_tid() {
+        let mut table = TaskTable::new();
+        table.insert_leader(50);
+        table.on_new_task(50, 51, decode_clone_flags(CLONE_VM | CLONE_THREAD));
+        table.drop_siblings(51, 50);
+        assert!(table.contains(51));
+        assert!(!table.contains(50));
+        assert_eq!(table.get(51).unwrap().tgid, 50);
+        assert!(table.get(51).unwrap().leader);
     }
 
     #[test]

@@ -54,7 +54,7 @@ One tracer thread owns register writes, scratch allocation, and the fd side tabl
 
 ### exec from a non-leader thread
 
-`execve` can be called by a thread that is not the group leader. On success, the other threads in the group disappear, the address space is replaced, and the surviving thread becomes the new leader. The tracer drops thread state for the vanished TIDs, drops the old scratch mapping on `PTRACE_EVENT_EXEC`, and keeps the execing TID. A failed exec leaves every thread and the old mapping in place.
+`execve` can be called by a thread that is not the group leader. On success, the other threads in the group disappear, the address space is replaced, and the surviving thread becomes the new leader. The tracer drops thread state for the vanished TIDs, drops the old scratch mapping on `PTRACE_EVENT_EXEC`, and keeps the execing TID. A failed exec leaves every thread and the old mapping in place. When the phone refuses that later `execve`, the tracer maps the image itself and ends sibling threads with `exit`. `SIGKILL` would kill the surviving thread too.
 
 ### Signals under ptrace
 
