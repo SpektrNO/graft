@@ -41,6 +41,7 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-
 - Caught signals are stored as `1 << signal`. Delivery injects that same signal number. Walking the mask from bit 0 as signal 1 injected `SIGUSR1` as `SIGSEGV`.
 - A later static `execve` that returns `EACCES` is started by mapping the image in the stopped tracee. The recorded phone denies `execve` of app-data files. Returning that errno leaves the worker dead and the leader spinning after `signal`.
 - Reaping the leader thread does not end remote memory access. The later userspace exec kills the leader while the worker is still stopped, and the next write must still reach that worker.
+- An internal wait during that exec must restore the tracee handle to the surviving TID. `wait_any` otherwise leaves the handle on the reaped leader, and the next write fails with `ESRCH`.
 - `PTRACE_EVENT_EXEC` after a non-leader `execve` is reported under the TGID. The former TID comes from `PTRACE_GETEVENTMSG`.
 - The device guest is `-nostdlib -static-pie`. A kernel `execve` of that image maps it and does not apply `R_AARCH64_RELATIVE`. The `SIGUSR1` restorer address is taken with a PC-relative `ADR`, so a kernel start does not depend on a GOT relocator.
 - Graft remains a compatibility shim.
