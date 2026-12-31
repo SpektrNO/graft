@@ -19,13 +19,13 @@ Decisions that need the user are listed under **Open decisions**. Recommended op
 |-------|-------|
 | Feature id | `cli-backend-select` |
 | Parent issue | #112 — https://github.com/SpektrNO/graft/issues/112 |
-| Open tasks | `runtime` (#114), `cli` (#115), `verify` (#116), `docs` (#117). Spec #113 is the current task. |
+| Open tasks | `runtime` (#114), `cli` (#115), `verify` (#116), `docs` (#117). Spec #113 is done. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
 There is no `audit` task. CLI features skip `oci` and `backend`. Parent feature: #112. The parent issue stays open until implementation lands.
 
-This environment can read issues. Closing #113, labelling issues, and commenting need a writer token. If that write fails, the handoff still records the spec work, and a later writer closes #113.
+Spec #113 is closed. Parent feature: #112 stays open until implementation lands.
 
 ## Intent
 
