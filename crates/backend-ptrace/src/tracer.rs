@@ -141,6 +141,8 @@ pub(crate) struct Session<T: SliceTracee> {
     sidecar_path: Option<PathBuf>,
     pending_meta: Option<MetaOp>,
     current_tid: i32,
+    current_tgid: i32,
+    current_mm: i32,
     leader: i32,
     tasks: TaskTable,
     queued: VecDeque<(i32, WaitStatus, i32)>,
@@ -262,6 +264,8 @@ impl<T: SliceTracee> Session<T> {
             sidecar_path: None,
             pending_meta: None,
             current_tid: leader,
+            current_tgid: leader,
+            current_mm: leader,
             leader,
             tasks: {
                 let mut tasks = TaskTable::new();
@@ -365,6 +369,8 @@ impl<T: SliceTracee> Session<T> {
     fn focus(&mut self, tid: i32) -> Result<(), String> {
         if self.current_tid == 0 {
             self.current_tid = tid;
+            self.current_tgid = tid;
+            self.current_mm = tid;
             self.leader = tid;
             if !self.tasks.contains(tid) {
                 self.tasks.insert_leader(tid);
@@ -381,25 +387,19 @@ impl<T: SliceTracee> Session<T> {
             .map(|rec| rec.tgid)
             .unwrap_or_else(|| self.tracee.tgid_of(tid));
         let mm = self.tasks.get(tid).map(|rec| rec.mm).unwrap_or(tgid);
-        let current_tgid = self
-            .tasks
-            .get(self.current_tid)
-            .map(|rec| rec.tgid)
-            .unwrap_or(self.current_tid);
-        let current_mm = self
-            .tasks
-            .get(self.current_tid)
-            .map(|rec| rec.mm)
-            .unwrap_or(current_tgid);
-        if tgid != current_tgid {
-            self.save_process(current_tgid);
+        // The previous TID may already have been reaped. Its process state is
+        // still the live Session copy, keyed by the remembered tgid.
+        if tgid != self.current_tgid {
+            self.save_process(self.current_tgid);
             self.load_process(tgid)?;
         }
-        if mm != current_mm {
-            self.save_mm(current_mm);
+        if mm != self.current_mm {
+            self.save_mm(self.current_mm);
             self.load_mm(mm);
         }
         self.current_tid = tid;
+        self.current_tgid = tgid;
+        self.current_mm = mm;
         self.tracee.set_tid(tid);
         self.load_tid(tid);
         Ok(())
@@ -544,6 +544,12 @@ impl<T: SliceTracee> Session<T> {
                 .map(|rec| rec.tgid)
                 .unwrap_or(self.current_tid);
             self.tasks.on_exec(self.current_tid, tgid);
+            self.current_tgid = tgid;
+            self.current_mm = tgid;
+            if self.current_tid != tgid {
+                self.current_tid = tgid;
+                self.tracee.set_tid(tgid);
+            }
             self.scratch = None;
             self.scratch_len = 0;
             self.guest_started = true;
@@ -671,10 +677,10 @@ impl<T: SliceTracee> Session<T> {
             decode_clone_flags(0)
         } else if event == PTRACE_EVENT_VFORK {
             decode_clone_flags(crate::tasks::CLONE_VFORK)
-        } else if self.clone_flags.vm || self.clone_flags.thread || self.clone_flags.vfork {
-            self.clone_flags
         } else {
-            decode_clone_flags(crate::tasks::CLONE_VM)
+            // Use the flags recorded at clone entry. A plain clone(SIGCHLD)
+            // is a new process, not a CLONE_VM thread.
+            self.clone_flags
         };
         if !flags.thread {
             self.proc_save.insert(
@@ -2664,6 +2670,38 @@ mod tests {
         session.focus(3).unwrap();
         session.on_stop(SIGSTOP, 0).unwrap();
         assert_eq!(session.tracee.followed, vec![3]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn leader_keeps_process_state_after_a_worker_exits() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.clone_flags =
+            decode_clone_flags(crate::tasks::CLONE_VM | crate::tasks::CLONE_THREAD);
+        session.tracee.eventmsg = 2;
+        session
+            .on_stop(5, crate::sys::uapi::PTRACE_EVENT_CLONE)
+            .unwrap();
+        session.focus(2).unwrap();
+        session.drop_dead(2);
+        session.focus(1).unwrap();
+        assert_eq!(session.current_tgid, 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clone_sigchld_creates_a_new_process_copy() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session.clone_flags = decode_clone_flags(17);
+        session.tracee.eventmsg = 4;
+        session
+            .on_stop(5, crate::sys::uapi::PTRACE_EVENT_CLONE)
+            .unwrap();
+        assert_eq!(session.tasks.get(4).unwrap().tgid, 4);
+        session.focus(4).unwrap();
+        assert_eq!(session.current_tgid, 4);
         let _ = fs::remove_dir_all(root);
     }
 
