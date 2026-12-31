@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use oci_core::RuntimePath;
 use runtime_api::RuntimeSpec;
@@ -947,25 +947,6 @@ fn resolved_name_host(paths: &RuntimePath, guest: &str) -> PathBuf {
         .resolve_at("/", guest.as_bytes(), oci_core::Follow::NoFollowLast)
         .map(|resolved| resolved.host)
         .unwrap_or_else(|_| paths.rootfs().to_path_buf())
-}
-
-fn reap_dir(root: &Path, dir: &Path) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if path.is_dir() && !path.is_symlink() {
-            reap_dir(root, &path);
-            continue;
-        }
-        if hardlink::is_backing_name(&name) && hardlink::guest_names(root, &path).is_empty() {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
 }
 
 fn is_exe_name(path: &[u8], pid: i32) -> bool {
