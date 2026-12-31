@@ -10,6 +10,7 @@ pub mod extract;
 pub mod reference;
 pub mod registry;
 pub mod runtime_path;
+pub mod sidecar;
 pub mod store;
 pub mod vfs_policy;
 
@@ -30,4 +31,5 @@ pub use registry::{
     RegistryCredentials,
 };
 pub use runtime_path::{BindSpec, Follow, ResolvedPath, RuntimePath};
+pub use sidecar::{sidecar_key, SidecarIndex};
 pub use store::{default_store_root, Store};

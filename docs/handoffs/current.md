@@ -1,9 +1,9 @@
 # Handoff: Virtual uid 0, sidecar stat patch, and chown / mknod emulation
 
-**Status:** spec  
+**Status:** implementing  
 **Created:** 2026-12-31  
 **Design agent:** spec complete  
-**Developer agent:** pending
+**Developer agent:** implementing
 
 The parent issue currently points Spec at `README.md`. The `ptrace-fake-root` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Virtual uid 0, sidecar stat patch, `chown` / `mknod` emulation". The implementable contract is this handoff, plus the design sources named below.
 
