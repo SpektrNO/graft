@@ -11,7 +11,7 @@ Graft therefore tracks two things:
 
 The plan’s source of truth for “which host path does this fd name?” is procfs: `/proc/<tid>/fd/<n>` and `/proc/<tid>/cwd`. The in-memory table stores only what procfs cannot tell you.
 
-`crates/backend-ptrace/src/procfs.rs` has `cwd` and `fd_path`, which the device probe uses ([The device probe](ptrace-device-probe.md)). Descriptor tracking itself is not implemented. Plan Decision 4 is the spec. Backlog id: `ptrace-vfs`. The earlier slice `ptrace-path-slice` translates `AT_FDCWD` relative paths against a tracked cwd and updates that cwd on successful `chdir`. See [Static path slice](ptrace-path-slice.md).
+`crates/backend-ptrace/src/procfs.rs` has `cwd` and `fd_path`. The tracer reverse-maps those host paths for dirfd opens. Plan Decision 4 is the spec. Backlog id: `ptrace-vfs`. See [Dirfds, guest cwd, and hard links](ptrace-vfs.md). The earlier slice `ptrace-path-slice` translates `AT_FDCWD` relative paths against a tracked cwd and updates that cwd on successful `chdir`. See [Static path slice](ptrace-path-slice.md).
 
 ## Where it lives
 
@@ -19,7 +19,7 @@ The plan’s source of truth for “which host path does this fd name?” is pro
 | --- | --- |
 | Crate | `backend-ptrace`, module `procfs`; path policy still in `oci-core` `vfs_policy` |
 | Plan | Decision 4, Virtual `fd_table`; Section 5.2 |
-| Status | `procfs::cwd` and `procfs::fd_path` exist for the device probe. The path slice tracks guest cwd. `readlinkat` of `/proc/self/exe` returns the remembered guest ELF path. Dirfd tracking stays with `ptrace-vfs`. |
+| Status | The tracer reverse-maps `/proc/<tid>/fd`, returns guest `getcwd`, and keeps directory fds coherent across `dup3` and `close_range`. `readlinkat` of `/proc/self/exe` still returns the remembered guest ELF path. |
 | Device | Reading a child’s `/proc` is part of the phone probe. The same procfs files exist on a normal Linux host for processes you own. |
 
 ## Concepts
