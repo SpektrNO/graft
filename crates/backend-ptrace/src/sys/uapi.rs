@@ -33,6 +33,7 @@ pub(crate) const PTRACE_EVENT_FORK: i32 = 1;
 pub(crate) const PTRACE_EVENT_VFORK: i32 = 2;
 pub(crate) const PTRACE_EVENT_CLONE: i32 = 3;
 pub(crate) const PTRACE_EVENT_EXEC: i32 = 4;
+pub(crate) const PTRACE_EVENT_VFORK_DONE: i32 = 5;
 pub(crate) const PTRACE_EVENT_EXIT: i32 = 6;
 
 /// Options every traced TID receives after the first stop.

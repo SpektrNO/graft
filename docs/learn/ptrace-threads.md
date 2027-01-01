@@ -37,7 +37,7 @@ D8 A starts with enough slots for the live TIDs of that `mm`. When the mapping i
 
 ### Why a child `SIGSTOP` can arrive before `PTRACE_EVENT_CLONE`
 
-With `PTRACE_O_TRACECLONE`, `TRACEFORK`, and `TRACEVFORK`, the kernel stops the new task and reports a ptrace event on the parent. Those two stops have no guaranteed order. If the tracer ignores an unknown TID, the child’s `SIGSTOP` is lost and the child stays stopped forever.
+With `PTRACE_O_TRACECLONE`, `TRACEFORK`, and `TRACEVFORK`, the kernel stops the new task and reports a ptrace event on the parent. Those two stops have no guaranteed order. If the tracer ignores an unknown TID, the child’s `SIGSTOP` is lost and the child stays stopped forever. `TRACEVFORK` also reports `PTRACE_EVENT_VFORK_DONE` on the parent after the child execs or exits. That stop is `SIGTRAP`. Resume it with signal 0. Delivering `SIGTRAP` kills the parent.
 
 The pending-stop map stores that stop under the child TID. When the clone, fork, or vfork event arrives, the tracer creates per-TID state and applies the remembered stop. `PTRACE_SETOPTIONS` waits until that new TID is stopped. Setting options at the clone event can fail with `ESRCH` if the child is still running.
 

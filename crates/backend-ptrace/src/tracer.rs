@@ -583,7 +583,7 @@ impl<T: SliceTracee> Session<T> {
     fn on_stop(&mut self, sig: i32, event: i32) -> Result<(), String> {
         use crate::sys::uapi::{
             PTRACE_EVENT_CLONE, PTRACE_EVENT_EXEC, PTRACE_EVENT_EXIT, PTRACE_EVENT_FORK,
-            PTRACE_EVENT_VFORK, SIGSTOP, SIGSYS, SYSCALL_STOP,
+            PTRACE_EVENT_VFORK, PTRACE_EVENT_VFORK_DONE, SIGSTOP, SIGSYS, SYSCALL_STOP,
         };
         // PTRACE_SETOPTIONS requires a stopped tracee. The clone event can
         // arrive while the new TID is still running, so options wait for that
@@ -604,6 +604,11 @@ impl<T: SliceTracee> Session<T> {
             // TRACEEXIT stops the thread before it dies. Resume so the exit
             // can finish. The thread-group leader may then stay unreaped
             // until the last thread exits, so this stop is not a process death.
+            return self.tracee.resume(0);
+        }
+        if event == PTRACE_EVENT_VFORK_DONE {
+            // TRACEVFORK reports this on the parent after the child execs or
+            // exits. The stop is SIGTRAP. Delivering that signal kills the shell.
             return self.tracee.resume(0);
         }
         if event == PTRACE_EVENT_EXEC {
@@ -4160,6 +4165,17 @@ mod tests {
         let mut session = started(paths);
         session
             .on_stop(5, crate::sys::uapi::PTRACE_EVENT_EXIT)
+            .unwrap();
+        assert_eq!(session.tracee.last_resume, 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn vfork_done_resumes_without_delivering_sigtrap() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session
+            .on_stop(5, crate::sys::uapi::PTRACE_EVENT_VFORK_DONE)
             .unwrap();
         assert_eq!(session.tracee.last_resume, 0);
         let _ = fs::remove_dir_all(root);

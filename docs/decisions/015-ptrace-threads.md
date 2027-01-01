@@ -8,7 +8,7 @@ The fake-root slice runs a static or dynamic aarch64 guest with virtual uid 0, s
 
 The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-31.
 
-- **New tasks (D1 A).** Follow threads, `fork` / `clone` without `CLONE_VM`, and `vfork`. Enable `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK`.
+- **New tasks (D1 A).** Follow threads, `fork` / `clone` without `CLONE_VM`, and `vfork`. Enable `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK`. Resume `PTRACE_EVENT_VFORK_DONE` with signal 0. That stop is `SIGTRAP` on the vfork parent, and delivering it kills the shell.
 - **`clone3` (D2 A).** Keep ADR 011: a trapped `clone3` returns `-ENOSYS`; an allowed `clone3` keeps the kernel result. Follow a task that an allowed `clone3` creates. Decode flags from guest `clone_args`.
 - **Shared state (D3 A).** Threads in one group share guest cwd, virtual creds, sidecar, `O_CLOEXEC` side table, and remembered `/proc/self/exe`. A forked child copies that state and then owns its own copies. Sidecar writes stay atomic on one `meta_db`.
 - **Signals (D4 A).** Resume a ptrace signal-delivery stop with that signal, except `SIGSYS` repair and the pre-start `SIGSTOP`. Catch `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` in the tracer and inject each caught signal into the guest.
