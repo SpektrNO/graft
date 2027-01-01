@@ -16,7 +16,8 @@ pub(crate) fn patch_stat(
         return Err(14);
     }
     if let Some(mode) = mode {
-        buf[16..20].copy_from_slice(&mode.to_le_bytes());
+        let current = u32::from_le_bytes(buf[16..20].try_into().unwrap());
+        buf[16..20].copy_from_slice(&merge_mode(current, mode).to_le_bytes());
     } else if let Some((dev_type, _, _)) = device {
         let mut current = u32::from_le_bytes(buf[16..20].try_into().unwrap());
         current = (current & !0o170000) | type_bits(dev_type);
@@ -54,7 +55,8 @@ pub(crate) fn patch_statx(
     buf[20..24].copy_from_slice(&uid.to_le_bytes());
     buf[24..28].copy_from_slice(&gid.to_le_bytes());
     if let Some(mode) = mode {
-        let mode16 = mode as u16;
+        let current = u32::from(u16::from_le_bytes(buf[28..30].try_into().unwrap()));
+        let mode16 = merge_mode(current, mode) as u16;
         buf[28..30].copy_from_slice(&mode16.to_le_bytes());
     }
     if let Some((dev_type, major, minor)) = device {
@@ -98,6 +100,17 @@ fn type_bits(dev_type: u8) -> u32 {
     }
 }
 
+/// Extract records tar permission bits. Runtime records may also carry the
+/// kernel file type. Keep the type already in `st_mode` when the sidecar
+/// value is permission bits only.
+fn merge_mode(kernel: u32, sidecar: u32) -> u32 {
+    if sidecar & 0o170000 != 0 {
+        sidecar
+    } else {
+        (kernel & 0o170000) | (sidecar & 0o7777)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +121,19 @@ mod tests {
         stat[16..20].copy_from_slice(&0o100644u32.to_le_bytes());
         patch_stat(&mut stat, 0, 0, Some(0o100644), None).unwrap();
         assert_eq!(u32::from_le_bytes(stat[24..28].try_into().unwrap()), 0);
+        stat[16..20].copy_from_slice(&0o100755u32.to_le_bytes());
+        patch_stat(&mut stat, 0, 0, Some(0o777), None).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(stat[16..20].try_into().unwrap()),
+            0o100777
+        );
+        let mut statx = vec![0u8; 64];
+        statx[28..30].copy_from_slice(&(0o100755u16).to_le_bytes());
+        patch_statx(&mut statx, 0, 0, Some(0o777), None).unwrap();
+        assert_eq!(
+            u16::from_le_bytes(statx[28..30].try_into().unwrap()),
+            0o100777
+        );
         patch_stat(&mut stat, 0, 0, Some(0o020666), Some((b'c', 1, 3))).unwrap();
         let mode = u32::from_le_bytes(stat[16..20].try_into().unwrap());
         assert_eq!(mode & 0o170000, 0o020000);

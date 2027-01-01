@@ -31,7 +31,7 @@ Linux credentials are kernel state. `setuid(0)` succeeds only if the process is 
 
 ### Why `stat` of a rootfs file would otherwise show the app UID
 
-The rootfs files were created by the app user, so the inode owner is that app UID. Package scripts that check `st_uid == 0` would refuse to run, or would try to “fix” ownership. The tracer patches `newfstatat`, `fstat`, and `statx` after the hard-link patch: first the guest sees a regular file with the shared inode, then uid, gid, and mode come from the sidecar.
+The rootfs files were created by the app user, so the inode owner is that app UID. Package scripts that check `st_uid == 0` would refuse to run, or would try to “fix” ownership. The tracer patches `newfstatat`, `fstat`, and `statx` after the hard-link patch: first the guest sees a regular file with the shared inode, then uid, gid, and mode come from the sidecar. Extract stores tar permission bits such as `0o755`. Those bits replace the permission part of `st_mode`. The kernel file type stays, so a regular executable remains `S_IFREG` and BusyBox ash will still accept it during `PATH` search.
 
 ### Why sidecar v1 exists, and why a missing record defaults to `0:0`
 

@@ -10,7 +10,7 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, D8 A, D9 A, D10 A, D
 
 - **Call set (D1 A).** Handle identity getters and setters, `capget` / `capset`, sidecar `stat` patch on `newfstatat` / `fstat` / `statx`, translate and emulate `fchownat` / `fchown` / `mknodat`, and translate `statfs` / `fstatfs`. Leave `inotify_add_watch` and `fchmod` unless a named test fails. Leave `faccessat2` and `fchmodat2` on the ADR 011 `SIGSYS` path.
 - **Allowed setters (D2 A).** Never let a setter change real credentials. Cancel an allowed setter, including `setresuid`, update virtual creds, and return 0. Use the same virtual update on the `SIGSYS` path.
-- **Stat fields (D3 A).** Patch uid, gid, and mode from the sidecar. A kind-2 record also patches file type and `st_rdev`. Keep inode, size, and times from the kernel after the hard-link patch.
+- **Stat fields (D3 A).** Patch uid, gid, and mode from the sidecar. A kind-2 record also patches file type and `st_rdev`. Keep inode, size, and times from the kernel after the hard-link patch. Extract records tar permission bits without a file type. When the sidecar mode has no type bits, keep the kernel file type and apply only the sidecar permission bits. A sidecar mode that already includes a file type replaces `st_mode`.
 - **Missing record (D4 A).** Default uid 0 and gid 0. Keep kernel mode and type.
 - **Binds (D5 A).** Do not patch `stat` of a path that reverse-maps to a bind. Leave `BindMount` unchanged. `chown` and `mknod` of a bind keep the kernel result after translation.
 - **Failed `mknod` (D6 A).** Write the sidecar record and create a placeholder regular file so the guest path exists. `stat` reports the recorded type. `unlink` removes both.
