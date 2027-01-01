@@ -95,6 +95,10 @@ pub(crate) trait SliceTracee {
     fn get_syscallno(&mut self) -> Result<i32, String>;
     fn set_syscallno(&mut self, nr: i32) -> Result<(), String>;
     fn syscall_info_op(&mut self) -> Option<u8>;
+    /// Syscall-exit return value, when `PTRACE_GET_SYSCALL_INFO` reports an exit.
+    fn syscall_info_exit_rval(&mut self) -> Option<i64> {
+        None
+    }
     fn sigsys(&mut self) -> Result<(i32, i32), String>;
     fn fault_info(&mut self) -> Result<(i32, u64), String>;
     fn read_mem(&mut self, addr: u64, buf: &mut [u8]) -> Result<usize, String>;
@@ -1041,12 +1045,10 @@ impl<T: SliceTracee> Session<T> {
     /// A rewritten dynamic exec maps the loader and the guest, matching the
     /// first start. A static exec still maps only the program.
     fn userspace_exec(&mut self, image: &PendingExec) -> Result<bool, String> {
-        let bytes = match std::fs::read(&image.host) {
-            Ok(bytes) => bytes,
-            Err(_) => return Ok(false),
-        };
+        let bytes = std::fs::read(&image.host)
+            .map_err(|err| format!("userspace exec: {}: {err}", image.host.display()))?;
         if !crate::elf::userspace_startable(&bytes) {
-            return Ok(false);
+            return Err("userspace exec: prepared image is not a static aarch64 ELF".into());
         }
         self.reap_siblings()?;
         let (entry, sp) = if crate::exec::maps_guest_with_loader(&image.host, &image.guest_host) {
@@ -2468,12 +2470,9 @@ impl<T: SliceTracee> Session<T> {
         }
         if self.pending_execve {
             self.pending_execve = false;
-            let failed_eacces = self
-                .tracee
-                .get_regs()
-                .map(|regs| regs.x0() == -EACCES)
-                .unwrap_or(false);
-            if failed_eacces {
+            let x0 = self.tracee.get_regs().ok().map(|regs| regs.x0());
+            let exit_rval = self.tracee.syscall_info_exit_rval();
+            if later_execve_eacces(x0, exit_rval) {
                 if let Some(image) = self.pending_exec_image.take() {
                     self.pending_exe = None;
                     if self.userspace_exec(&image)? {
@@ -3104,6 +3103,13 @@ enum Peek {
     Fault,
 }
 
+/// True when a rewritten later `execve` failed with `EACCES`.
+/// The register return is the usual evidence. The syscall-info exit value is
+/// also accepted, so a stop whose `x0` is not `-EACCES` still starts the mapper.
+fn later_execve_eacces(x0: Option<i64>, exit_rval: Option<i64>) -> bool {
+    x0 == Some(-EACCES) || exit_rval == Some(-EACCES)
+}
+
 fn untag(addr: u64) -> u64 {
     addr & 0x00ff_ffff_ffff_ffff
 }
@@ -3491,6 +3497,12 @@ mod real {
         fn syscall_info_op(&mut self) -> Option<u8> {
             syscall_info(self.current).ok().map(|info| info.op)
         }
+        fn syscall_info_exit_rval(&mut self) -> Option<i64> {
+            match syscall_info(self.current) {
+                Ok(info) if info.op == crate::sys::uapi::SYSCALL_INFO_EXIT => Some(info.value),
+                _ => None,
+            }
+        }
         fn sigsys(&mut self) -> Result<(i32, i32), String> {
             siginfo(self.current)
                 .map(|info| (info.code, info.syscall))
@@ -3571,6 +3583,7 @@ mod tests {
     use std::collections::{HashMap, VecDeque};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use oci_core::RuntimePath;
@@ -3589,6 +3602,7 @@ mod tests {
         killed: bool,
         last_resume: i32,
         info: Option<u8>,
+        info_value: Option<i64>,
         sigsys: (i32, i32),
         log: Vec<String>,
         fds: HashMap<i32, Vec<u8>>,
@@ -3610,6 +3624,7 @@ mod tests {
                 killed: false,
                 last_resume: 0,
                 info: None,
+                info_value: None,
                 sigsys: (1, -1),
                 log: Vec::new(),
                 fds: HashMap::new(),
@@ -3668,6 +3683,13 @@ mod tests {
         }
         fn syscall_info_op(&mut self) -> Option<u8> {
             self.info
+        }
+        fn syscall_info_exit_rval(&mut self) -> Option<i64> {
+            if self.info == Some(SYSCALL_INFO_EXIT) {
+                self.info_value
+            } else {
+                None
+            }
         }
         fn sigsys(&mut self) -> Result<(i32, i32), String> {
             Ok(self.sigsys)
@@ -4532,6 +4554,57 @@ mod tests {
         assert_eq!(session.tracee.syscallno, -1);
         assert_eq!(session.tracee.regs.x0(), -2);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn later_execve_eacces_uses_syscall_exit_when_x0_differs() {
+        assert!(later_execve_eacces(Some(-EACCES), None));
+        assert!(later_execve_eacces(Some(0), Some(-EACCES)));
+        assert!(later_execve_eacces(None, Some(-EACCES)));
+        assert!(!later_execve_eacces(Some(0), Some(-2)));
+        assert!(!later_execve_eacces(None, None));
+    }
+
+    #[test]
+    fn later_execve_syscall_info_eacces_starts_mapper() {
+        let (_root, paths) = rootfs();
+        let mut session = started(paths);
+        session.pending_execve = true;
+        session.pending_exec_image = Some(PendingExec {
+            host: PathBuf::from("/no/such/graft-later-exec"),
+            argv: vec![b"/bin/guest".to_vec()],
+            guest_elf: "/bin/guest".into(),
+            guest_host: PathBuf::from("/no/such/graft-later-guest"),
+            envp: Vec::new(),
+        });
+        session.tracee.regs.set_x0(0);
+        session.tracee.info = Some(SYSCALL_INFO_EXIT);
+        session.tracee.info_value = Some(-EACCES);
+        let err = session.on_exit().unwrap_err();
+        assert!(
+            err.contains("userspace exec"),
+            "mapper skip must not resume guest EACCES: {err}"
+        );
+    }
+
+    #[test]
+    fn later_execve_unreadable_image_is_error() {
+        let (_root, paths) = rootfs();
+        let mut session = started(paths);
+        session.pending_execve = true;
+        session.pending_exec_image = Some(PendingExec {
+            host: PathBuf::from("/no/such/graft-later-exec"),
+            argv: vec![b"/bin/guest".to_vec()],
+            guest_elf: "/bin/guest".into(),
+            guest_host: PathBuf::from("/no/such/graft-later-guest"),
+            envp: Vec::new(),
+        });
+        session.tracee.regs.set_x0(-EACCES);
+        let err = session.on_exit().unwrap_err();
+        assert!(
+            err.contains("userspace exec"),
+            "unreadable prepared image must not resume guest EACCES: {err}"
+        );
     }
 
     #[test]
