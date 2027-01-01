@@ -137,6 +137,7 @@ pub(crate) struct Session<T: SliceTracee> {
     cancel_awaiting_exit: bool,
     inject_next_entry: bool,
     logged_unknown: Vec<i32>,
+    logged_first_entry: bool,
     pub(crate) guest_started: bool,
     exe_guest: Vec<u8>,
     pending_exe: Option<Vec<u8>>,
@@ -286,6 +287,7 @@ impl<T: SliceTracee> Session<T> {
             cancel_awaiting_exit: false,
             inject_next_entry: false,
             logged_unknown: Vec::new(),
+            logged_first_entry: false,
             guest_started: false,
             exe_guest: Vec::new(),
             pending_exe: None,
@@ -668,8 +670,19 @@ impl<T: SliceTracee> Session<T> {
 
     fn on_syscall(&mut self) -> Result<(), String> {
         if self.is_entry()? {
-            if let Ok(regs) = self.tracee.get_regs() {
-                self.last_syscall = regs.x8();
+            let x8 = self.tracee.get_regs().ok().map(|regs| regs.x8());
+            let syscallno = self.tracee.get_syscallno().ok();
+            if let Some(nr) = x8 {
+                self.last_syscall = nr;
+            }
+            let execve = matches!(x8, Some(NR_EXECVE | NR_EXECVEAT))
+                || matches!(syscallno, Some(nr) if nr == NR_EXECVE as i32 || nr == NR_EXECVEAT as i32);
+            if !self.logged_first_entry || execve {
+                self.logged_first_entry = true;
+                eprintln!(
+                    "graft-ptrace: syscall-entry tid={} x8={:?} syscallno={:?} inject={}",
+                    self.current_tid, x8, syscallno, self.inject_next_entry
+                );
             }
             if self.inject_next_entry {
                 self.inject_next_entry = false;
