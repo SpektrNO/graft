@@ -137,7 +137,7 @@ pub(crate) struct Session<T: SliceTracee> {
     cancel_awaiting_exit: bool,
     inject_next_entry: bool,
     logged_unknown: Vec<i32>,
-    logged_first_entry: bool,
+    logged_entry_tids: HashSet<i32>,
     pub(crate) guest_started: bool,
     exe_guest: Vec<u8>,
     pending_exe: Option<Vec<u8>>,
@@ -287,7 +287,7 @@ impl<T: SliceTracee> Session<T> {
             cancel_awaiting_exit: false,
             inject_next_entry: false,
             logged_unknown: Vec::new(),
-            logged_first_entry: false,
+            logged_entry_tids: HashSet::new(),
             guest_started: false,
             exe_guest: Vec::new(),
             pending_exe: None,
@@ -355,6 +355,7 @@ impl<T: SliceTracee> Session<T> {
                 if matches!(status, WaitStatus::Exited(_) | WaitStatus::Killed(_)) {
                     continue;
                 }
+                eprintln!("graft-ptrace: unknown-stop tid={tid} status={status:?} event={event}");
                 self.tasks.note_unknown_stop(tid, status, event);
                 continue;
             }
@@ -677,8 +678,7 @@ impl<T: SliceTracee> Session<T> {
             }
             let execve = matches!(x8, Some(NR_EXECVE | NR_EXECVEAT))
                 || matches!(syscallno, Some(nr) if nr == NR_EXECVE as i32 || nr == NR_EXECVEAT as i32);
-            if !self.logged_first_entry || execve {
-                self.logged_first_entry = true;
+            if self.logged_entry_tids.insert(self.current_tid) || execve {
                 eprintln!(
                     "graft-ptrace: syscall-entry tid={} x8={:?} syscallno={:?} inject={}",
                     self.current_tid, x8, syscallno, self.inject_next_entry
@@ -751,6 +751,10 @@ impl<T: SliceTracee> Session<T> {
     fn on_new_task(&mut self, event: i32) -> Result<(), String> {
         use crate::sys::uapi::{PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK};
         let child = self.tracee.geteventmsg()? as i32;
+        eprintln!(
+            "graft-ptrace: new-task parent={} child={} event={}",
+            self.current_tid, child, event
+        );
         if child <= 0 {
             return Err("clone event reported no child tid".into());
         }
