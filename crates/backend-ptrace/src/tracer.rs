@@ -1581,6 +1581,12 @@ impl<T: SliceTracee> Session<T> {
                 Err(errno) => return self.cancel(-errno),
             }
         }
+        if nr == NR_EXECVE || nr == NR_EXECVEAT {
+            eprintln!(
+                "graft-ptrace: on_entry tid={} nr={} guest_started={}",
+                self.current_tid, nr, self.guest_started
+            );
+        }
         if nr == NR_OPENAT2 || nr == NR_EXECVEAT {
             return self.cancel(-crate::syscalls::ENOSYS);
         }
@@ -1635,18 +1641,37 @@ impl<T: SliceTracee> Session<T> {
     }
 
     fn on_execve(&mut self) -> Result<(), String> {
+        eprintln!("graft-ptrace: on_execve enter tid={}", self.current_tid);
         let mut regs = self.tracee.get_regs()?;
         let path = match self.read_path(untag(regs.regs[0])) {
             Ok(path) => path,
-            Err(errno) => return self.cancel(-errno),
+            Err(errno) => {
+                eprintln!(
+                    "graft-ptrace: on_execve tid={} read_path errno={}",
+                    self.current_tid, errno
+                );
+                return self.cancel(-errno);
+            }
         };
         let argv = match self.read_argv(untag(regs.regs[1])) {
             Ok(argv) => argv,
-            Err(errno) => return self.cancel(-errno),
+            Err(errno) => {
+                eprintln!(
+                    "graft-ptrace: on_execve tid={} read_argv errno={}",
+                    self.current_tid, errno
+                );
+                return self.cancel(-errno);
+            }
         };
         let envp = match self.read_argv(untag(regs.regs[2])) {
             Ok(envp) => envp,
-            Err(errno) => return self.cancel(-errno),
+            Err(errno) => {
+                eprintln!(
+                    "graft-ptrace: on_execve tid={} read_envp errno={}",
+                    self.current_tid, errno
+                );
+                return self.cancel(-errno);
+            }
         };
         match prepare_exec(&self.paths, &path, &argv) {
             Err(errno) => {
