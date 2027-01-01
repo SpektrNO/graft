@@ -65,7 +65,7 @@ After the rewrite, the process image the kernel started is the loader. `readlink
 
 A 16 KB kernel can reject a guest ELF whose `PT_LOAD` alignment is 4 KB. That result is a probe, not a mapper, in this slice. If loader `execve` returns `ENOEXEC`, Graft reports it and stops.
 
-The recorded phone returned `EACCES` for `execve` of a mode `755` file under Termux app storage. The initial start reuses the userspace mapper when the file the child was told to exec has no `PT_INTERP`. For a dynamic guest that file is the musl loader. The mapper must apply the loader’s `GLOB_DAT` and `JUMP_SLOT` relocations as well as `RELATIVE`; otherwise the start fails and the original `EACCES` is what the parent sees. The mapper maps those segments from the file and builds a kernel-like stack, including `AT_UID` through `AT_EGID`. A dynamic start also maps the guest and enters the loader as the interpreter, with `AT_PHDR` naming the guest and `AT_BASE` naming the loader. musl then uses that mapping instead of reserving a file range past the end of the guest, which raises `SIGBUS` if those pages are touched. Unlike `execve`, that start does not replace the address space. The musl loader replaces the thread pointer before the guest runs. The phone then faulted inside the leftover `linker64` after the guest RELRO `mprotect`, before the guest ran. The mapper therefore resets caught signals and unmaps `linker64` before the jump. Bionic stays mapped until that jump, because the graft child is still using it. The static guest never replaces the thread pointer. A later guest `execve` that returns `EACCES` uses that same mapping: a static image is mapped as the program, and a rewritten dynamic image maps the loader and the guest the way the first start does.
+The recorded phone returned `EACCES` for `execve` of a mode `755` file under Termux app storage. The initial start reuses the userspace mapper when the file the child was told to exec has no `PT_INTERP`. For a dynamic guest that file is the musl loader. The mapper must apply the loader’s `GLOB_DAT` and `JUMP_SLOT` relocations as well as `RELATIVE`; otherwise the start fails and the original `EACCES` is what the parent sees. The mapper maps those segments from the file and builds a kernel-like stack, including `AT_UID` through `AT_EGID`. A dynamic start also maps the guest and enters the loader as the interpreter, with `AT_PHDR` naming the guest and `AT_BASE` naming the loader. musl then uses that mapping instead of reserving a file range past the end of the guest, which raises `SIGBUS` if those pages are touched. Unlike `execve`, that start does not replace the address space. The musl loader replaces the thread pointer before the guest runs. The phone then faulted inside the leftover `linker64` after the guest RELRO `mprotect`, before the guest ran. The mapper therefore resets caught signals and unmaps `linker64` before the jump. Bionic stays mapped until that jump, because the graft child is still using it. The static guest never replaces the thread pointer. A later guest `execve` that returns `EACCES` uses that same mapping: a static image is mapped as the program, and a rewritten dynamic image maps the loader and the guest the way the first start does. The tracer starts that mapping when the register return or the syscall-exit value is `EACCES`. If the prepared image cannot be read or is not a static aarch64 ELF, Graft reports the error. It does not hand the original `EACCES` back to the guest.
 
 ## Examples you can run on a Linux host
 
@@ -111,7 +111,7 @@ Rebuild the guest with the command in `loader_exec_guest.c`.
 cargo test -p backend-ptrace --lib
 ```
 
-Expected: inspect, shebang, `--argv0`, scripted dynamic and static `execve`, `execveat` `-ENOSYS`, and `/proc/self/exe` tests pass. Real `exec` of the musl guest needs an aarch64 host.
+Expected: inspect, shebang, `--argv0`, scripted dynamic and static `execve`, `execveat` `-ENOSYS`, `/proc/self/exe`, and later `execve` `EACCES` intercept tests pass. Real `exec` of the musl guest needs an aarch64 host.
 
 ### A small Rust sketch of --argv0
 
@@ -191,6 +191,18 @@ The test installs the dynamic musl guest and loader, binds host `/proc`, starts 
 The guest prints `argv0=` and `exe=`. `argv0` must be the original guest name, not `/lib/ld-musl-aarch64.so.1`. `exe` must be `/bin/guest`. Those two checks show that `--argv0` and the remembered `/proc/self/exe` path both worked. If loader `execve` returns `ENOEXEC`, the test fails and prints the page size; this slice does not add a mapper.
 
 **Check.** The test reports `1 passed`. Save the output.
+
+### 8. Later exec after the shell starts
+
+The first start maps the guest when the child's `execve` returns `EACCES`. A later command such as Alpine `id` is a second `execve` from the running shell. That call is rewritten to the same musl loader. Why must the tracer start the later mapper from the syscall-exit value as well as from `x0`, and what should happen if the prepared loader file cannot be read?
+
+**Check.** If the tracer looks only at `x0` and that register is not `-EACCES`, the mapper never runs and ash prints `Permission denied`. The syscall-exit value is the other record of the failed call. An unreadable prepared image is a Graft error, not a guest `EACCES`. The phone rerun is:
+
+```bash
+./target/debug/graft --backend native run alpine:latest /bin/sh -c 'id -u; cat /etc/os-release'
+```
+
+That command should print `0` and an os-release line.
 
 ## Scope
 
