@@ -430,6 +430,7 @@ fn captured_runs_do_not_bind_the_terminal() {
         pull: false,
         detach: false,
         backend: crate::args::Backend::Proot,
+        debug: false,
         options: RunOptions::default(),
         binds: Vec::new(),
     };

@@ -57,6 +57,7 @@ Start with the workspace, then Phase 1 (pull and run with `proot`), then Phase 2
 27. [Threads, clone races, non-leader execve, and signals](ptrace-threads.md) — follow every TID, keep per-TID scratch, and deliver ordinary signals.
 28. [Unix sockets, SCM_RIGHTS, and openat2](ptrace-unix-sockets.md) — translate pathname sockets, rewrite `accept` to `accept4`, and keep procfs authoritative after fd passing.
 29. [CLI backend selection](cli-backend-select.md) — `--backend proot|native`, host checks, and foreground native `run`.
+30. [Sidecar file type, vfork, and a later native exec](ptrace-stat-mode-and-vfork.md) — keep `S_IFREG` when fake root patches mode, resume `VFORK_DONE`, and give a vfork child a private address space before the later mapper.
 
 ## What the workspace contains
 
