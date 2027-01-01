@@ -351,6 +351,9 @@ impl<T: SliceTracee> Session<T> {
         loop {
             self.deliver_forwarded()?;
             let (tid, status, event) = self.next_wait()?;
+            if event != 0 {
+                eprintln!("graft-ptrace: wait tid={tid} status={status:?} event={event}");
+            }
             if !self.tasks.contains(tid) {
                 if matches!(status, WaitStatus::Exited(_) | WaitStatus::Killed(_)) {
                     continue;
@@ -582,6 +585,10 @@ impl<T: SliceTracee> Session<T> {
         // arrive while the new TID is still running, so options wait for that
         // TID's first stop.
         if self.tasks.needs_options(self.current_tid) {
+            eprintln!(
+                "graft-ptrace: follow-tid tid={} sig={} event={}",
+                self.current_tid, sig, event
+            );
             self.tracee.follow_tid(self.current_tid)?;
             self.tasks.mark_options_applied(self.current_tid);
         }
@@ -654,6 +661,12 @@ impl<T: SliceTracee> Session<T> {
         }
         if sig == 4 || sig == 7 || sig == 11 {
             self.dump_fault(sig);
+        }
+        if sig == crate::sys::uapi::SIGTRAP {
+            eprintln!(
+                "graft-ptrace: sigtrap tid={} event={}",
+                self.current_tid, event
+            );
         }
         // A userspace start cannot raise PTRACE_EVENT_EXEC. The child stops
         // itself with SIGSTOP once the static image is mapped, then jumps.
@@ -1588,12 +1601,20 @@ impl<T: SliceTracee> Session<T> {
             self.clone_flags = decode_clone_flags(regs.regs[0]);
             self.tasks
                 .set_clone_flags(self.current_tid, self.clone_flags);
+            eprintln!(
+                "graft-ptrace: clone-entry tid={} flags={:#x}",
+                self.current_tid, regs.regs[0]
+            );
         }
         if nr == NR_CLONE3 {
             match self.read_clone3_flags(untag(regs.regs[0])) {
                 Ok(flags) => {
                     self.clone_flags = flags;
                     self.tasks.set_clone_flags(self.current_tid, flags);
+                    eprintln!(
+                        "graft-ptrace: clone3-entry tid={} flags={flags:?}",
+                        self.current_tid
+                    );
                 }
                 Err(errno) => return self.cancel(-errno),
             }
@@ -2529,6 +2550,13 @@ impl<T: SliceTracee> Session<T> {
         }
         if let Some(pending) = self.pending_unix.take() {
             self.finish_unix(pending)?;
+        }
+        if self.last_syscall == NR_CLONE || self.last_syscall == NR_CLONE3 {
+            let x0 = self.tracee.get_regs().ok().map(|regs| regs.x0());
+            eprintln!(
+                "graft-ptrace: clone-exit tid={} nr={} x0={x0:?}",
+                self.current_tid, self.last_syscall
+            );
         }
         if self.pending_execve {
             self.pending_execve = false;
@@ -3496,6 +3524,11 @@ mod real {
             (other, _) => return Err(format!("unexpected first wait: {other:?}")),
         }
         sys::set_options(child.pid(), TRACE_OPTIONS).map_err(|err| format!("setoptions: {err}"))?;
+        eprintln!(
+            "graft-ptrace: setoptions pid={} options={:#x}",
+            child.pid(),
+            TRACE_OPTIONS
+        );
         let _signals = sys::forward::SignalGuard::install()
             .map_err(|err| format!("signal handlers: {err}"))?;
         let leader = child.pid();
