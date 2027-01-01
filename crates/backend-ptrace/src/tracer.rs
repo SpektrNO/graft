@@ -1073,6 +1073,246 @@ impl<T: SliceTracee> Session<T> {
         Ok(())
     }
 
+    /// Give a vfork child its own address space before the later mapper runs.
+    /// Until kernel `execve` or exit, the child shares the parent shell.
+    /// Mapping the new image into that share destroys the parent. Executing
+    /// `/system/bin/linker64` succeeds on the phone, releases the parent, and
+    /// leaves the child stopped with a private address space.
+    fn detach_vfork_share(&mut self) -> Result<(), String> {
+        let vfork = self
+            .tasks
+            .get(self.current_tid)
+            .map(|rec| rec.clone_flags.vfork)
+            .unwrap_or(false);
+        if !vfork {
+            return Ok(());
+        }
+        eprintln!("graft-ptrace: vfork-detach tid={}", self.current_tid);
+        let slot = self
+            .scratch_slot()
+            .ok_or_else(|| "userspace exec: scratch mapping is missing".to_string())?;
+        let path = b"/system/bin/linker64\0";
+        self.tracee.write_mem(slot, path)?;
+        let argv_at = slot + 32;
+        let mut argv = [0u8; 16];
+        argv[..8].copy_from_slice(&slot.to_le_bytes());
+        self.tracee.write_mem(argv_at, &argv)?;
+        let child = self.current_tid;
+        let rc = self.inject_exec(slot, argv_at)?;
+        if rc < 0 {
+            return Err(format!("userspace exec: vfork detach failed: {rc}"));
+        }
+        self.current_tid = child;
+        self.tracee.set_tid(child);
+        self.scratch = None;
+        self.scratch_len = 0;
+        self.expecting_exit = false;
+        eprintln!("graft-ptrace: vfork-detach exec-ok tid={child}");
+        self.wait_syscall_entry()?;
+        self.inject_scratch_at_entry()?;
+        if let Some(flags) = self.tasks.get(child).map(|rec| rec.clone_flags) {
+            self.tasks.set_clone_flags(
+                child,
+                crate::tasks::CloneFlags {
+                    vfork: false,
+                    ..flags
+                },
+            );
+        }
+        self.clone_flags.vfork = false;
+        Ok(())
+    }
+
+    fn queue_other_stop(
+        &mut self,
+        child: i32,
+        tid: i32,
+        status: WaitStatus,
+        event: i32,
+    ) -> Result<(), String> {
+        if tid == child {
+            return Ok(());
+        }
+        if self.tasks.contains(tid) {
+            self.queued.push_back((tid, status, event));
+        } else if !matches!(status, WaitStatus::Exited(_) | WaitStatus::Killed(_)) {
+            self.tasks.note_unknown_stop(tid, status, event);
+        }
+        Ok(())
+    }
+
+    fn inject_exec(&mut self, path: u64, argv: u64) -> Result<i64, String> {
+        use crate::sys::uapi::{PTRACE_EVENT_EXEC, PTRACE_EVENT_EXIT, SIGSYS, SYSCALL_STOP};
+        let mut regs = self.tracee.get_regs()?;
+        regs.pc = regs.pc.wrapping_sub(4);
+        regs.regs[0] = path;
+        regs.regs[1] = argv;
+        regs.regs[2] = 0;
+        regs.regs[8] = NR_EXECVE;
+        self.tracee.set_regs(&regs)?;
+        self.tracee.set_syscallno(NR_EXECVE as i32)?;
+        let child = self.current_tid;
+        self.tracee.resume(0)?;
+        loop {
+            let (tid, status, event) = self.tracee.wait_any()?;
+            if tid != child {
+                self.queue_other_stop(child, tid, status, event)?;
+                continue;
+            }
+            self.tracee.set_tid(child);
+            match status {
+                WaitStatus::Stopped(_) if event == PTRACE_EVENT_EXEC => {
+                    self.expecting_exit = false;
+                    return Ok(0);
+                }
+                WaitStatus::Stopped(sig) if sig == SYSCALL_STOP => {
+                    if self.is_entry()? {
+                        self.tracee.resume(0)?;
+                        continue;
+                    }
+                    let rc = self.tracee.get_regs()?.x0();
+                    eprintln!("graft-ptrace: vfork-detach exec-exit tid={child} rc={rc}");
+                    if rc < 0 {
+                        return Ok(rc);
+                    }
+                    // A successful exec reports PTRACE_EVENT_EXEC. Keep waiting
+                    // if a syscall-exit stop arrives first.
+                    self.tracee.resume(0)?;
+                }
+                WaitStatus::Stopped(_) if event == PTRACE_EVENT_EXIT => {
+                    self.tracee.resume(0)?;
+                    return Err("guest exited during vfork detach".into());
+                }
+                WaitStatus::Stopped(sig) if sig == SIGSYS => {
+                    return Err("userspace exec: vfork detach raised SIGSYS".into());
+                }
+                WaitStatus::Exited(code) => {
+                    return Err(format!("guest exited during vfork detach: {code}"));
+                }
+                WaitStatus::Killed(sig) => {
+                    return Err(format!("guest killed during vfork detach: {sig}"));
+                }
+                WaitStatus::Stopped(sig) => {
+                    eprintln!(
+                        "graft-ptrace: vfork-detach stop tid={child} sig={sig} event={event}"
+                    );
+                    self.tracee.resume(if sig == crate::sys::uapi::SIGTRAP {
+                        0
+                    } else {
+                        sig
+                    })?;
+                }
+            }
+        }
+    }
+
+    fn wait_syscall_entry(&mut self) -> Result<(), String> {
+        use crate::sys::uapi::{PTRACE_EVENT_EXIT, SYSCALL_STOP};
+        let child = self.current_tid;
+        self.tracee.resume(0)?;
+        loop {
+            let (tid, status, event) = self.tracee.wait_any()?;
+            if tid != child {
+                self.queue_other_stop(child, tid, status, event)?;
+                continue;
+            }
+            self.tracee.set_tid(child);
+            match status {
+                WaitStatus::Stopped(sig) if sig == SYSCALL_STOP => {
+                    if self.is_entry()? {
+                        return Ok(());
+                    }
+                    self.tracee.resume(0)?;
+                }
+                WaitStatus::Stopped(_) if event == PTRACE_EVENT_EXIT => {
+                    self.tracee.resume(0)?;
+                    return Err("guest exited before vfork map".into());
+                }
+                WaitStatus::Exited(code) => {
+                    return Err(format!("guest exited before vfork map: {code}"));
+                }
+                WaitStatus::Killed(sig) => {
+                    return Err(format!("guest killed before vfork map: {sig}"));
+                }
+                WaitStatus::Stopped(sig) => {
+                    eprintln!(
+                        "graft-ptrace: vfork-detach pre-map stop tid={child} sig={sig} event={event}"
+                    );
+                    self.tracee.resume(0)?;
+                }
+            }
+        }
+    }
+
+    /// Replace the new program's first syscall with scratch `mmap`.
+    /// The tracee is stopped at syscall entry. Leave it at that mmap exit so
+    /// the later mapper can inject from a syscall stop.
+    fn inject_scratch_at_entry(&mut self) -> Result<(), String> {
+        use crate::scratch::{MAP_PRIVATE_ANON, NR_MMAP, PROT_READ_WRITE};
+        use crate::sys::uapi::{SIGSYS, SYSCALL_STOP};
+        let mut regs = self.tracee.get_regs()?;
+        regs.regs[0] = 0;
+        regs.regs[1] = crate::scratch::MAP_LEN;
+        regs.regs[2] = PROT_READ_WRITE;
+        regs.regs[3] = MAP_PRIVATE_ANON;
+        regs.regs[4] = u64::MAX;
+        regs.regs[5] = 0;
+        regs.regs[8] = NR_MMAP as u64;
+        self.tracee.set_regs(&regs)?;
+        self.tracee.set_syscallno(NR_MMAP)?;
+        let child = self.current_tid;
+        self.tracee.resume(0)?;
+        loop {
+            let (tid, status, event) = self.tracee.wait_any()?;
+            if tid != child {
+                self.queue_other_stop(child, tid, status, event)?;
+                continue;
+            }
+            self.tracee.set_tid(child);
+            match status {
+                WaitStatus::Stopped(sig) if sig == SYSCALL_STOP => {
+                    if self.is_entry()? {
+                        self.tracee.resume(0)?;
+                        continue;
+                    }
+                    break;
+                }
+                WaitStatus::Stopped(sig) if sig == SIGSYS => {
+                    return Err("userspace exec: vfork scratch mmap raised SIGSYS".into());
+                }
+                WaitStatus::Exited(code) => {
+                    return Err(format!("guest exited during vfork scratch mmap: {code}"));
+                }
+                WaitStatus::Killed(sig) => {
+                    return Err(format!("guest killed during vfork scratch mmap: {sig}"));
+                }
+                WaitStatus::Stopped(sig) => {
+                    self.tracee.resume(sig)?;
+                }
+            }
+        }
+        let mapped = self.tracee.get_regs()?.x0();
+        if mapped < 0 {
+            return Err(format!(
+                "userspace exec: vfork scratch mmap failed: {mapped}"
+            ));
+        }
+        self.scratch = Some(mapped as u64);
+        self.scratch_len = crate::scratch::MAP_LEN;
+        self.expecting_exit = false;
+        eprintln!("graft-ptrace: vfork-detach scratch tid={child} base={mapped:#x}");
+        Ok(())
+    }
+
+    fn keep_session_leader(&mut self) {
+        // A vfork or fork child is its own process. Making it the session
+        // leader ends the run when that child exits, and the shell never
+        // reaches the next command.
+        if self.current_tgid == self.leader {
+            self.leader = self.current_tid;
+        }
+    }
+
     /// Start the prepared image when the kernel refuses `execve` with `EACCES`.
     /// The recorded phone denies `execve` of app-data files, including a later
     /// guest `execve`. The initial start already maps that case; a later call
@@ -1091,6 +1331,7 @@ impl<T: SliceTracee> Session<T> {
         if !crate::elf::userspace_startable(&bytes) {
             return Err("userspace exec: prepared image is not a static aarch64 ELF".into());
         }
+        self.detach_vfork_share()?;
         self.reap_siblings()?;
         let (entry, sp) = if crate::exec::maps_guest_with_loader(&image.host, &image.guest_host) {
             self.load_dynamic_image(image, &bytes)?
@@ -1105,7 +1346,7 @@ impl<T: SliceTracee> Session<T> {
         let tgid = self.current_tgid;
         // The kernel did not run `execve`, so the survivor keeps its own TID.
         self.tasks.drop_siblings(self.current_tid, tgid);
-        self.leader = self.current_tid;
+        self.keep_session_leader();
         self.scratch = None;
         self.scratch_len = 0;
         self.guest_started = true;
@@ -4178,6 +4419,50 @@ mod tests {
             .on_stop(5, crate::sys::uapi::PTRACE_EVENT_VFORK_DONE)
             .unwrap();
         assert_eq!(session.tracee.last_resume, 0);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn child_userspace_start_keeps_the_shell_leader() {
+        let (_root, paths) = rootfs();
+        let mut session = started(paths);
+        session.leader = 1;
+        session.current_tid = 2;
+        session.current_tgid = 2;
+        session.keep_session_leader();
+        assert_eq!(session.leader, 1);
+        session.current_tid = 4;
+        session.current_tgid = 1;
+        session.keep_session_leader();
+        assert_eq!(session.leader, 4);
+    }
+
+    #[test]
+    fn vfork_child_without_scratch_does_not_map_the_shared_image() {
+        let (root, paths) = rootfs();
+        let mut session = started(paths);
+        session
+            .tasks
+            .on_new_task(1, 2, decode_clone_flags(crate::tasks::CLONE_VFORK));
+        session.current_tid = 2;
+        session.current_tgid = 2;
+        session.scratch = None;
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/ld-musl-aarch64.so.1");
+        let err = session
+            .userspace_exec(&PendingExec {
+                host: fixture.clone(),
+                argv: vec![b"/lib/ld-musl-aarch64.so.1".to_vec()],
+                guest_elf: "/bin/guest".into(),
+                guest_host: fixture,
+                envp: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(
+            err.contains("scratch mapping is missing"),
+            "vfork child must detach before mapping: {err}"
+        );
+        assert_eq!(session.leader, 1);
         let _ = fs::remove_dir_all(root);
     }
 
