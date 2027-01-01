@@ -1045,6 +1045,12 @@ impl<T: SliceTracee> Session<T> {
     /// A rewritten dynamic exec maps the loader and the guest, matching the
     /// first start. A static exec still maps only the program.
     fn userspace_exec(&mut self, image: &PendingExec) -> Result<bool, String> {
+        eprintln!(
+            "graft-ptrace: userspace_exec tid={} host={} guest_host={}",
+            self.current_tid,
+            image.host.display(),
+            image.guest_host.display()
+        );
         let bytes = std::fs::read(&image.host)
             .map_err(|err| format!("userspace exec: {}: {err}", image.host.display()))?;
         if !crate::elf::userspace_startable(&bytes) {
@@ -1643,7 +1649,15 @@ impl<T: SliceTracee> Session<T> {
             Err(errno) => return self.cancel(-errno),
         };
         match prepare_exec(&self.paths, &path, &argv) {
-            Err(errno) => self.cancel(errno),
+            Err(errno) => {
+                eprintln!(
+                    "graft-ptrace: on_execve tid={} path={} cancel errno={}",
+                    self.current_tid,
+                    String::from_utf8_lossy(&path),
+                    -errno
+                );
+                self.cancel(errno)
+            }
             Ok(prepared) => {
                 let mut host = prepared.host_prog.as_os_str().as_bytes().to_vec();
                 if host.len() >= PATH_MAX {
@@ -1674,6 +1688,12 @@ impl<T: SliceTracee> Session<T> {
                 regs.regs[1] = argv_at;
                 self.tracee.set_regs(&regs)?;
                 self.pending_exe = Some(prepared.guest_elf.clone().into_bytes());
+                eprintln!(
+                    "graft-ptrace: on_execve tid={} guest={} host={}",
+                    self.current_tid,
+                    prepared.guest_elf,
+                    prepared.host_prog.display()
+                );
                 self.pending_exec_image = Some(PendingExec {
                     host: prepared.host_prog,
                     argv: prepared.argv,
@@ -2472,7 +2492,13 @@ impl<T: SliceTracee> Session<T> {
             self.pending_execve = false;
             let x0 = self.tracee.get_regs().ok().map(|regs| regs.x0());
             let exit_rval = self.tracee.syscall_info_exit_rval();
-            if later_execve_eacces(x0, exit_rval) {
+            let eacces = later_execve_eacces(x0, exit_rval);
+            eprintln!(
+                "graft-ptrace: on_exit execve tid={} x0={x0:?} exit_rval={exit_rval:?} eacces={eacces} image={}",
+                self.current_tid,
+                self.pending_exec_image.is_some()
+            );
+            if eacces {
                 if let Some(image) = self.pending_exec_image.take() {
                     self.pending_exe = None;
                     if self.userspace_exec(&image)? {
