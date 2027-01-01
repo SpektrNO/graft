@@ -170,6 +170,18 @@ pub fn parse_shebang(bytes: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), Inspect
     Ok((interpreter, argument))
 }
 
+/// Rebuild the guest argv a kernel interpreter start would see.
+/// The rewrite is `[loader, "--argv0", argv0, program, args...]`.
+pub fn interpreter_stack_argv(rewritten: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+    if rewritten.len() < 4 || rewritten[1] != b"--argv0" {
+        return None;
+    }
+    let mut out = Vec::with_capacity(rewritten.len().saturating_sub(3));
+    out.push(rewritten[2].clone());
+    out.extend(rewritten[4..].iter().cloned());
+    Some(out)
+}
+
 /// Build `[interp, "--argv0", original_argv0, program, args...]`.
 pub fn rewrite_argv(interp: &[u8], program: &[u8], original: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let argv0 = original
@@ -400,5 +412,10 @@ mod tests {
                 b"echo".to_vec(),
             ]
         );
+        assert_eq!(
+            interpreter_stack_argv(&argv).unwrap(),
+            vec![b"sh".to_vec(), b"-c".to_vec(), b"echo".to_vec()]
+        );
+        assert!(interpreter_stack_argv(&[b"sh".to_vec()]).is_none());
     }
 }

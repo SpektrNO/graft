@@ -105,6 +105,13 @@ fn path_is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// True when a prepared exec rewrote a dynamic guest onto a different loader file.
+/// The first start maps that guest with the loader. A later `EACCES` start must
+/// do the same, or a dynamic command after `/bin/sh` never runs.
+pub fn maps_guest_with_loader(host_prog: &Path, guest_host: &Path) -> bool {
+    host_prog != guest_host
+}
+
 /// Join a relative entrypoint to `cwd`, matching the path slice.
 pub fn entrypoint_path(argv0: &str, cwd: &str) -> Vec<u8> {
     if argv0.starts_with('/') {
@@ -295,6 +302,34 @@ mod tests {
         assert_eq!(prepared.guest_elf, "/bin/guest");
         let loader = fs::read(&prepared.host_prog).unwrap();
         assert!(crate::elf::userspace_startable(&loader));
+        let guest_host = paths
+            .resolve(prepared.guest_elf.as_bytes(), Follow::FollowLast)
+            .unwrap()
+            .host;
+        assert!(maps_guest_with_loader(&prepared.host_prog, &guest_host));
+        assert!(!crate::elf::userspace_startable(
+            &fs::read(&guest_host).unwrap()
+        ));
+        assert_eq!(
+            crate::elf::interpreter_stack_argv(&prepared.argv).unwrap(),
+            vec![b"/bin/guest".to_vec()]
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn later_static_start_maps_only_the_program() {
+        let (root, paths) = root();
+        write_exec(&root.join("bin/guest"), &static_elf());
+        let prepared = prepare_exec(&paths, b"/bin/guest", &[b"/bin/guest".to_vec()]).unwrap();
+        assert!(!maps_guest_with_loader(
+            &prepared.host_prog,
+            &prepared.host_prog
+        ));
+        assert!(crate::elf::userspace_startable(
+            &fs::read(&prepared.host_prog).unwrap()
+        ));
+        assert!(crate::elf::interpreter_stack_argv(&prepared.argv).is_none());
         let _ = fs::remove_dir_all(root);
     }
 

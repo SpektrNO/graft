@@ -14,7 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use oci_core::{sidecar_key, RuntimePath, SidecarIndex, SidecarRecord};
+use oci_core::{sidecar_key, Follow, RuntimePath, SidecarIndex, SidecarRecord};
 use runtime_api::RuntimeSpec;
 
 use crate::creds::{is_cap, is_getter, is_setter, VirtualCreds};
@@ -180,6 +180,13 @@ struct PendingExec {
     host: PathBuf,
     argv: Vec<Vec<u8>>,
     guest_elf: String,
+    guest_host: PathBuf,
+    envp: Vec<Vec<u8>>,
+}
+
+struct MappedFile {
+    bias: u64,
+    entry: u64,
 }
 
 struct StatPatch {
@@ -1027,10 +1034,12 @@ impl<T: SliceTracee> Session<T> {
         Ok(())
     }
 
-    /// Start a static image when the kernel refuses `execve` with `EACCES`.
+    /// Start the prepared image when the kernel refuses `execve` with `EACCES`.
     /// The recorded phone denies `execve` of app-data files, including a later
     /// guest `execve`. The initial start already maps that case; a later call
     /// must do the same or the surviving thread exits and the leader spins.
+    /// A rewritten dynamic exec maps the loader and the guest, matching the
+    /// first start. A static exec still maps only the program.
     fn userspace_exec(&mut self, image: &PendingExec) -> Result<bool, String> {
         let bytes = match std::fs::read(&image.host) {
             Ok(bytes) => bytes,
@@ -1040,7 +1049,11 @@ impl<T: SliceTracee> Session<T> {
             return Ok(false);
         }
         self.reap_siblings()?;
-        let (entry, sp) = self.load_static_image(&image.host, &bytes, &image.argv)?;
+        let (entry, sp) = if crate::exec::maps_guest_with_loader(&image.host, &image.guest_host) {
+            self.load_dynamic_image(image, &bytes)?
+        } else {
+            self.load_static_image(&image.host, &bytes, &image.argv)?
+        };
         let mut regs = self.tracee.get_regs()?;
         regs.pc = entry;
         regs.sp = sp;
@@ -1069,6 +1082,50 @@ impl<T: SliceTracee> Session<T> {
         bytes: &[u8],
         argv: &[Vec<u8>],
     ) -> Result<(u64, u64), String> {
+        let mapped = self.map_file_image(host, bytes)?;
+        self.apply_relative_relocs(bytes, mapped.bias)?;
+        let page = page_size_bytes();
+        let entry = mapped.entry.wrapping_add(mapped.bias);
+        let sp = self.build_guest_stack(argv, page, entry)?;
+        Ok((entry, sp))
+    }
+
+    /// Map the rewritten loader and the guest, then enter the loader as the
+    /// interpreter. This is the first-start dynamic mapping, applied later.
+    fn load_dynamic_image(
+        &mut self,
+        image: &PendingExec,
+        loader_bytes: &[u8],
+    ) -> Result<(u64, u64), String> {
+        let guest_bytes = std::fs::read(&image.guest_host)
+            .map_err(|err| format!("userspace exec guest: {err}"))?;
+        let loader = self.map_file_image(&image.host, loader_bytes)?;
+        self.apply_loader_relocs(loader_bytes, loader.bias)?;
+        let guest = self.map_file_image(&image.guest_host, &guest_bytes)?;
+        let stack_argv = crate::elf::interpreter_stack_argv(&image.argv).ok_or_else(|| {
+            "userspace exec: rewritten argv is not an interpreter start".to_string()
+        })?;
+        let execfn = image
+            .argv
+            .get(3)
+            .cloned()
+            .unwrap_or_else(|| image.guest_elf.as_bytes().to_vec());
+        let page = page_size_bytes();
+        let sp = self.build_dynamic_stack(
+            &stack_argv,
+            &image.envp,
+            &execfn,
+            page,
+            &guest_bytes,
+            guest.bias,
+            loader.bias,
+            guest.entry.wrapping_add(guest.bias),
+        )?;
+        self.reset_caught_signals()?;
+        Ok((loader.entry.wrapping_add(loader.bias), sp))
+    }
+
+    fn map_file_image(&mut self, host: &Path, bytes: &[u8]) -> Result<MappedFile, String> {
         let page = page_size_bytes();
         if bytes.len() < 64 {
             return Err("userspace exec: short ELF".into());
@@ -1174,9 +1231,7 @@ impl<T: SliceTracee> Session<T> {
             }
         }
         let _ = self.inject_call(57, [fd as u64, 0, 0, 0, 0, 0])?;
-        self.apply_relative_relocs(bytes, bias)?;
-        let sp = self.build_guest_stack(argv, page, entry.wrapping_add(bias))?;
-        Ok((entry.wrapping_add(bias), sp))
+        Ok(MappedFile { bias, entry })
     }
 
     fn apply_relative_relocs(&mut self, bytes: &[u8], bias: u64) -> Result<(), String> {
@@ -1290,6 +1345,205 @@ impl<T: SliceTracee> Session<T> {
         Ok(sp)
     }
 
+    fn apply_loader_relocs(&mut self, bytes: &[u8], bias: u64) -> Result<(), String> {
+        let dyns = dynamic_tags(bytes)?;
+        let Some(dyns) = dyns else {
+            return Ok(());
+        };
+        if dyns.relaent != 24 || (dyns.syment != 0 && dyns.syment != 24) {
+            return Err("userspace exec: unexpected reloc entry size".into());
+        }
+        if dyns.rela != 0 && dyns.relasz != 0 {
+            self.apply_rela_table(bytes, dyns.rela, dyns.relasz, bias, &dyns)?;
+        }
+        if dyns.jmprel != 0 && dyns.pltrelsz != 0 {
+            self.apply_rela_table(bytes, dyns.jmprel, dyns.pltrelsz, bias, &dyns)?;
+        }
+        Ok(())
+    }
+
+    fn apply_rela_table(
+        &mut self,
+        bytes: &[u8],
+        table: u64,
+        size: u64,
+        bias: u64,
+        dyns: &DynamicTags,
+    ) -> Result<(), String> {
+        let mut cursor = 0u64;
+        while cursor + 24 <= size {
+            let file_at = vaddr_file_offset(bytes, table + cursor)
+                .ok_or_else(|| "userspace exec: relocation is not in the file".to_string())?;
+            if file_at + 24 > bytes.len() {
+                return Err("userspace exec: truncated relocation".into());
+            }
+            let r_offset = u64::from_le_bytes(bytes[file_at..file_at + 8].try_into().unwrap());
+            let r_info = u64::from_le_bytes(bytes[file_at + 8..file_at + 16].try_into().unwrap());
+            let r_addend =
+                u64::from_le_bytes(bytes[file_at + 16..file_at + 24].try_into().unwrap());
+            let r_type = (r_info & 0xffff_ffff) as u32;
+            let value = match r_type {
+                1027 => bias.wrapping_add(r_addend),
+                257 | 1025 | 1026 => {
+                    let sym = (r_info >> 32) as u32;
+                    loader_symbol(bytes, dyns, sym)?
+                        .wrapping_add(r_addend)
+                        .wrapping_add(bias)
+                }
+                _ => return Err(format!("userspace exec: unsupported reloc {r_type}")),
+            };
+            self.tracee
+                .write_mem(r_offset.wrapping_add(bias), &value.to_le_bytes())?;
+            cursor += 24;
+        }
+        Ok(())
+    }
+
+    fn build_dynamic_stack(
+        &mut self,
+        argv: &[Vec<u8>],
+        envp: &[Vec<u8>],
+        execfn: &[u8],
+        page: u64,
+        guest_bytes: &[u8],
+        guest_bias: u64,
+        loader_bias: u64,
+        guest_entry: u64,
+    ) -> Result<u64, String> {
+        let stack_len = 256 * 1024u64;
+        let stack = self.inject_call(222, [0, stack_len, 3, 0x22, u64::MAX, 0])?;
+        if stack < 0 {
+            return Err(format!("userspace exec stack mmap failed: {stack}"));
+        }
+        let stack = stack as u64;
+        let stack_end = stack + stack_len;
+        let mut cursor = stack_end;
+        cursor -= 16;
+        let random = cursor;
+        let mut random_bytes = [0u8; 16];
+        for (i, byte) in random_bytes.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(17).wrapping_add(3);
+        }
+        self.tracee.write_mem(random, &random_bytes)?;
+        let mut argv_addrs = Vec::new();
+        for arg in argv.iter().rev() {
+            cursor = self.push_stack_bytes(&mut cursor, stack, arg)?;
+            argv_addrs.push(cursor);
+        }
+        argv_addrs.reverse();
+        let mut env_addrs = Vec::new();
+        for env in envp.iter().rev() {
+            cursor = self.push_stack_bytes(&mut cursor, stack, env)?;
+            env_addrs.push(cursor);
+        }
+        env_addrs.reverse();
+        let execfn_addr = self.push_stack_bytes(&mut cursor, stack, execfn)?;
+        cursor &= !0xf;
+        let words = 1 + argv_addrs.len() as u64 + 1 + env_addrs.len() as u64 + 1 + 36;
+        let table_bytes = words * 8;
+        if cursor < stack + table_bytes {
+            return Err("userspace exec: stack is too small".into());
+        }
+        cursor -= table_bytes;
+        cursor &= !0xf;
+        let sp = cursor;
+        let mut slot = cursor;
+        self.tracee
+            .write_mem(slot, &(argv_addrs.len() as u64).to_le_bytes())?;
+        slot += 8;
+        for addr in argv_addrs {
+            self.tracee.write_mem(slot, &addr.to_le_bytes())?;
+            slot += 8;
+        }
+        self.tracee.write_mem(slot, &0u64.to_le_bytes())?;
+        slot += 8;
+        for addr in env_addrs {
+            self.tracee.write_mem(slot, &addr.to_le_bytes())?;
+            slot += 8;
+        }
+        self.tracee.write_mem(slot, &0u64.to_le_bytes())?;
+        slot += 8;
+        if guest_bytes.len() < 64 {
+            return Err("userspace exec: short guest ELF".into());
+        }
+        let phdr = phdr_addr(guest_bytes, guest_bias);
+        let aux = [
+            (6u64, page),
+            (3, phdr),
+            (
+                4,
+                u16::from_le_bytes(guest_bytes[54..56].try_into().unwrap()) as u64,
+            ),
+            (
+                5,
+                u16::from_le_bytes(guest_bytes[56..58].try_into().unwrap()) as u64,
+            ),
+            (7, loader_bias),
+            (9, guest_entry),
+            (11, self.inject_id(174)?),
+            (12, self.inject_id(175)?),
+            (13, self.inject_id(176)?),
+            (14, self.inject_id(177)?),
+            (16, tracee_auxv(self.current_tid, 16).unwrap_or(0)),
+            (17, tracee_auxv(self.current_tid, 17).unwrap_or(100)),
+            (23, 0),
+            (25, random),
+            (31, execfn_addr),
+            (33, tracee_auxv(self.current_tid, 33).unwrap_or(0)),
+            (0, 0),
+        ];
+        for (tag, val) in aux {
+            self.tracee.write_mem(slot, &tag.to_le_bytes())?;
+            self.tracee.write_mem(slot + 8, &val.to_le_bytes())?;
+            slot += 16;
+        }
+        let _ = slot;
+        Ok(sp)
+    }
+
+    fn push_stack_bytes(
+        &mut self,
+        cursor: &mut u64,
+        stack: u64,
+        bytes: &[u8],
+    ) -> Result<u64, String> {
+        let mut owned = bytes.to_vec();
+        owned.push(0);
+        if *cursor < stack + owned.len() as u64 {
+            return Err("userspace exec: stack overflow".into());
+        }
+        *cursor -= owned.len() as u64;
+        self.tracee.write_mem(*cursor, &owned)?;
+        Ok(*cursor)
+    }
+
+    fn inject_id(&mut self, nr: u64) -> Result<u64, String> {
+        let value = self.inject_call(nr, [0, 0, 0, 0, 0, 0])?;
+        if value < 0 {
+            Ok(0)
+        } else {
+            Ok(value as u64)
+        }
+    }
+
+    fn reset_caught_signals(&mut self) -> Result<(), String> {
+        let slot = self
+            .scratch_slot()
+            .ok_or_else(|| "userspace exec: scratch mapping is missing".to_string())?;
+        let default_action = [0u8; 32];
+        self.tracee.write_mem(slot, &default_action)?;
+        for sig in 1u64..=64 {
+            if sig == 9 || sig == 19 {
+                continue;
+            }
+            let rc = self.inject_call(134, [sig, slot, 0, 8, 0, 0])?;
+            if rc < 0 {
+                return Err(format!("userspace exec sigaction {sig} failed: {rc}"));
+            }
+        }
+        Ok(())
+    }
+
     fn on_entry(&mut self) -> Result<(), String> {
         let regs = self.tracee.get_regs()?;
         let nr = regs.x8();
@@ -1382,6 +1636,10 @@ impl<T: SliceTracee> Session<T> {
             Ok(argv) => argv,
             Err(errno) => return self.cancel(-errno),
         };
+        let envp = match self.read_argv(untag(regs.regs[2])) {
+            Ok(envp) => envp,
+            Err(errno) => return self.cancel(-errno),
+        };
         match prepare_exec(&self.paths, &path, &argv) {
             Err(errno) => self.cancel(errno),
             Ok(prepared) => {
@@ -1396,6 +1654,13 @@ impl<T: SliceTracee> Session<T> {
                     // Inject mmap and replay this execve entry once the slot fits.
                     return self.grow_scratch(need.max(crate::scratch::MAP_LEN));
                 }
+                let guest_host = match self
+                    .paths
+                    .resolve(prepared.guest_elf.as_bytes(), Follow::FollowLast)
+                {
+                    Ok(resolved) => resolved.host,
+                    Err(errno) => return self.cancel(-(errno as i64)),
+                };
                 let slot = self
                     .scratch_slot()
                     .ok_or_else(|| "scratch mapping is missing".to_string())?;
@@ -1411,6 +1676,8 @@ impl<T: SliceTracee> Session<T> {
                     host: prepared.host_prog,
                     argv: prepared.argv,
                     guest_elf: prepared.guest_elf,
+                    guest_host,
+                    envp,
                 });
                 self.pending_execve = true;
                 self.tracee.resume(0)
@@ -2848,6 +3115,170 @@ fn align8(value: u64) -> u64 {
 fn align_map(need: u64) -> u64 {
     let slot = crate::scratch::SLOT_SIZE;
     need.div_ceil(slot) * slot
+}
+
+struct DynamicTags {
+    rela: u64,
+    relasz: u64,
+    relaent: u64,
+    jmprel: u64,
+    pltrelsz: u64,
+    symtab: u64,
+    strtab: u64,
+    syment: u64,
+}
+
+fn dynamic_tags(bytes: &[u8]) -> Result<Option<DynamicTags>, String> {
+    if bytes.len() < 64 {
+        return Err("userspace exec: short ELF".into());
+    }
+    let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let phentsize = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+    let mut dyn_vaddr = None;
+    let mut dyn_size = 0u64;
+    for index in 0..phnum {
+        let off = phoff + index * phentsize;
+        if off + 56 > bytes.len() {
+            return Err("userspace exec: truncated program header".into());
+        }
+        let p_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if p_type == 2 {
+            dyn_vaddr = Some(u64::from_le_bytes(
+                bytes[off + 16..off + 24].try_into().unwrap(),
+            ));
+            dyn_size = u64::from_le_bytes(bytes[off + 40..off + 48].try_into().unwrap());
+        }
+    }
+    let Some(dyn_vaddr) = dyn_vaddr else {
+        return Ok(None);
+    };
+    let mut tags = DynamicTags {
+        rela: 0,
+        relasz: 0,
+        relaent: 24,
+        jmprel: 0,
+        pltrelsz: 0,
+        symtab: 0,
+        strtab: 0,
+        syment: 24,
+    };
+    let mut off = 0u64;
+    while off + 16 <= dyn_size {
+        let file_at = vaddr_file_offset(bytes, dyn_vaddr + off)
+            .ok_or_else(|| "userspace exec: dynamic table is not in the file".to_string())?;
+        if file_at + 16 > bytes.len() {
+            return Err("userspace exec: truncated dynamic table".into());
+        }
+        let tag = u64::from_le_bytes(bytes[file_at..file_at + 8].try_into().unwrap());
+        let val = u64::from_le_bytes(bytes[file_at + 8..file_at + 16].try_into().unwrap());
+        match tag {
+            0 => break,
+            2 => tags.pltrelsz = val,
+            5 => tags.strtab = val,
+            6 => tags.symtab = val,
+            7 => tags.rela = val,
+            8 => tags.relasz = val,
+            9 => tags.relaent = val,
+            11 => tags.syment = val,
+            23 => tags.jmprel = val,
+            _ => {}
+        }
+        off += 16;
+    }
+    Ok(Some(tags))
+}
+
+fn vaddr_file_offset(bytes: &[u8], vaddr: u64) -> Option<usize> {
+    if bytes.len() < 64 {
+        return None;
+    }
+    let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let phentsize = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as usize;
+    let phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+    for index in 0..phnum {
+        let off = phoff + index * phentsize;
+        if off + 56 > bytes.len() {
+            return None;
+        }
+        let p_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if p_type != 1 {
+            continue;
+        }
+        let p_offset = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+        let p_vaddr = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+        let p_filesz = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap());
+        if vaddr >= p_vaddr && vaddr < p_vaddr.saturating_add(p_filesz) {
+            return Some((p_offset + (vaddr - p_vaddr)) as usize);
+        }
+    }
+    None
+}
+
+fn loader_symbol(bytes: &[u8], dyns: &DynamicTags, index: u32) -> Result<u64, String> {
+    if dyns.symtab == 0 {
+        return Err("userspace exec: missing symbol table".into());
+    }
+    if dyns.strtab > dyns.symtab {
+        let nsyms = (dyns.strtab - dyns.symtab) / 24;
+        if u64::from(index) >= nsyms {
+            return Err("userspace exec: symbol index out of range".into());
+        }
+    }
+    let file_at = vaddr_file_offset(bytes, dyns.symtab + u64::from(index) * 24)
+        .ok_or_else(|| "userspace exec: symbol is not in the file".to_string())?;
+    if file_at + 24 > bytes.len() {
+        return Err("userspace exec: truncated symbol".into());
+    }
+    let st_shndx = u16::from_le_bytes(bytes[file_at + 6..file_at + 8].try_into().unwrap());
+    let st_value = u64::from_le_bytes(bytes[file_at + 8..file_at + 16].try_into().unwrap());
+    if st_shndx == 0 {
+        return Err("userspace exec: undefined loader symbol".into());
+    }
+    Ok(st_value)
+}
+
+fn phdr_addr(bytes: &[u8], bias: u64) -> u64 {
+    if bytes.len() < 64 {
+        return 0;
+    }
+    let phoff = u64::from_le_bytes(bytes[32..40].try_into().unwrap());
+    let phentsize = u16::from_le_bytes(bytes[54..56].try_into().unwrap()) as u64;
+    let phnum = u16::from_le_bytes(bytes[56..58].try_into().unwrap()) as usize;
+    for index in 0..phnum {
+        let off = (phoff + index as u64 * phentsize) as usize;
+        if off + 56 > bytes.len() {
+            return 0;
+        }
+        let p_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        if p_type != 1 {
+            continue;
+        }
+        let p_offset = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+        let p_vaddr = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+        let p_filesz = u64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap());
+        if phoff >= p_offset && phoff < p_offset.saturating_add(p_filesz) {
+            return bias + p_vaddr + (phoff - p_offset);
+        }
+    }
+    0
+}
+
+fn tracee_auxv(tid: i32, want: u64) -> Option<u64> {
+    let bytes = std::fs::read(format!("/proc/{tid}/auxv")).ok()?;
+    let mut off = 0usize;
+    while off + 16 <= bytes.len() {
+        let tag = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        let val = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+        if tag == want {
+            return Some(val);
+        }
+        if tag == 0 {
+            break;
+        }
+        off += 16;
+    }
+    None
 }
 
 fn packed_argv_len(argv: &[Vec<u8>]) -> usize {
