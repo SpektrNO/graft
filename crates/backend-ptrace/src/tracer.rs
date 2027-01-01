@@ -149,6 +149,7 @@ pub(crate) struct Session<T: SliceTracee> {
     pending_fchdir: Option<String>,
     pending_open_flags: Option<u64>,
     pending_stat: Option<StatPatch>,
+    pending_newfstatat: Option<(Vec<u8>, u64)>,
     pending_readlink: bool,
     pending_linkat: Option<(PathBuf, PathBuf)>,
     pending_rename: Option<(PathBuf, PathBuf)>,
@@ -248,6 +249,7 @@ struct TidSave {
     pending_fchdir: Option<String>,
     pending_open_flags: Option<u64>,
     pending_stat: Option<StatPatch>,
+    pending_newfstatat: Option<(Vec<u8>, u64)>,
     pending_readlink: bool,
     pending_linkat: Option<(PathBuf, PathBuf)>,
     pending_rename: Option<(PathBuf, PathBuf)>,
@@ -298,6 +300,7 @@ impl<T: SliceTracee> Session<T> {
             pending_fchdir: None,
             pending_open_flags: None,
             pending_stat: None,
+            pending_newfstatat: None,
             pending_readlink: false,
             pending_linkat: None,
             pending_rename: None,
@@ -469,6 +472,7 @@ impl<T: SliceTracee> Session<T> {
                 pending_fchdir: self.pending_fchdir.take(),
                 pending_open_flags: self.pending_open_flags.take(),
                 pending_stat: self.pending_stat.take(),
+                pending_newfstatat: self.pending_newfstatat.take(),
                 pending_readlink: self.pending_readlink,
                 pending_linkat: self.pending_linkat.take(),
                 pending_rename: self.pending_rename.take(),
@@ -495,6 +499,7 @@ impl<T: SliceTracee> Session<T> {
             self.pending_fchdir = saved.pending_fchdir;
             self.pending_open_flags = saved.pending_open_flags;
             self.pending_stat = saved.pending_stat;
+            self.pending_newfstatat = saved.pending_newfstatat;
             self.pending_readlink = saved.pending_readlink;
             self.pending_linkat = saved.pending_linkat;
             self.pending_rename = saved.pending_rename;
@@ -516,6 +521,7 @@ impl<T: SliceTracee> Session<T> {
             self.pending_fchdir = None;
             self.pending_open_flags = None;
             self.pending_stat = None;
+            self.pending_newfstatat = None;
             self.pending_readlink = false;
             self.pending_linkat = None;
             self.pending_rename = None;
@@ -1665,6 +1671,12 @@ impl<T: SliceTracee> Session<T> {
             return self.tracee.resume(0);
         }
         let flags = flags_reg(nr).map(|reg| regs.regs[reg]).unwrap_or(0);
+        if nr == NR_NEWFSTATAT {
+            let path = self
+                .read_path(untag(regs.regs[1]))
+                .unwrap_or_else(|_| b"<unreadable>".to_vec());
+            self.pending_newfstatat = Some((path, untag(regs.regs[2])));
+        }
         let args = path_args(nr, flags);
         if args.is_empty() {
             return self.tracee.resume(0);
@@ -2477,6 +2489,22 @@ impl<T: SliceTracee> Session<T> {
                     let _ = self.tracee.write_mem(patch.buf, &buf);
                 }
             }
+        }
+        if let Some((path, buf)) = self.pending_newfstatat.take() {
+            let x0 = self.tracee.get_regs().ok().map(|regs| regs.x0());
+            let mut mode = "none".to_string();
+            if x0 == Some(0) {
+                let mut stat = [0u8; 20];
+                if self.tracee.read_mem(buf, &mut stat).is_ok() {
+                    let bits = u32::from_le_bytes(stat[16..20].try_into().unwrap());
+                    mode = format!("{bits:#o}");
+                }
+            }
+            eprintln!(
+                "graft-ptrace: newfstatat tid={} path={} x0={x0:?} mode={mode}",
+                self.current_tid,
+                String::from_utf8_lossy(&path)
+            );
         }
         if self.pending_readlink {
             self.pending_readlink = false;
