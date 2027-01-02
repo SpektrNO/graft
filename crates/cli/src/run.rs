@@ -576,6 +576,7 @@ mod tests {
             pull: false,
             detach: false,
             backend: crate::args::Backend::Proot,
+            debug: false,
             options: RunOptions::default(),
             binds: vec!["/:/../x".into()],
         };
@@ -675,6 +676,7 @@ mod tests {
             pull: false,
             detach: false,
             backend: crate::args::Backend::Proot,
+            debug: false,
             options: RunOptions::default(),
             binds: Vec::new(),
         };

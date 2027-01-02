@@ -14,6 +14,7 @@
 #![deny(unsafe_code)]
 
 pub mod creds;
+pub mod debug;
 pub mod elf;
 pub mod exec;
 pub mod hardlink;
@@ -47,6 +48,13 @@ pub mod tracer;
 pub mod unixsock;
 
 use runtime_api::{RuntimeBackend, RuntimeSpec};
+
+/// Enable native-tracer diagnostics for this process.
+///
+/// The CLI calls this for `--debug`. The default is off.
+pub fn set_debug(on: bool) {
+    debug::set_enabled(on);
+}
 
 /// Phase 2 backend that rewrites guest syscalls with ptrace.
 #[derive(Debug, Default)]

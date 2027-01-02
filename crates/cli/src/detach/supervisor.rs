@@ -71,6 +71,7 @@ fn launch(request: &RunRequest, context: &RunContext) -> Result<String, String> 
             pull: false,
             detach: true,
             backend: crate::args::Backend::Proot,
+            debug: false,
             options: request.options.clone(),
             binds,
         },

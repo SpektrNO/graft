@@ -20,7 +20,7 @@ The default backend is Termux `proot`. `--backend native` runs a foreground `gra
 ## Run an image
 
 ```text
-graft [--backend proot|native] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
+graft [--debug] [--backend proot|native] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
 ```
 
 - Flags come before `IMAGE`. Everything after `IMAGE` is the guest command. Omit the command to use the image default.
@@ -29,6 +29,7 @@ graft [--backend proot|native] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DI
 - The container is always removed when the run ends. `--rm` is accepted and changes nothing. Keep files through a `-v` bind.
 - A foreground run inherits stdin, stdout, and stderr and exits with the guest’s status. Graft’s own failures exit 125.
 - `--backend proot` is the default. `--backend native` starts a foreground run with the ptrace tracer. Native `graft run -d` and native `graft tui` are not available yet.
+- `--debug` prints native-tracer diagnostics on stderr. The default native run stays quiet.
 - The default store is `~/.local/share/graft`, or `$GRAFT_STORE` when set.
 
 Graft is a compatibility shim. Containers share Android’s network.

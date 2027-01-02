@@ -6,13 +6,13 @@ use std::fmt;
 use oci_core::RunOptions;
 
 pub(crate) const USAGE_HINT: &str =
-    "usage: graft [--backend proot|native] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]";
+    "usage: graft [--debug] [--backend proot|native] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]";
 
 pub(crate) const HELP: &str = "\
 graft - userspace OCI runner for unrooted Android
 
 Usage:
-  graft [--backend proot|native] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
+  graft [--debug] [--backend proot|native] run [-d] [--rm] [--pull] [-e KEY=VALUE]... [-w DIR] [-v HOST:GUEST]... IMAGE [COMMAND [ARG...]]
   graft ps [-a]
   graft logs [-f] ID
   graft stop ID
@@ -25,6 +25,7 @@ Usage:
 Options:
   -h, --help          Show this help
   -b, --backend NAME  Runtime backend (proot|native); default proot
+  --debug             Print native-tracer diagnostics
 
 Run options:
   -d, --detach        Run in the background and print the container id
@@ -135,6 +136,7 @@ pub(crate) struct RunRequest {
     pub(crate) pull: bool,
     pub(crate) detach: bool,
     pub(crate) backend: Backend,
+    pub(crate) debug: bool,
     pub(crate) options: RunOptions,
     /// Raw `-v` values, parsed during validation.
     pub(crate) binds: Vec<String>,
@@ -173,12 +175,14 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
     }
 
     let mut backend = Backend::Proot;
+    let mut debug = false;
     loop {
         let arg = args
             .next()
             .ok_or_else(|| usage("missing command; expected `run` or `tui`"))?;
         match arg.as_str() {
             "-h" | "--help" => return Ok(Invocation::Help),
+            "--debug" => debug = true,
             "-b" | "--backend" => {
                 backend = match value(&mut args, &arg)?.as_str() {
                     "proot" => Backend::Proot,
@@ -246,6 +250,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
         let arg = args.next().ok_or_else(|| usage("`run` needs an IMAGE"))?;
         match arg.as_str() {
             "-h" | "--help" => return Ok(Invocation::Help),
+            "--debug" => debug = true,
             "--rm" => {}
             "--pull" => pull = true,
             "-d" | "--detach" => detach = true,
@@ -269,6 +274,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocati
         pull,
         detach,
         backend,
+        debug,
         options,
         binds,
     }))
@@ -333,6 +339,7 @@ fn supervise(mut args: impl Iterator<Item = String>) -> Result<SuperviseRequest,
             pull: false,
             detach: true,
             backend: Backend::Proot,
+            debug: false,
             options,
             binds,
         },
@@ -485,6 +492,10 @@ mod tests {
         assert_eq!(error(&["--backend", "native", "tui"]), NATIVE_UNSUPPORTED);
         assert!(HELP.contains("proot|native"));
         assert!(USAGE_HINT.contains("proot|native"));
+        assert!(!plain.debug);
+        assert!(request(&["--debug", "--backend", "native", "run", "alpine"]).debug);
+        assert!(request(&["--backend", "native", "run", "--debug", "alpine"]).debug);
+        assert!(HELP.contains("--debug"));
     }
 
     #[test]

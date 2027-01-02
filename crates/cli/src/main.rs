@@ -23,6 +23,9 @@ fn main() -> ExitCode {
             ExitCode::from(detach::start(&request, &run::RunContext::from_process()))
         }
         Ok(Invocation::Run(request)) => {
+            if request.debug {
+                backend_ptrace::set_debug(true);
+            }
             ExitCode::from(run::run(&request, &run::RunContext::from_process()))
         }
         Ok(Invocation::Supervise(request)) => ExitCode::from(detach::supervise(&request)),

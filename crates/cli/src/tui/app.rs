@@ -240,6 +240,7 @@ impl App {
                 pull,
                 detach: false,
                 backend: crate::args::Backend::Proot,
+                debug: false,
                 options: RunOptions::default(),
                 binds: Vec::new(),
             },

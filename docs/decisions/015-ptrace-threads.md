@@ -8,7 +8,7 @@ The fake-root slice runs a static or dynamic aarch64 guest with virtual uid 0, s
 
 The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-31.
 
-- **New tasks (D1 A).** Follow threads, `fork` / `clone` without `CLONE_VM`, and `vfork`. Enable `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK`.
+- **New tasks (D1 A).** Follow threads, `fork` / `clone` without `CLONE_VM`, and `vfork`. Enable `TRACECLONE`, `TRACEFORK`, and `TRACEVFORK`. Resume `PTRACE_EVENT_VFORK_DONE` with signal 0. That stop is `SIGTRAP` on the vfork parent, and delivering it kills the shell.
 - **`clone3` (D2 A).** Keep ADR 011: a trapped `clone3` returns `-ENOSYS`; an allowed `clone3` keeps the kernel result. Follow a task that an allowed `clone3` creates. Decode flags from guest `clone_args`.
 - **Shared state (D3 A).** Threads in one group share guest cwd, virtual creds, sidecar, `O_CLOEXEC` side table, and remembered `/proc/self/exe`. A forked child copies that state and then owns its own copies. Sidecar writes stay atomic on one `meta_db`.
 - **Signals (D4 A).** Resume a ptrace signal-delivery stop with that signal, except `SIGSYS` repair and the pre-start `SIGSTOP`. Catch `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGUSR1`, `SIGUSR2`, and `SIGTERM` in the tracer and inject each caught signal into the guest.
@@ -39,6 +39,8 @@ The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, D6 A, D7 A, and D8 A on 2026-12-
 - Process state stays keyed by the remembered thread-group id after a worker exits. Looking up a reaped TID as if it were a TGID loses the leader's state.
 - A `clone` event uses the flags recorded at syscall entry. `clone(SIGCHLD)` is a new process, not a `CLONE_VM` thread.
 - Caught signals are stored as `1 << signal`. Delivery injects that same signal number. Walking the mask from bit 0 as signal 1 injected `SIGUSR1` as `SIGSEGV`.
+- A vfork child still shares the parent address space when the phone refuses `execve`. Before the later mapper runs, the tracer execs `/system/bin/linker64` so the child gets a private address space and the parent is released. The later mapper then starts the guest in that child. A child start does not become the session leader, so the child's exit does not end the shell.
+- Native-tracer diagnostics stay off unless `graft --debug` is set.
 - A later static `execve` that returns `EACCES` is started by mapping the image in the stopped tracee. A later dynamic `execve` uses the same loader mapping as the first start: the musl loader is mapped with its `RELATIVE`, `GLOB_DAT`, `JUMP_SLOT`, and `ABS64` relocations, the guest is mapped, and the loader is entered as the interpreter. The recorded phone denies `execve` of app-data files. The later start uses the register return or the syscall-exit value as evidence of that `EACCES`. A prepared image that cannot be mapped is a Graft error, not a guest `EACCES`. Returning that errno leaves the worker dead and the leader spinning after `signal`.
 - Reaping the leader thread does not end remote memory access. The later userspace exec ends the leader while the worker is still stopped, and the next write must still reach that worker.
 - An internal wait during that exec must restore the tracee handle to the surviving TID. `wait_any` otherwise leaves the handle on the reaped leader, and the next write fails with `ESRCH`.
