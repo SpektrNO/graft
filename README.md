@@ -7,15 +7,16 @@ Graft is a pure Rust userspace OCI container runner for unrooted Android. It is 
 On an aarch64 phone with [F-Droid](https://f-droid.org/en/packages/com.termux/) or [GitHub](https://github.com/termux/termux-app/releases) Termux, keep the checkout in Termux private storage (`$HOME`). There is no published 0.1.0 binary yet; build from this repository:
 
 ```bash
-pkg install git rust proot
+pkg install git
 git clone https://github.com/SpektrNO/graft.git
 cd graft
+./scripts/setup-termux.sh
 cargo build -p graft
 ./target/debug/graft --help
 ./target/debug/graft run alpine:latest sh
 ```
 
-The default backend is Termux `proot`. `--backend native` runs a foreground `graft run` with the ptrace tracer. Host notes: [docs/learn/android-host-and-device-probe.md](docs/learn/android-host-and-device-probe.md).
+`./scripts/setup-termux.sh` installs missing `rust` and `proot` packages and then checks the phone. It does not run `pkg upgrade -y`. `./scripts/setup-termux.sh --check` reports problems without installing anything. The default backend is Termux `proot`. `--backend native` runs a foreground `graft run` with the ptrace tracer. Host notes: [docs/learn/android-host-and-device-probe.md](docs/learn/android-host-and-device-probe.md). Setup notes: [docs/learn/termux-setup.md](docs/learn/termux-setup.md).
 
 ## Run an image
 
@@ -88,17 +89,17 @@ See [docs/decisions/007-graft-tui.md](docs/decisions/007-graft-tui.md).
 
 ## Build and test
 
-On a Linux host or the phone:
+On a Linux host, use Rust 1.87 or newer and a C compiler:
 
 ```bash
 cargo build --workspace
 cargo test --workspace
 ```
 
-On a Termux phone, the ignored device tests use the real `proot` and network:
+On a Termux phone, run `./scripts/setup-termux.sh` first. The ignored device tests use the real `proot` and network:
 
 ```bash
-pkg install proot
+./scripts/setup-termux.sh --check
 cargo test -p graft --test device_proot -- --ignored --nocapture
 cargo test -p graft --test device_run -- --ignored --nocapture
 cargo test -p graft --test device_detach -- --ignored --nocapture
@@ -135,6 +136,7 @@ See [docs/decisions/009-ptrace-device-probe.md](docs/decisions/009-ptrace-device
 ## Learn more
 
 - [docs/learn/README.md](docs/learn/README.md) — lessons for each feature
+- [docs/learn/termux-setup.md](docs/learn/termux-setup.md) — Termux setup script and host checks
 - [docs/oci-android-runner-plan.md](docs/oci-android-runner-plan.md) — design plan
 - [docs/feature-completed.md](docs/feature-completed.md) — shipped features
 - [docs/feature-backlog.md](docs/feature-backlog.md) — planned work

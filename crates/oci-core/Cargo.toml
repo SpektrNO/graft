@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 
 [lib]
 path = "src/lib.rs"
@@ -19,6 +20,6 @@ serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"
 thiserror = "2"
-# Pin ureq 3.2.x: 3.3+ needs rustc 1.85; this environment is 1.83.
+# Pin ureq 3.2.x. The workspace MSRV is 1.87 because locked ruzstd 0.8.3 needs it.
 ureq = { version = "=3.2.1", default-features = false, features = ["rustls"] }
 webpki-root-certs = "1"

@@ -65,6 +65,10 @@ fn alpine_sh_and_echo() {
         );
     }
 
+    if let Err(err) = ProotBackend::default().check_host() {
+        panic!("{err}");
+    }
+
     let fixture = Fixture::new();
     let store_root = fixture.0.join("store");
     let pulled = pull(
