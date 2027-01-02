@@ -30,8 +30,11 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | `oci-runtime-spec` | Merge image config with CLI flags; write guest `resolv.conf` and `hosts`; default binds | ✅ | `docs/decisions/003-oci-runtime-spec.md` |
 | `proot-backend` | Run a prepared rootfs with Termux `proot` (`-0`, `-r`, `-w`, binds) and a cleaned environment | ✅ | `docs/decisions/004-proot-backend.md` |
 | `cli-run` | `graft run` entrypoint: pull if needed, prepare rootfs, exec via the selected backend | ✅ | `docs/decisions/005-cli-run.md` |
+| `proot-scratch-env` | When an image has no guest `/usr/bin/env` or `/bin/env`, supply a `linux/arm64` `env` the guest can exec | ⬜ | `README.md` |
 
 **Phase 1 exit:** pull `alpine:latest` for `linux/arm64`, run `sh`, `apk add`, resolve a name, complete a TLS fetch, and read back a file from a `-v` bind, on an unrooted device.
+
+**`proot-scratch-env`:** Scratch images such as `sigoden/dufs:latest` lack a guest `/usr/bin/env` and `/bin/env`. The default `proot` backend always starts the guest as `<env> -i -- …`, so start requires a Linux `env` the guest can exec. Termux `$PREFIX/bin/env` is the wrong helper: it is an Android binary and cannot start inside a guest rootfs. The proven workaround, shown on a phone on 2027-01-02, is to bind Alpine BusyBox as `/usr/bin/env` together with Alpine’s musl loader. This feature supplies that helper automatically for images missing `env`.
 
 ## B. Phase 2 — native ptrace
 
@@ -81,6 +84,7 @@ Non-goals stay out of this backlog: no root, no `dockerd`, no image build, no Co
 | Wave | Features | Rationale |
 |------|----------|-----------|
 | **P1** | `oci-registry-pull` → `oci-layer-extract` → `oci-runtime-spec` → `proot-backend` → `cli-run` | Phase 1 exit on Termux `proot` |
+| **P1b** | `proot-scratch-env` | Scratch images without guest `env` |
 | **P2a** | `ptrace-device-probe` → `ptrace-path-slice` → `ptrace-sigsys` | Device and seccomp failures before a large VFS |
 | **P2b** | `ptrace-loader-exec` → `ptrace-vfs` → `ptrace-fake-root` → `ptrace-threads` → `ptrace-unix-sockets` | Native backend after the probe slice |
 | **P3** | `ptrace-private-net` → `ptrace-sysv-shm` | After Phase 2 exit and `cli-backend-select`: multi-container networking, then SysV shm for databases |
