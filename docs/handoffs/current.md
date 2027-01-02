@@ -19,7 +19,7 @@ The choices in **Locked decisions** are the implementable contract for review. O
 |-------|-------|
 | Feature id | `cli-selftest` |
 | Parent issue | #118 — https://github.com/SpektrNO/graft/issues/118 |
-| Open tasks | `spec` (#119, in progress), `runtime` (#120), `cli` (#121), `verify` (#122), `docs` (#123) |
+| Open tasks | `runtime` (#120), `cli` (#121), `verify` (#122), `docs` (#123). Spec #119 is done. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
