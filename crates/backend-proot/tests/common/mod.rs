@@ -93,7 +93,15 @@ pub fn tool(name: &str) -> PathBuf {
             fs::metadata(candidate)
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
-        .unwrap_or_else(|| panic!("{name} not found on PATH"))
+        .unwrap_or_else(|| panic!("{}", missing_tool(name)))
+}
+
+fn missing_tool(name: &str) -> String {
+    match name {
+        "sh" => format!("{name} not found on PATH; run `pkg install dash`"),
+        "sleep" => format!("{name} not found on PATH; run `pkg install coreutils`"),
+        _ => format!("{name} not found on PATH"),
+    }
 }
 
 /// Quote a path for use inside a shell script.

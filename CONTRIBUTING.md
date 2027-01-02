@@ -4,10 +4,10 @@ Thanks for helping build Graft. This guide describes **how we work on the projec
 
 ## Prerequisites
 
-- Rust stable (`cargo`, `rustc`)
+- Rust 1.87 or newer (`cargo`, `rustc`). Locked `ruzstd` 0.8.3 needs that version.
 - [GitHub CLI](https://cli.github.com/) (`gh`) for issue workflow (optional but recommended)
 
-Clone the repo, then follow [README.md — Build and test](README.md#build-and-test).
+Clone the repo, then follow [README.md — First run](README.md#first-run) on Termux or [README.md — Build and test](README.md#build-and-test) on a Linux host. On Termux, `./scripts/setup-termux.sh` installs missing packages and `./scripts/setup-termux.sh --check` only reports them.
 
 Set `GH_TOKEN` in `.env` (see `.env.example`) or run `gh auth login` before using the issue scripts. For Project board **Status** sync, also run `gh auth refresh -h github.com -s read:project,project` and configure `GITHUB_PROJECT_*` via `./scripts/github-project-discover.sh` (see [docs/github-workflow.md](docs/github-workflow.md)).
 
@@ -27,7 +27,7 @@ docs/
   feature-completed.md   Shipped features log
   github-workflow.md     Issue hierarchy, scripts, PR checklist
   handoffs/              Active spec + implementation notes
-scripts/                 Issue sync and feature completion
+scripts/                 Termux setup, issue sync, and feature completion
 ```
 
 **Rule of thumb:** image pull, extract, and path policy live in `oci-core` and are tested there. Backends execute a `RuntimeSpec`. The CLI parses arguments and selects a backend. Do not put ptrace in `oci-core`.
