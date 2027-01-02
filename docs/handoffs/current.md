@@ -1,133 +1,191 @@
-# Handoff: `--backend proot|native` selects the runtime implementation
+# Handoff: bare `graft selftest`
 
-**Status:** done  
-**Created:** 2026-12-31  
+**Status:** spec  
+**Created:** 2027-01-02  
 **Design agent:** spec complete  
-**Developer agent:** complete
+**Developer agent:** pending
 
-The parent issue currently points Spec at `README.md`. The `cli-backend-select` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "`--backend proot|native` selects the runtime implementation". The implementable contract is this handoff, plus the design sources named below.
+The parent issue currently points Spec at `README.md`. The `cli-selftest` row in [docs/feature-backlog.md](../feature-backlog.md) is authoritative: "Host and device selftest covering extract, path policy, and probe results". The implementable contract is this handoff, plus the design sources named below.
 
-`graft` parses `--backend proot` and immediately rejects `--backend native` with `the native backend is not available yet`. Help names only `proot`. `RunContext` always holds `ProotBackend`. Foreground `graft run` calls `ProotBackend::exec`. `graft tui` calls `exec_captured`. Detached containers call `exec_detached`. `PtraceBackend::exec` already runs a static or dynamic aarch64 guest, or a shebang whose interpreter resolves to one of those. It rewrites dirfd and `AT_FDCWD` paths, returns guest `getcwd`, emulates hard links, presents virtual uid 0 when `fake_root` is set, patches `stat` from the sidecar, emulates refused `chown` and `mknod`, repairs Android seccomp `SIGSYS`, follows every TID, keeps per-TID scratch, lets a non-leader thread `execve`, delivers ordinary signals, rewrites pathname `AF_UNIX` addresses, rewrites `accept` to `accept4`, and keeps `SCM_RIGHTS` on procfs dirfd lookup. `openat2` stays cancelled with `-ENOSYS`. There is no `backend-native` crate. Native work lives in `backend-ptrace`.
+Bare `graft selftest` is still a usage error: `selftest needs --probe; the full selftest is not available yet`. `graft selftest --probe` already prints the device probe report and does not touch the store. Phase 2 milestones 1 through 8 and foreground `--backend native` have landed. Plan Section 5.6 item 5 is this command.
 
-The skill’s canonical branch is `feature/cli-backend-select`. This spec PR uses `cursor/cli-backend-select-spec-c2eb`.
+The skill’s canonical branch is `feature/cli-selftest`. This spec PR uses `cursor/cli-selftest-spec-899e`.
 
-The user accepted D1 A, D2 A, D3 A, D4 A, D5 A, and D6 A on 2026-12-31. Those choices are locked below. No open decisions remain. The decision record is [docs/decisions/017-cli-backend-select.md](../decisions/017-cli-backend-select.md).
+The choices in **Locked decisions** are the implementable contract for review. Open product choices that this spec does not need are named under **Open decisions**. No implementation starts until this spec is accepted.
 
 ## GitHub tracking
 
 | Field | Value |
 |-------|-------|
-| Feature id | `cli-backend-select` |
-| Parent issue | #112 — https://github.com/SpektrNO/graft/issues/112 |
-| Open tasks | none. Spec #113, runtime #114, cli #115, verify #116, and docs #117 are done. Parent feature: #112 stays open until this implementation lands. |
+| Feature id | `cli-selftest` |
+| Parent issue | #118 — https://github.com/SpektrNO/graft/issues/118 |
+| Open tasks | `runtime` (#120), `cli` (#121), `verify` (#122), `docs` (#123). Spec #119 is done. |
 
 Task order: `audit` → `spec` → `oci` → `runtime` → `backend` → `cli` → `verify` → `docs`
 
-There is no `audit` task. CLI features skip `oci` and `backend`. Parent feature: #112. The parent issue stays open until implementation lands.
-
-Spec #113 is closed. Parent feature: #112 stays open until implementation lands.
+There is no `audit` task. CLI features skip `oci` and `backend`. Parent feature: #118. The parent issue stays open until implementation lands.
 
 ## Intent
 
-After this feature, `graft --backend native run` starts the same prepared `RuntimeSpec` through `PtraceBackend::exec`. Omitting `--backend`, or passing `--backend proot`, still uses Termux `proot`.
+After this feature, a user can run bare `graft selftest` and see whether extract, path policy, the existing probe, and the native guest checks the plan names still hold on this host.
 
 ## Goal
 
-Let a phone user choose the native tracer from the CLI now that the Phase 2 slices through Unix sockets have device tests. Plan Section 5 says `--backend native` runs the same spec without `proot`. ADR 005 kept native rejected until this feature. The default stays `proot`.
+Phase 2 exit item 5 is a single selftest command. Device tests already cover parts of that list, and they stay as ignored cargo tests. The user-facing command does not exist yet. The backlog also requires extract and path policy, which the probe does not run.
 
 ## Scope
 
 In scope for this feature:
 
-- Accept `--backend native` as a parsed name instead of rejecting it as unavailable (D6 A).
-- Keep `proot` as the default when `--backend` is omitted.
-- Dispatch a prepared `RuntimeSpec` for a foreground `graft run` to `ProotBackend` or `PtraceBackend` (D1 A).
-- Reject `--backend native` on `graft run -d` and `graft tui` with `the native backend does not support this command yet` (D2 A).
-- Add `PtraceBackend::check_host` and run it before the store is opened (D3 A).
-- Leave `runtime-api` unchanged (D4 A).
-- Keep Graft’s exit-status rules: the guest status is returned unchanged, and a Graft failure exits 125 with a `graft:` line.
-- Host tests, the D5 A phone command through `graft run`, an ADR, and later a lesson.
+- Bare `graft selftest` as a parsed command (D1 A).
+- Host checks for contained extract and guest path policy, with no network and no user store (D2 A, D3 A).
+- Inclusion of the existing `graft selftest --probe` results on an aarch64 host (D2 A).
+- Native guest checks the plan assigns to selftest: symlink escape, dirfd across `dup3` and `O_CLOEXEC`, `SCM_RIGHTS`, a shebang to a dynamic binary, threaded opens, and `SIGINT` / `SIGTERM`, plus the Section 4 fd list (D4 A, D5 A).
+- Stable `key=value` output and the same exit-status family as the probe (D6 A).
+- `--backend` accepted and ignored, matching `selftest --probe` (D7 A).
+- `runtime-api` unchanged (D8 A).
+- Host tests, a phone command on GitHub Termux (D9 A), an ADR, and later a lesson.
 
 Design sources:
 
-- [docs/feature-backlog.md](../feature-backlog.md) rows `cli-backend-select`, `ptrace-unix-sockets`, `cli-detach`, `cli-selftest`, `ptrace-private-net`, and `ptrace-sysv-shm`
-- [docs/oci-android-runner-plan.md](../oci-android-runner-plan.md) Section 5, Section 5.6, and the `--backend proot|native` sentence
-- [docs/decisions/005-cli-run.md](../decisions/005-cli-run.md), [docs/decisions/007-graft-tui.md](../decisions/007-graft-tui.md), [docs/decisions/008-cli-detach.md](../decisions/008-cli-detach.md), [docs/decisions/016-ptrace-unix-sockets.md](../decisions/016-ptrace-unix-sockets.md), and [docs/decisions/017-cli-backend-select.md](../decisions/017-cli-backend-select.md)
-- [docs/learn/graft-cli-and-runtime-backend.md](../learn/graft-cli-and-runtime-backend.md)
+- [docs/feature-backlog.md](../feature-backlog.md) rows `cli-selftest`, `ptrace-device-probe`, and `cli-backend-select`
+- [docs/oci-android-runner-plan.md](../oci-android-runner-plan.md) Decision 4, Section 4.2, Section 5.2, and Section 5.6
+- [docs/decisions/002-oci-layer-extract.md](../decisions/002-oci-layer-extract.md), [docs/decisions/009-ptrace-device-probe.md](../decisions/009-ptrace-device-probe.md), [docs/decisions/012-ptrace-loader-exec.md](../decisions/012-ptrace-loader-exec.md), [docs/decisions/013-ptrace-vfs.md](../decisions/013-ptrace-vfs.md), [docs/decisions/015-ptrace-threads.md](../decisions/015-ptrace-threads.md), [docs/decisions/016-ptrace-unix-sockets.md](../decisions/016-ptrace-unix-sockets.md), [docs/decisions/017-cli-backend-select.md](../decisions/017-cli-backend-select.md)
 - [README.md](../../README.md), [CONTRIBUTING.md](../../CONTRIBUTING.md)
-- The recorded phone facts below
+- Current CLI: `crates/cli/src/args.rs`, `crates/cli/src/selftest.rs`, `crates/cli/src/main.rs`
 
-## Gates and the recorded phone facts
+## What already exists behind `--probe`
 
-The loader-exec handoff recorded this `graft selftest --probe` result. Every required check passed. This spec does not invent additional probe results.
+`graft selftest --probe` stays as ADR 009 locked it. It forks a child of Graft, traces a fixed raw-syscall script, and prints `probe.version=1` plus device identity and these checks:
 
-```text
-probe.version=1
-device.arch=aarch64
-device.os=android
-device.android=17
-device.android_sdk=37
-device.kernel=6.6.127-android15-8-p51d15ae-abogkiS938BXXSEDZL1-4k
-device.page_size=4096
-device.seccomp=2
-cancel SIGSYS: raised
-sigsys_order: entry,exit,sigsys
+`traceme`, `regsets`, `process_vm_readv`, `peekdata`, `process_vm_writev`, `pokedata`, `memory_read`, `memory_write`, `proc_cwd`, `proc_fd`, `syscall_stops`, `syscall_info`, `cancel`, `cancel_sigsys`, `sigsys_order`
+
+It also prints `sigsys.<name>` for the candidate list. Exit 0 when no check failed, 1 when a check failed, and 125 for usage, unsupported host, and setup errors. It does not create `GRAFT_STORE`. On a non-aarch64 host it prints `graft: selftest --probe needs an aarch64 Linux or Android host` and exits 125.
+
+Bare `graft selftest` calls the same `probe::run` on aarch64 and reprints those lines. It does not change the probe’s meaning. `--probe` remains the probe-only command.
+
+## What bare `graft selftest` checks
+
+Checks run in this order. A later group still runs after an earlier failure, so one report names every failed check.
+
+### 1. Extract (every host)
+
+Use a temporary store under `std::env::temp_dir()`. Do not open `GRAFT_STORE`. Build small gzip layer tars in process, ingest them, and call `oci_core::extract`. Required outcomes, matching ADR 002 and the extract host tests:
+
+| Check name | Pass when |
+|------------|-----------|
+| `extract.gzip` | A gzip layer unpacks a regular file into the image rootfs |
+| `extract.zstd` | A zstd layer unpacks a regular file |
+| `extract.whiteout` | `.wh.<name>` hides a lower-layer file, and `.wh..wh..opq` hides lower children |
+| `extract.symlink_parent` | A layer that plants `usr ->` an absolute host path and then writes `usr/passwd` fails, and nothing is written outside the destination |
+| `extract.whiteout_symlink` | A whiteout through that escaping parent fails and leaves the outside tree untouched |
+| `extract.absolute_symlink` | An absolute symlink entry is stored and not followed during extract |
+| `extract.hard_link_escape` | A hard link whose target is outside the root fails |
+| `extract.dotdot` | A tar path that normalizes outside the root fails and leaves a sibling untouched |
+
+These are library calls. They do not start `proot` or the tracer. Contained extract is path policy for a compatibility shim. It is not isolation of a running guest.
+
+### 2. Path policy (every host)
+
+Call `oci_core::RuntimePath` on a temporary rootfs. Required outcomes, matching the runtime-path host tests:
+
+| Check name | Pass when |
+|------------|-----------|
+| `path.absolute` | `/etc/hostname` maps under the rootfs |
+| `path.dotdot` | `..` cannot climb above the guest root |
+| `path.absolute_symlink` | An absolute symlink target restarts at the guest root |
+| `path.missing_host_shell` | `/system/bin/sh` stays under the rootfs when that guest path is absent |
+| `path.bind` | The longest bind prefix wins |
+| `path.resolve_at` | A relative open from `/etc` matches the absolute `/etc/hostname` result |
+
+Runtime `readlink` of a guest absolute symlink stays a later guest check when the native tracer runs. The host path-policy group does not start a guest.
+
+### 3. Probe results (aarch64 only)
+
+On `target_arch = "aarch64"` with `target_os` `linux` or `android`, run `probe::run` and include every current probe line. `check.probe` is `pass` when `ProbeReport::passed` is true, and `fail` otherwise. A `ProbeError` is a Graft failure, exit 125, not a failed check.
+
+On any other host, print `check.probe=skip` and `check.probe.detail=needs an aarch64 Linux or Android host`. Do not print the probe’s `device.*` lines on a skip.
+
+### 4. Native guest checks (aarch64 only)
+
+On aarch64, install checked-in aarch64 fixtures into a temporary rootfs and call `PtraceBackend::exec`. Do not pull an image. Do not use `proot`. `fake_root` may be false; these checks are about paths, fds, loaders, threads, and signals. Each guest writes a result file under the temporary rootfs. A check passes only when the guest exits 0 and the expected lines are present.
+
+| Check name | What it proves | Existing coverage to reuse |
+|------------|----------------|----------------------------|
+| `guest.symlink_escape` | A guest symlink whose target is an absolute host path outside the rootfs cannot be used to read a host file. Opening that guest path fails or stays contained. Plant `escape -> /system/bin/sh` (or another host file that exists on the phone) inside the temporary rootfs. Also keep the existing absolute-path containment: `/system/bin/sh` as a guest path does not open the host shell. | Device guests already check `/system/bin/sh` containment. The planted escaping symlink is new and required. |
+| `guest.dirfd_dup3` | Open `/etc` as a directory fd, `dup3` it, then a relative `openat` of `hostname` on the duplicate succeeds and reads the guest file. | `vfs_guest` already does this. |
+| `guest.close_range` | After `close_range` on that dirfd, a relative open returns `-EBADF`. | `vfs_guest` `closerange` mode. |
+| `guest.cloexec_exec` | Open a directory with `O_CLOEXEC`, `execve` a second fixture, and a relative open on that fd fails in the new image. A directory fd opened without `O_CLOEXEC` still works after exec. | Not in the current device guests. Add a fixture. |
+| `guest.opath_dir` | `openat` with `O_PATH\|O_DIRECTORY` on `/etc`, then a relative `openat` of `hostname` through that fd, succeeds. | Unix guest uses `O_DIRECTORY` (`0x4000`) without `O_PATH`. Add the `O_PATH` case. |
+| `guest.scm_rights` | Pass a directory fd with `SCM_RIGHTS`, then a relative `openat` of `hostname` on the received fd succeeds. If `/proc/<tid>/fd` cannot be read, fail this check rather than guessing, as Plan Decision 4 requires. | `unix_guest` already prints `scm-open`. |
+| `guest.shebang_dynamic` | A shebang whose interpreter is a dynamic musl binary starts, and `/proc/self/exe` names the guest program. | `device_loader_exec` already installs `#!/bin/guest` plus the musl loader. |
+| `guest.threaded_opens` | The leader and a worker thread each `openat` `/etc/hostname` successfully. | `threads_guest` prints `leader-open` and `thread-open`. |
+| `guest.sigint` | The guest installs a `SIGINT` handler. The selftest sends `SIGINT` to the traced guest’s thread-group leader, matching ADR 015 injection. The guest records the signal and continues. | `threads_guest` currently delivers `SIGUSR1` only. Add `SIGINT`. |
+| `guest.sigterm` | After the `SIGINT` check, the selftest sends `SIGTERM`. The guest either records it and exits 0, or exits `128 + SIGTERM`. Either outcome is a pass if the tracer delivered the signal and `exec` returned. | Not a current device-guest assertion. Add it. |
+
+On any other host, print `check.<name>=skip` for each guest check, with the same aarch64 detail line used for the probe.
+
+Section 5.6 names the first column of that table. Section 4 also requires `dup3` then relative open, `O_CLOEXEC` across exec, `SCM_RIGHTS` then relative open, `close_range`, and `openat` with `O_PATH|O_DIRECTORY`. Both lists are in this command (D4 A).
+
+Fixtures may be the existing checked-in guests plus any new freestanding aarch64 guest this command needs. Embed them in the `graft` binary so a phone run needs no extra files. The musl loader already lives in `crates/backend-ptrace/fixtures/`. Reuse it. Do not download Alpine for this command.
+
+A guest `exec` error from `PtraceBackend` fails that check and continues with the next check. A host that cannot start any native guest still reports extract and path policy.
+
+## What stays a phone check
+
+These stay manual on GitHub Termux after implementation. Host tests on the x86_64 development machine cannot run an aarch64 guest or the real probe child.
+
+- Bare `graft selftest` on an aarch64 phone: probe lines pass, and every `guest.*` check passes.
+- `graft selftest --probe` remains its own phone record.
+- The existing ignored cargo device tests stay regressions. They are not replaced by this command:
+  - `device_probe`, `device_path_slice`, `device_sigsys`, `device_loader_exec`, `device_vfs`, `device_fake_root`, `device_threads`, `device_unix_sockets`
+- Phase 2 exit items 3 and 4 stay separate phone gates: Alpine `apk add curl`, and a Debian/glibc guest. This feature does not claim those passed.
+- `ops-device-matrix` still records 4 KB and 16 KB probe output. One 4 KB phone record exists. No 16 KB probe is recorded.
+- Play Store Termux and a 16 KB `ENOEXEC` mapper stay open plan decisions. They do not block this spec on GitHub Termux.
+
+## What the user will run on GitHub Termux
+
+From the repository root, in GitHub Termux, after a native Termux build:
+
+```bash
+./scripts/setup-termux.sh --check
+cargo build -p graft
+./target/debug/graft selftest --probe
+./target/debug/graft selftest
 ```
 
-This assignment reports that the ignored device tests for loader-exec, vfs, fake-root, threads, and unix sockets passed on a phone. The unix-sockets phone run printed the checks bind-connect, getsockname, accept-byte, scm-open, abstract, openat2, contained, and bind-miss. Repository docs still describe those phone runs as manual. This spec does not rewrite those docs.
+Save both outputs. Bare `graft selftest` must print the extract and path-policy lines, the probe lines, and every `guest.*` line as `pass`, and end with `selftest.result=pass`. Exit status 0.
 
-Facts this feature uses:
+Also confirm the probe-only command still works and still does not create the default store:
 
-- The phone is aarch64 Android 17, 4 KB pages, seccomp filter mode.
-- `PtraceBackend::exec` is the native entry. Device tests already call it directly.
-- `--backend native` is still rejected on current `main`.
-- Alpine `sh` through `graft run --backend native` has not been a recorded phone gate.
-- This recorded phone is 4 KB. `ops-device-matrix` still collects a 16 KB device.
-- `cli-selftest` is still ⬜. Bare `graft selftest` is not required to select a backend.
+```bash
+GRAFT_STORE=/tmp/graft-selftest-should-not-exist ./target/debug/graft selftest --probe
+test ! -e /tmp/graft-selftest-should-not-exist
+```
 
-## Requirements from the design plan
-
-These are given and are not open:
-
-1. `--backend proot|native` selects the implementation.
-2. Phase 2’s goal is that `--backend native` runs the same spec without `proot`.
-3. Default backend stays `proot`.
-4. Native work lives in `backend-ptrace`. Do not add a `backend-native` crate.
-5. `RuntimeSpec` already carries `rootfs`, `entrypoint_argv`, `env`, `cwd`, `binds`, `fake_root`, and `meta_db`. A backend selection is a CLI choice, not a spec field.
-6. `oci-core` stays free of ptrace. Unsafe ptrace code stays in `backend-ptrace/src/sys/`.
-7. Graft is a learning and compatibility runner. Do not describe it as a security sandbox.
-8. No root. `linux/arm64` only. Termux on an unrooted aarch64 phone is the target host.
-9. `ptrace-private-net` and `ptrace-sysv-shm` start after Phase 2 exit and `cli-backend-select`. They stay out of this spec.
-10. Seccomp acceleration stays off.
-11. Until `ptrace-private-net`, containers share Android’s network.
-12. Play Store Termux `/system/bin/linker64` stays out of scope.
-13. A 16 KB `ENOEXEC` mapper stays unscheduled unless a 16 KB probe fails.
-14. Fake root stays always on for `graft run`.
+`proot` is not required for this selftest. The default backend flag does not change the command.
 
 ## Established behavior
 
-1. `graft` parses `run`, `ps`, `logs`, `stop`, `rm`, `tui`, and `selftest --probe`. `--backend` is accepted only before the command. `--backend proot` is accepted and currently ignored after parse, because every run path constructs `ProotBackend`. `--backend native` is a parse error.
-2. Host tests lock that rejection. `crates/cli/tests/run.rs` expects stderr `not available yet` and exit 125. Parser tests reject `--backend native` on `run`, `tui`, `ps`, `logs`, `stop`, `rm`, and `selftest --probe`.
-3. `Setup::new` calls `ProotBackend::check_host()` before opening the store, so a missing `proot` is reported before a pull.
-4. Foreground `exec` inherits stdio. Detached and captured paths are `proot`-specific methods beside `RuntimeBackend`.
-5. `PtraceBackend::exec` returns `backend-ptrace needs an aarch64 Linux or Android host` on any other target. It forks the guest, inherits the caller’s stdio, installs signal forwarding, and returns the guest status.
-6. `PtraceBackend` has no `check_host`, `exec_captured`, or `exec_detached`.
-7. `graft tui` and detached supervisors hold `RunContext` and always call the `proot` backend.
-8. Device tests for the tracer call `PtraceBackend::exec` and do not go through `graft run`.
-9. Phase 1 exit through `graft run` is `device_run` on `proot`.
-10. `probe::run` returns a `ProbeReport`. `ProbeReport::passed` is true when no check failed. `graft selftest --probe` exits 0 on pass, 1 on a failed check, and 125 when the probe cannot start.
+1. `graft` parses `run`, `ps`, `logs`, `stop`, `rm`, `tui`, and `selftest --probe`. Bare `selftest` is a usage error.
+2. `graft selftest --help` prints help. `--backend proot` and `--backend native` before `selftest --probe` are accepted and ignored.
+3. `probe::run` returns a `ProbeReport`. `graft selftest --probe` exits 0, 1, or 125 as ADR 009 describes.
+4. `oci_core::extract` and `oci_core::RuntimePath` already implement the extract and path-policy rules. Host tests cover them. There is no `graft extract` command.
+5. `PtraceBackend::exec` runs a static or dynamic aarch64 guest, or a shebang whose interpreter resolves to one of those.
+6. Ignored device tests call `PtraceBackend::exec` with checked-in fixtures. They are not a CLI command.
 
 ## Locked prior decisions
 
 Do not reopen these:
 
-- Default backend is `proot`.
-- `--backend` stays a global flag before the command. Flags after `run` stay unknown.
-- Pull policy, container removal, fake root always on, and exit 125 stay as ADR 005 locked them.
-- Path-slice rewrite, `SIGSYS` repair, loader exec, VFS, fake root, threads, and Unix sockets stay.
+- `graft selftest --probe` output, exit status, and “does not touch the store” stay as ADR 009.
+- Default backend stays `proot`. `--backend` stays a global flag before the command.
+- Native work lives in `backend-ptrace`. Do not add a `backend-native` crate.
+- `oci-core` stays free of ptrace. Unsafe ptrace code stays in `backend-ptrace/src/sys/`.
+- Graft is a learning and compatibility runner. Do not describe it as a security sandbox.
 - `openat2` stays cancelled with `-ENOSYS`.
-- Device tests of the tracer may keep calling `PtraceBackend::exec` directly.
 - `cli-selftest`, `ops-android-build`, and `ops-device-matrix` stay separate backlog rows.
+- Phase 2 exit `apk add curl` and the glibc guest stay later phone gates.
 
 ## Crate contract
 
@@ -135,67 +193,91 @@ Exact internal names may vary. The public entry points below must exist.
 
 ### `oci-core`
 
-No change.
+No new public API is required. Selftest may call existing `extract`, `Store`, and `RuntimePath`. If a helper is added, it stays free of ptrace.
 
 ### `runtime-api`
 
-No change (D4 A). `BindMount`, `RuntimeSpec`, and `RuntimeBackend` stay as they are. The CLI selects a concrete backend and calls `RuntimeBackend::exec`. Task #114 is a no-op.
+No change (D8 A). `RuntimeSpec` and `RuntimeBackend` stay as they are. Task #120 is a no-op.
 
 ### `backend-ptrace`
 
 | Field / API | Type | Source | Notes |
 |-------------|------|--------|-------|
-| `PtraceBackend::exec` | `RuntimeBackend` | CLI, device tests | Unchanged tracer. CLI calls it for a foreground native `run`. |
-| `PtraceBackend::check_host` | host check | CLI | D3 A. Starts no guest. Does not open the store. |
+| `probe::run` | probe | CLI | Unchanged. Bare selftest includes its report on aarch64. |
+| `PtraceBackend::exec` | `RuntimeBackend` | CLI | Unchanged tracer. Selftest builds temporary `RuntimeSpec` values. |
+| `PtraceBackend::check_host` | host check | optional | Selftest may call it, or call `probe::run` directly. A failed probe fails `check.probe`. Guest checks still run unless the probe cannot start at all. |
 
-`check_host` behavior (D3 A):
-
-- If the binary is not built for `target_arch = "aarch64"` with `target_os` `linux` or `android`, return `backend-ptrace needs an aarch64 Linux or Android host`.
-- Otherwise call `probe::run`. A `ProbeError` becomes the returned string. If the report’s `passed()` is false, return an error that names each failed check. Do not print the full probe report on a successful `check_host`.
-- A successful `check_host` starts no guest and creates no store.
-
-`unsafe` remains denied outside `sys/`. This feature does not change syscall rewrite.
+This feature does not change syscall rewrite.
 
 ### `backend-proot`
 
-No change to `exec`, `exec_captured`, `exec_detached`, or `check_host`. Default runs keep using them.
+No change. Bare selftest does not start `proot`.
 
 ### `graft` (cli)
 
 | Field / API | Type | Source | Notes |
 |-------------|------|--------|-------|
-| `--backend` | `proot` or `native` | parser | D6 A. Unknown names stay usage errors. Missing `--backend` means `proot`. |
-| parsed backend | stored choice | `run`, `tui`, management, `selftest` | D1 A uses it for foreground `run`. D2 A rejects native `run -d` and native `tui`. |
-| `RunContext` | backend choice | process | Foreground native calls `PtraceBackend::exec` after `PtraceBackend::check_host`. Default and `proot` keep `ProotBackend` and `ProotBackend::check_host`. |
-| Help and usage | text | parser | Name both backends: `proot\|native`. |
+| `selftest` | command | parser | D1 A. `--probe` stays. Bare `selftest` is no longer a usage error. |
+| `selftest --probe` | command | parser | Unchanged behavior. |
+| `--backend` | ignored | parser | D7 A. Same as today for `--probe`. |
+| Report | `key=value` | `selftest.rs` | D6 A. |
 
-`--backend native` on `ps`, `logs`, `stop`, and `rm` is accepted and ignored, matching `--backend proot` today (D2 A). `--backend native selftest --probe` is accepted and still runs the probe (D2 A).
-
-Native `run -d` and native `tui` fail during parse or immediately after parse, before a pull, with:
+Help lists both:
 
 ```text
-the native backend does not support this command yet
+graft selftest
+graft selftest --probe
 ```
 
-A native failure does not retry with `proot`.
+Unknown flags and extra arguments stay usage errors, exit 125.
+
+## Output and exit status
+
+Print stable lines, one `key=value` per line, in check order:
+
+```text
+selftest.version=1
+check.extract.gzip=pass
+...
+check.path.absolute=pass
+...
+check.probe=pass
+probe.version=1
+device.arch=aarch64
+...
+probe.result=pass
+check.guest.symlink_escape=pass
+...
+selftest.result=pass
+```
+
+A failed check uses `fail` and may add `check.<name>.detail=...`. A skip uses `skip`. `selftest.result` is `fail` if any check failed, otherwise `pass`. Skips do not fail the result.
+
+| Outcome | Result |
+|---------|--------|
+| Every required check passed, skips allowed | Exit 0, `selftest.result=pass` |
+| One or more checks failed | Exit 1, `selftest.result=fail` |
+| Usage error, probe setup error, or temporary directory cannot be created | Exit 125, `graft:` on stderr, no success claim |
+
+`--probe` keeps its own `probe.result` and exit rules. Bare selftest does not change `--probe`.
 
 ## Host tests
 
-Host tests need no phone guest. Native `exec` on x86_64 still cannot start an aarch64 guest.
+Host tests need no phone guest.
 
 On every host:
 
-- `--backend native` parses. The old `not available yet` rejection is gone.
-- Omitting `--backend` and `--backend proot` still parse as a `proot` run.
-- `--backend other` stays `unknown backend`. `--backend ptrace` is also `unknown backend` (D6 A).
-- `--backend` after `run` stays an unknown flag.
-- Help names `proot` and `native`.
-- A default `graft run` host test still uses the fake `proot`.
-- `--backend native run` on this x86_64 development host fails in `check_host` before the store is opened, with `backend-ptrace needs an aarch64 Linux or Android host`, exit 125, and no pull (D3 A).
-- `--backend native run -d alpine` and `--backend native tui` exit 125 with `the native backend does not support this command yet` (D2 A).
-- `--backend native ps`, `--backend native logs`, `--backend native stop`, `--backend native rm`, and `--backend native selftest --probe` parse as those commands (D2 A). `selftest --probe` still needs an aarch64 host to run.
+- Bare `graft selftest` parses. The old `needs --probe` usage error is gone.
+- `graft selftest --probe` still parses and still behaves as today.
+- `--help` lists bare `selftest` and `selftest --probe`.
+- Unknown flags and extra arguments exit 125.
+- `--backend native selftest` and `--backend proot selftest` parse (D7 A).
+- On this x86_64 host, bare `graft selftest` runs extract and path policy, prints `skip` for probe and guest checks, does not create `GRAFT_STORE`, and exits 0 when the host checks pass.
+- A forced extract or path-policy failure is reported as `fail` and exit 1. Drive that with a unit-level fake if a real failure cannot be induced safely.
 
-On aarch64 hosts only, a real `graft --backend native run` of a stored or pulled image can be a host test if an image is already available. The development machine is x86_64, so `verify` type-checks:
+On aarch64 hosts only, the host test may also run the real probe and guest checks.
+
+Type-check:
 
 ```bash
 rustup target add aarch64-unknown-linux-gnu aarch64-linux-android
@@ -207,185 +289,144 @@ The Android check needs the NDK C compiler because the CLI depends on `oci-core`
 
 ## Device test
 
-D5 A uses a phone command through the CLI, not a new ignored cargo guest. Keep the existing ignored tracer tests as regressions.
+Keep the existing ignored device tests as regressions. Add one ignored CLI test that runs the built binary:
 
 ```bash
-cargo test -p graft --test device_path_slice -- --ignored --nocapture
-cargo test -p graft --test device_sigsys -- --ignored --nocapture
-cargo test -p graft --test device_loader_exec -- --ignored --nocapture
-cargo test -p graft --test device_vfs -- --ignored --nocapture
-cargo test -p graft --test device_fake_root -- --ignored --nocapture
-cargo test -p graft --test device_threads -- --ignored --nocapture
-cargo test -p graft --test device_unix_sockets -- --ignored --nocapture
+cargo test -p graft --test device_selftest -- --ignored --nocapture
 ```
 
-Phone command after implementation, from the repository root in Termux:
-
-```bash
-./target/debug/graft --backend native run alpine:latest sh -c 'id -u; cat /etc/os-release'
-```
-
-D5 A also checks a bind:
-
-```bash
-mkdir -p ~/graft-data
-./target/debug/graft --backend native run -v ~/graft-data:/data alpine:latest sh -c 'echo native > /data/from-guest.txt; cat /data/from-guest.txt'
-```
-
-And confirms the default path is unchanged:
-
-```bash
-./target/debug/graft run alpine:latest sh -c 'echo proot-default'
-```
-
-Save the output. `id -u` should print `0` because `graft run` always sets fake root.
+That test is the cargo form of the GitHub Termux command in D9 A. Phone proof after implementation is still the saved `./target/debug/graft selftest` output.
 
 ## Acceptance criteria
 
 Host tests must cover at least the following.
 
-1. **Parse:** `--backend native` is accepted. `--backend proot` and an omitted flag stay `proot`. An unknown name, including `ptrace`, is a usage error (D6 A).
-2. **Default:** `graft run` with no backend flag still uses `proot`. Existing fake-`proot` host tests keep passing.
-3. **Dispatch:** a foreground native run calls `PtraceBackend::exec` with the prepared `RuntimeSpec`, including `fake_root: true` and the sidecar path (D1 A).
-4. **Host check:** `PtraceBackend::check_host` refuses a non-aarch64 host, or a failed probe, before the store is opened (D3 A).
-5. **Other commands:** native `run -d` and native `tui` exit 125 with `the native backend does not support this command yet`. Management commands ignore the backend flag. Native `selftest --probe` still runs the probe (D2 A).
-6. **No fallback:** a native failure does not retry with `proot`.
-7. **Exit status:** a started guest’s status is returned. A Graft failure exits 125 with `graft:`.
-8. **Boundaries:** `oci-core` stays free of ptrace. No `backend-native` crate. `runtime-api` is unchanged (D4 A).
-9. **Workspace:** `cargo fmt --all -- --check`, `cargo build --workspace`, and `cargo test --workspace` succeed, and the two aarch64 `cargo check` commands succeed. Device tests are reported as ignored.
+1. **Parse:** bare `selftest` is accepted. `--probe` still selects the probe-only command. Help names both.
+2. **Extract:** the extract checks in this spec run in a temporary store and do not open `GRAFT_STORE`.
+3. **Path policy:** the path-policy checks in this spec run without starting a guest.
+4. **Probe:** on aarch64, bare selftest includes the current probe lines. `--probe` stays unchanged. On x86_64, probe and guest checks are `skip`.
+5. **Guest checks:** on aarch64, every `guest.*` check in this spec runs through `PtraceBackend::exec` with embedded fixtures and no network.
+6. **Exit status:** 0 on pass, 1 on a failed check, 125 on usage or setup failure.
+7. **Boundaries:** `oci-core` stays free of ptrace. No `backend-native` crate. `runtime-api` is unchanged (D8 A). `proot` is not required.
+8. **Workspace:** `cargo fmt --all -- --check`, `cargo build --workspace`, and `cargo test --workspace` succeed, and the two aarch64 `cargo check` commands succeed. Device tests are reported as ignored.
 
-Manual device acceptance (D5 A): the Alpine `sh` command above prints uid `0` and an os-release line, the bind file is readable on the host, default `graft run` still uses `proot`, and the output is saved.
+Manual device acceptance (D9 A): on GitHub Termux, `./target/debug/graft selftest` prints `selftest.result=pass`, `--probe` still passes, and both outputs are saved.
 
 ## How this fits the roadmap
 
-Phase 1 shipped `graft run` on `proot`. Phase 2 built the tracer behind device tests. This feature is the CLI switch those slices waited on. `cli-selftest` still adds bare `graft selftest`. Phase 2 exit items 3 through 5, including `apk add curl`, a glibc guest, and the full selftest list, stay later gates (D5 A). `ptrace-private-net` and `ptrace-sysv-shm` stay after Phase 2 exit and this feature. Native `tui` and detach stay later work (D1 A).
+Phase 2 exit item 5 is this command. Items 3 and 4 remain unproven phone gates and are not this feature. `ops-android-build` and `ops-device-matrix` stay after this row in the refreshed plan’s remaining-work order. `ptrace-private-net` and `ptrace-sysv-shm` stay later.
 
 ## Layer ownership
 
 | Task | Issue | This feature |
 |------|-------|----------------|
-| `runtime` | #114 | **No-op (D4 A).** `RuntimeSpec` and `RuntimeBackend` stay unchanged. |
-| `cli` | #115 | **Implement** parse, dispatch, `PtraceBackend::check_host`, help, and tests. |
-| `verify` | #116 | **Run** workspace format, build, and test, the aarch64 type-checks, and the acceptance list. Record the phone command as manual. |
-| `docs` | #117 | **Update** README, keep ADR 017 aligned, help text, and `docs/learn/cli-backend-select.md`. Refresh stale `--backend native` lines in existing lessons. Do not describe Graft as a sandbox. |
+| `runtime` | #120 | **No-op (D8 A).** `RuntimeSpec` and `RuntimeBackend` stay unchanged. |
+| `cli` | #121 | **Implement** parse, host checks, probe inclusion, guest checks, fixtures, help, and tests. Extract and path policy stay calls into `oci-core`. |
+| `verify` | #122 | **Run** workspace format, build, and test, the aarch64 type-checks, and the acceptance list. Record the phone command as manual. |
+| `docs` | #123 | **Update** README, write ADR 020 if the spec record needs an implementation note, and write `docs/learn/cli-selftest.md`. Do not describe Graft as a sandbox. |
 
-There is no separate `backend` task. `cli` adds `PtraceBackend::check_host` in `backend-ptrace` (D3 A).
+There is no separate `oci` or `backend` task. CLI features skip those slugs. Guest fixtures and any tracer-facing selftest helper live with the CLI or `backend-ptrace` as the implementer chooses, without putting ptrace in `oci-core`.
 
 ## Teaching (spec-level)
 
-Implementation must include an instructional document with exercises and examples at `docs/learn/cli-backend-select.md`. It teaches the Rust, Linux kernel, and operating-system ideas behind this feature, in the format of `docs/learn/cli-detach.md`: what the feature is, where it lives, concepts, runnable examples, and exercises with checks. Do not write the lesson during spec.
+The spec workflow puts the instructional lesson in the implementation PR, on the `docs` task. Do not write the full lesson during spec. Implementation must still include an instructional document with exercises and examples at `docs/learn/cli-selftest.md`. It teaches the Rust, Linux kernel, and operating-system ideas behind this feature, in the format of `docs/learn/cli-detach.md`: what the feature is, where it lives, concepts, runnable examples, and exercises with checks.
 
-Relationship to existing lessons:
+Learning outline for that later lesson:
 
-- [graft-cli-and-runtime-backend.md](../learn/graft-cli-and-runtime-backend.md) stays the `graft run` lesson. The new lesson shows how one parsed backend name chooses `proot` or the ptrace tracer.
-- [proot-backend.md](../learn/proot-backend.md) is the default implementation.
-- [aarch64-ptrace-tracer.md](../learn/aarch64-ptrace-tracer.md) is the native implementation the CLI will call.
-- [android-host-and-device-probe.md](../learn/android-host-and-device-probe.md) is the host check context.
+- **What it is.** Bare `graft selftest` is one command that re-runs extract, path policy, the device probe, and the native guest checks. `--probe` remains the probe-only report.
+- **Where it lives.** Parser and report in `crates/cli`. Extract and `RuntimePath` in `oci-core`. Probe and `PtraceBackend::exec` in `backend-ptrace`.
+- **Extract containment.** A tar path is untrusted. Resolve inside the destination. Do not follow a parent symlink out of the root. Whiteouts use the same rule. This is unpack policy, not a sandbox.
+- **Runtime path policy.** Guest `/` is the rootfs. `..` stops at the guest root. An absolute symlink restarts at guest `/`. A missing `/system/bin/sh` must not open the host shell.
+- **Probe versus guest checks.** The probe measures tracing, regsets, memory, procfs, cancel, and `SIGSYS` with a raw-syscall child. Guest checks measure the tracer while a real ELF runs.
+- **dirfd, `dup3`, `O_CLOEXEC`, `close_range`.** The kernel fd table is the source of truth. `dup3` copies a directory fd. `O_CLOEXEC` drops that fd across `execve`. `close_range` can close a span in one call.
+- **`O_PATH|O_DIRECTORY`.** An `O_PATH` fd still names a directory for relative opens. The tracer must resolve it without treating it as a readable file.
+- **`SCM_RIGHTS`.** The receiver gets an fd with no `open` in that process. `/proc/<tid>/fd` must show it. If that read fails, the check fails rather than guessing.
+- **Shebang to a dynamic binary.** `#!` names a guest interpreter. A dynamic interpreter needs the guest loader. `/proc/self/exe` still names the program the user started.
+- **Threaded opens.** A worker TID shares the address space and must open a translated guest path.
+- **`SIGINT` and `SIGTERM`.** The tracer catches those signals and injects them into the guest leader. A terminal Ctrl-C is `SIGINT`. `graft stop` uses `SIGTERM` on the `proot` path; the native tracer must still deliver `SIGTERM` to a guest.
+- **Host versus phone.** Extract and path policy run on a Linux host. Probe and guest checks need aarch64. GitHub Termux is the phone host for the full command.
 
-Concepts the lesson should cover:
-
-- Why backend selection is a CLI choice around one `RuntimeSpec`.
-- Why the default stays `proot`.
-- Why native selection does not add a `backend-native` crate.
-- Why a host check belongs before a pull.
-- Why Graft still is not a sandbox after native selection.
-- Why captured and detached native runs are a separate API from `exec` (D1 A).
-
-Include host examples that show parse success, the x86_64 native host error, the native `tui` rejection, and a default `proot` run test. Include one phone exercise that runs the D5 A command.
+Include host examples that run extract fixtures, resolve a guest path, and show x86_64 `skip` lines. Include one phone exercise that runs `graft selftest` and explains each group of lines.
 
 The `docs` task also:
 
 - Adds the lesson to `docs/learn/README.md`.
-- Updates stale `--backend native` is rejected lines in `README.md`, `docs/learn/graft-cli-and-runtime-backend.md`, `docs/learn/README.md`, and the ptrace lessons that still say native stays rejected.
-- Keeps `docs/decisions/017-cli-backend-select.md` aligned with the implementation.
-- Does not mark `cli-backend-select` ✅ during spec.
+- Updates `README.md` so bare `graft selftest` is a documented command.
+- Writes or updates `docs/decisions/020-cli-selftest.md` so it matches the implementation.
+- Does not mark `cli-selftest` ✅ during spec.
 
 ## Touchpoints
 
-- Likely edits: `crates/cli/src/args.rs`, `crates/cli/src/run.rs`, `crates/cli/src/main.rs`, `crates/cli/src/tui/`, `crates/cli/tests/run.rs`, help text, and `crates/backend-ptrace/src/lib.rs` for `check_host`. Detach start rejects native before the supervisor runs.
-- Docs edits: `README.md`, `docs/decisions/017-cli-backend-select.md`, new `docs/learn/cli-backend-select.md`, and the lessons listed under **Teaching**.
-- Host tests vs device tests: parse, default dispatch, the x86_64 native host error, and the native `tui` / detach rejection run on any host. Alpine through `graft --backend native run` is a phone check.
+- Likely edits: `crates/cli/src/args.rs`, `crates/cli/src/main.rs`, `crates/cli/src/selftest.rs`, `crates/cli/tests/selftest.rs`, new `crates/cli/tests/device_selftest.rs`, new or reused fixtures under `crates/cli` or `crates/backend-ptrace`.
+- Docs edits: `README.md`, `docs/decisions/020-cli-selftest.md`, new `docs/learn/cli-selftest.md`.
+- Host tests vs device tests: parse, extract, path policy, and x86_64 skip lines run on any host. Probe and guest checks run on aarch64. The GitHub Termux command is manual.
 - Must not contradict [README.md](../../README.md) workspace boundaries (`oci-core` stays free of ptrace).
 
 Current state (do not pretend stubs work):
 
-- `--backend native` is rejected.
-- `graft run` always uses `proot`.
-- `PtraceBackend::exec` **is** implemented through Unix sockets.
-- `PtraceBackend::check_host` does not exist yet.
-- Pull, store, extract, container preparation, `graft run`, `graft tui`, detached containers, and `graft selftest --probe` **are** implemented.
+- Bare `graft selftest` is a usage error.
+- `graft selftest --probe` **is** implemented.
+- Extract, path policy, `graft run`, and `PtraceBackend::exec` through Unix sockets **are** implemented.
+- The plan’s selftest guest list is only partly covered by ignored device tests. `O_CLOEXEC` across exec, `O_PATH|O_DIRECTORY`, a planted runtime symlink escape, `SIGINT`, and `SIGTERM` are not current device-guest assertions.
 
 ## Risks
 
-- The x86_64 development machine can parse `native` and must fail the host check. It cannot run Alpine under the tracer.
-- Alpine `sh` may still fail after CLI selection if a guest needs a syscall the tracer still cancels or mishandles. `openat2` remains `-ENOSYS`. `ptrace-sysv-shm` is not in this spec.
-- A later guest `execve` that returns `EACCES` on the recorded phone still cannot start a second program unless the threads slice’s userspace start applies.
+- The x86_64 development machine can run extract and path policy. It cannot run the probe child or aarch64 guests. Skip lines must not be reported as phone proof.
+- Embedding the musl loader grows the `graft` binary by about 700 KiB. That is acceptable for a phone selftest that must work offline.
+- A planted symlink to `/system/bin/sh` must not follow onto the host during the check. The guest open is the assertion.
+- `O_CLOEXEC` and `O_PATH` flag values differ by architecture. Fixtures are aarch64-only, which matches the guest checks.
+- Sending `SIGINT` or `SIGTERM` from the selftest process must not kill the selftest itself before the guest result is collected. Catch or ignore those signals in the selftest process while the guest runs, then restore the previous disposition.
+- A failed probe on a phone fails `check.probe` and may also fail later guest checks. Report both.
 - `ops-android-build` is not done, so a phone run uses a native Termux build.
-- Running the full probe on every native start adds a short traced child before the pull. That is the cost of D3 A.
-- D1 A leaves `tui` and detach on `proot`. D2 A requires a clear error for `--backend native tui` and `--backend native run -d`.
-- Native `exec` inherits stdio. It does not yet offer `exec_captured` or `exec_detached`.
-- Two backends can disagree on hard links: `proot` uses `--link2symlink`; native emulates hard links. This feature does not unify those on-disk forms.
-- Graft remains a compatibility shim. A native guest still shares Android’s network.
+- Graft remains a compatibility shim. A passing selftest does not isolate a guest.
 
 ## Out of scope
 
-- Changing the default backend away from `proot`
-- A `backend-native` crate
-- Native `graft tui` and native detach (D1 A)
-- Private networking and System V shared memory (`ptrace-private-net`, `ptrace-sysv-shm`)
-- Bare `graft selftest` (`cli-selftest`)
-- Phase 2 exit `apk add curl` and the glibc guest (D5 A)
+- Changing `graft selftest --probe`
+- Pulling Alpine or any registry image as part of selftest
+- Replacing the ignored cargo device tests
+- Phase 2 exit `apk add curl` and the glibc guest
+- `proot` as a selftest backend
+- Native `tui` and detach
+- Private networking and System V shared memory
 - Seccomp acceleration
 - Play Store Termux `/system/bin/linker64` trampoline
 - A userspace ELF mapper for 16 KB `ENOEXEC`
-- Pid namespaces or virtual guest pids
-- Changing sidecar v1 bytes
-- Marking `cli-backend-select` implemented or ✅ in the backlog during spec
+- `ops-android-build` and `ops-device-matrix`
+- Marking `cli-selftest` implemented or ✅ in the backlog during spec
 
 ## Behavior spec
 
 | Field | Value |
 |-------|-------|
-| Trigger | The user runs `graft` with or without `--backend`. A foreground `run` prepares a `RuntimeSpec` and calls the selected backend. |
-| Inputs | `--backend proot` or `--backend native`, existing `run` flags, image, optional guest command. |
-| Outputs | Guest stdio and the guest’s exit status, or a Graft error and exit 125. |
+| Trigger | The user runs `graft selftest` or `graft selftest --probe`. |
+| Inputs | No image, no network. Optional `--backend`. Temporary directories only. |
+| Outputs | `key=value` lines and exit 0, 1, or 125. |
 | Acceptance | See **Acceptance criteria**. Host tests and an aarch64 type-check are required for `verify`. The phone run is manual. |
 
 ### Supported hosts
 
-- Default `proot` runs stay as today.
-- Native `exec` runs when the binary is built for `target_arch = "aarch64"` and `target_os` is `linux` or `android`.
-- On any other target, `graft --backend native run` fails with `backend-ptrace needs an aarch64 Linux or Android host` before the store is opened (D3 A).
-
-### Spec checks before the backend starts
-
-Validation of the image, env, workdir, and binds stays as today. The selected backend’s host check runs before the store is opened. Missing `proot` still fails a `proot` run. Native `check_host` follows D3 A. Native `run -d` and native `tui` fail before that work (D2 A).
-
-### Process start
-
-Pull, extract, prepare, `to_runtime_spec`, container removal, and `TERM` handling stay. D1 A then calls `PtraceBackend::exec` for a foreground native run. The tracer’s existing start, rewrite, and signal forwarding stay.
-
-### Exit status
-
-| Outcome | Result |
-|---------|--------|
-| Waited guest exited | Guest status, or `128 + signal` if it was killed. |
-| Usage, host, pull, extract, prepare, or backend error | Exit 125 with `graft:` on stderr. |
-| Unknown backend name | Usage error, exit 125. |
-| Native on `run -d` or `tui` | Exit 125 with `the native backend does not support this command yet`. |
+- Extract and path policy run on any Unix host that can build Graft.
+- Probe and guest checks run when the binary is built for `target_arch = "aarch64"` and `target_os` is `linux` or `android`.
+- On any other target, those checks are `skip`, and the command can still exit 0 (D2 A).
 
 ## Locked decisions
 
-The user accepted these on 2026-12-31. Implement them as written. See [docs/decisions/017-cli-backend-select.md](../decisions/017-cli-backend-select.md).
+These are the implementable choices for review. Implementation waits until this spec is accepted.
 
-- **D1. Which commands honor `--backend native` (option A).** Foreground `graft run` only. `graft run -d` and `graft tui` stay on `proot` until native captured and detached entry points exist.
-- **D2. What `--backend native` does on a command that D1 leaves on `proot` (option A).** Exit 125 with `the native backend does not support this command yet`. Do not start `proot` after the user asked for native. Management commands ignore the backend flag. `--backend native selftest --probe` stays accepted and still runs the probe.
-- **D3. Native host check before a pull (option A).** Add `PtraceBackend::check_host`. On a non-aarch64 Linux or Android host, fail with the existing aarch64 message. On aarch64, run `probe::run` and fail if the probe cannot start or a required check fails. Do this before the store is opened.
-- **D4. Whether `runtime-api` changes (option A).** Leave `RuntimeBackend` as `exec` only. The CLI holds the selected name and calls `ProotBackend` or `PtraceBackend`.
-- **D5. How far the phone acceptance goes (option A).** On a phone, `graft --backend native run alpine:latest sh -c 'id -u; cat /etc/os-release'` prints uid `0` and an os-release line. A `-v` bind round-trip works. Default `graft run` still uses `proot`. Phase 2 exit `apk add curl` and the glibc guest stay later gates.
-- **D6. Accepted backend names (option A).** `proot` and `native` only.
+- **D1. Command surface (option A).** Bare `graft selftest` runs the full suite. `graft selftest --probe` stays the probe-only command.
+- **D2. Host versus device (option A).** Extract and path policy run on every host. Probe and native guest checks run on aarch64 Linux or Android. On any other host those checks print `skip`, and the command can still exit 0.
+- **D3. Store and network (option A).** Use a temporary directory. Do not open `GRAFT_STORE`. Do not pull an image.
+- **D4. Check list (option A).** Include extract, path policy, the existing probe results, Plan Section 5.6 item 5, and Plan Section 4’s fd list.
+- **D5. Guest fixtures (option A).** Embed checked-in aarch64 fixtures in the `graft` binary. Reuse existing guests where they already prove a check. Add fixtures for the gaps.
+- **D6. Output (option A).** Stable `key=value` lines, `selftest.version=1`, exit 0 / 1 / 125 in the same family as the probe.
+- **D7. Backend flag (option A).** `--backend` before `selftest` is accepted and ignored. Guest checks always use the native tracer.
+- **D8. Runtime API (option A).** Leave `runtime-api` unchanged.
+- **D9. Phone proof (option A).** On GitHub Termux, `./target/debug/graft selftest` after `cargo build -p graft`. Save the output. `apk add curl` and the glibc guest stay later gates.
 
-No open decisions remain.
+## Open decisions
+
+None for this feature. Play Store Termux and the 16 KB `ENOEXEC` mapper stay open plan items. They do not change this spec on GitHub Termux.
 
 ---
 
@@ -395,32 +436,27 @@ No open decisions remain.
 
 ### Changes
 
-- `--backend native` is a parsed name. Default stays `proot`. Foreground `graft run` calls `PtraceBackend::exec`.
-- Native `run -d` and native `tui` exit 125 with `the native backend does not support this command yet`. Management commands ignore the backend flag. `--backend native selftest --probe` stays accepted.
-- `PtraceBackend::check_host` refuses a non-aarch64 host, or a failed probe, before the store opens.
-- `runtime-api` is unchanged. There is no `backend-native` crate. `oci-core` stays free of ptrace.
-- Added `docs/learn/cli-backend-select.md` and refreshed stale `--backend native` rejected lines.
+-
 
 ### Verification
 
-- [x] How tested: `cargo fmt --all -- --check`, `cargo build --workspace --locked`, `cargo test --workspace --locked` (422 passed, 11 ignored), `cargo check -p graft --all-targets --target aarch64-unknown-linux-gnu --locked`, and the same check for `aarch64-linux-android` with the NDK clang. Device tests were ignored on this x86_64 host. Lesson host examples ran.
-- [ ] What remains manual: on a phone, `./target/debug/graft --backend native run alpine:latest sh -c 'id -u; cat /etc/os-release'`, the `-v` bind round-trip, and default `graft run`. Save the output.
+- [ ] How tested
+- [ ] What remains manual (including device checks)
 
 ### Deviations from spec
 
-- None.
+- None / list with rationale
 
 ### Follow-ups
 
-- Phone run of the D5 A Alpine commands.
-- Native `tui` and detach stay later work. `ptrace-private-net` and `ptrace-sysv-shm` stay after Phase 2.
+-
 
 ---
 
 ## Handoff summary
 
-- `--backend native` becomes a real parse result. Default stays `proot`. Native execution is `PtraceBackend::exec` in `backend-ptrace`.
-- D1–D6 are locked as option A. Foreground `graft run` only. Native `tui` and detach return a clear error.
-- `PtraceBackend::check_host` runs the architecture check and the probe before a pull. `runtime-api` stays unchanged.
-- `oci-core` stays unchanged. `ptrace-private-net` and `ptrace-sysv-shm` stay out of this spec.
-- Phone proof after implementation is the Alpine `graft --backend native run` command in D5 A, saved from a phone. Existing ignored tracer device tests stay regressions.
+- Bare `graft selftest` runs extract, path policy, the existing probe, and the native guest checks the plan names. `--probe` stays unchanged.
+- Host checks run on every host. Probe and guest checks need aarch64; elsewhere they skip.
+- The command uses a temporary directory, embedded fixtures, and no network. It does not start `proot`.
+- `runtime-api` stays unchanged. `oci-core` stays free of ptrace. There is no `backend-native` crate.
+- Phone proof after implementation is `./target/debug/graft selftest` on GitHub Termux. The lesson is written in the implementation `docs` task, not in this spec.
